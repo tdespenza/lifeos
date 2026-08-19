@@ -5,7 +5,7 @@ spring:
     virtual:
       enabled: true
   datasource:
-    # Document Vault never falls back to an embedded or shared production database.
+    # There is intentionally no embedded/shared production fallback for protected document metadata.
     url: ${DOCUMENT_VAULT_DATASOURCE_URL}
     username: ${DOCUMENT_VAULT_DATASOURCE_USERNAME}
     password: ${DOCUMENT_VAULT_DATASOURCE_PASSWORD}
@@ -27,6 +27,12 @@ spring:
         max.block.ms: 5000
         request.timeout.ms: 3000
         delivery.timeout.ms: 10000
+  servlet:
+    multipart:
+      # Servlet limits are admission control; LocalDocumentObjectStore independently verifies bytes.
+      resolve-lazily: true
+      max-file-size: ${DOCUMENT_VAULT_MULTIPART_MAX_FILE_SIZE:10485760B}
+      max-request-size: ${DOCUMENT_VAULT_MULTIPART_MAX_REQUEST_SIZE:11010048B}
 
 server:
   port: ${DOCUMENT_VAULT_SERVICE_PORT:8088}
@@ -38,27 +44,32 @@ document-vault:
   max-inbound-body-bytes: ${DOCUMENT_VAULT_MAX_INBOUND_BODY_BYTES:11010048}
   max-concurrent-requests: ${DOCUMENT_VAULT_MAX_CONCURRENT_REQUESTS:64}
   max-search-catalog-entries: ${DOCUMENT_VAULT_MAX_SEARCH_CATALOG_ENTRIES:10000}
+  # Deployment-only HMAC secrets. Raw idempotency keys, raw addresses, and document bytes never
+  # enter Postgres, structured logs, trace attributes, or metric labels.
   idempotency-secret: ${DOCUMENT_VAULT_IDEMPOTENCY_SECRET}
   audit-client-fingerprint-secret: ${DOCUMENT_VAULT_AUDIT_CLIENT_FINGERPRINT_SECRET}
   storage:
+    # LOCAL_DEVELOPMENT is intentionally explicit. Production must inject a reviewed adapter.
     mode: ${DOCUMENT_VAULT_STORAGE_MODE:LOCAL_DEVELOPMENT}
     local-root: ${DOCUMENT_VAULT_LOCAL_STORAGE_ROOT:./var/document-vault-objects}
   ocr:
+    # Disabled by default. Enabling requires a reviewed local Tesseract installation; no remote
+    # OCR provider is contacted and OCR failure never makes a verified upload unavailable.
     enabled: ${DOCUMENT_VAULT_OCR_ENABLED:false}
     executable: ${DOCUMENT_VAULT_OCR_EXECUTABLE:tesseract}
     timeout: ${DOCUMENT_VAULT_OCR_TIMEOUT:5s}
     max-output-characters: ${DOCUMENT_VAULT_OCR_MAX_OUTPUT_CHARACTERS:65536}
   qdrant:
     enabled: ${DOCUMENT_VAULT_QDRANT_ENABLED:false}
-    base-url: ${DOCUMENT_VAULT_QDRANT_BASE_URL:http://localhost:6333}
-    collection: ${DOCUMENT_VAULT_QDRANT_COLLECTION:lifeos_documents_v1}
-    api-key: ${DOCUMENT_VAULT_QDRANT_API_KEY:}
-    vector-size: ${DOCUMENT_VAULT_QDRANT_VECTOR_SIZE:32}
-    max-chunks-per-document: ${DOCUMENT_VAULT_QDRANT_MAX_CHUNKS_PER_DOCUMENT:64}
-    max-chunk-characters: ${DOCUMENT_VAULT_QDRANT_MAX_CHUNK_CHARACTERS:1600}
-    timeout: ${DOCUMENT_VAULT_QDRANT_TIMEOUT:2s}
+    base-url: ${QDRANT_BASE_URL:http://localhost:6333}
+    collection: ${QDRANT_COLLECTION:lifeos_documents_v1}
+    api-key: ${QDRANT_API_KEY:}
+    vector-size: ${QDRANT_VECTOR_SIZE:32}
+    max-chunks-per-document: ${QDRANT_MAX_CHUNKS_PER_DOCUMENT:64}
+    max-chunk-characters: ${QDRANT_MAX_CHUNK_CHARACTERS:1600}
+    timeout: ${QDRANT_TIMEOUT:2s}
   proof-outbox:
-    relay-enabled: ${DOCUMENT_VAULT_PROOF_OUTBOX_RELAY_ENABLED:false}
+    relay-enabled: ${DOCUMENT_VAULT_PROOF_OUTBOX_RELAY_ENABLED:true}
     batch-size: ${DOCUMENT_VAULT_PROOF_OUTBOX_BATCH_SIZE:50}
     max-concurrent-publishes: ${DOCUMENT_VAULT_PROOF_OUTBOX_MAX_CONCURRENT_PUBLISHES:4}
     max-attempts: ${DOCUMENT_VAULT_PROOF_OUTBOX_MAX_ATTEMPTS:10}
@@ -66,6 +77,17 @@ document-vault:
     lease-duration: ${DOCUMENT_VAULT_PROOF_OUTBOX_LEASE_DURATION:30s}
     initial-backoff: ${DOCUMENT_VAULT_PROOF_OUTBOX_INITIAL_BACKOFF:1s}
     max-backoff: ${DOCUMENT_VAULT_PROOF_OUTBOX_MAX_BACKOFF:5m}
+
+identity:
+  # Authentication is wired to the V2 contract. Document action descriptors are intentionally
+  # pending Identity ownership, so this service does not invent them locally.
+  base-url: ${LIFEOS_IDENTITY_BASE_URL:http://localhost:8081}
+  workload-identity: ${LIFEOS_WORKLOAD_IDENTITY:document-vault-service}
+  workload-token: ${IDENTITY_DOCUMENT_VAULT_WORKLOAD_TOKEN}
+  expected-policy-version: ${LIFEOS_AUTHORIZATION_POLICY_VERSION:v2}
+  connect-timeout: ${DOCUMENT_VAULT_IDENTITY_CONNECT_TIMEOUT:2s}
+  read-timeout: ${DOCUMENT_VAULT_IDENTITY_READ_TIMEOUT:3s}
+  max-concurrent-requests: ${DOCUMENT_VAULT_IDENTITY_MAX_CONCURRENT_REQUESTS:32}
 
 management:
   server:

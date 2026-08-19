@@ -32,6 +32,16 @@ spring:
 server:
   port: ${CALENDAR_SERVICE_PORT:8088}
 
+grpc:
+  server:
+    enabled: ${CALENDAR_GRPC_ENABLED:false}
+    port: ${CALENDAR_GRPC_PORT:10088}
+    tls-enabled: ${CALENDAR_GRPC_TLS_ENABLED:false}
+    certificate-chain: ${CALENDAR_GRPC_CERTIFICATE_CHAIN:}
+    private-key: ${CALENDAR_GRPC_PRIVATE_KEY:}
+    trust-certificate-collection: ${CALENDAR_GRPC_TRUST_CERTIFICATE_COLLECTION:}
+    workload-token: ${CALENDAR_GRPC_WORKLOAD_TOKEN:}
+
 calendar:
   idempotency-secret: ${CALENDAR_IDEMPOTENCY_SECRET}
   audit-client-fingerprint-secret: ${CALENDAR_AUDIT_CLIENT_FINGERPRINT_SECRET}

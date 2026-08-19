@@ -1,6 +1,17 @@
 package com.lifeos.taskgoal.goal.dto;
 
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
+import java.time.Instant;
 
-public record CreateGoalRequest(@NotBlank String title) {
+public record CreateGoalRequest(
+        @NotBlank @Size(max = 255) String title,
+        @Min(0) @Max(4) Integer priority,
+        Instant dueAt) {
+
+    public CreateGoalRequest(String title) {
+        this(title, null, null);
+    }
 }

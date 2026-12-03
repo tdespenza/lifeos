@@ -9,6 +9,7 @@ import jakarta.persistence.Index;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -73,8 +74,8 @@ public class Task {
         this.ownerAccountId = Objects.requireNonNull(ownerAccountId, "ownerAccountId must not be null");
         this.tenantId = requireNonBlank(tenantId, "tenantId");
         this.priority = requirePriority(priority);
-        this.dueAt = dueAt;
-        Instant now = Instant.now();
+        this.dueAt = databasePrecision(dueAt);
+        Instant now = databasePrecision(Instant.now());
         this.createdAt = now;
         this.updatedAt = now;
         this.status = TaskStatus.ACTIVE;
@@ -137,13 +138,13 @@ public class Task {
         requireActive("update");
         title = requireTitle(newTitle);
         priority = requirePriority(newPriority);
-        dueAt = newDueAt;
-        updatedAt = Instant.now();
+        dueAt = databasePrecision(newDueAt);
+        updatedAt = databasePrecision(Instant.now());
     }
 
     public void complete() {
         requireActive("complete");
-        Instant now = Instant.now();
+        Instant now = databasePrecision(Instant.now());
         status = TaskStatus.COMPLETED;
         completedAt = now;
         updatedAt = now;
@@ -151,7 +152,7 @@ public class Task {
 
     public void cancel() {
         requireActive("cancel");
-        Instant now = Instant.now();
+        Instant now = databasePrecision(Instant.now());
         status = TaskStatus.CANCELED;
         canceledAt = now;
         updatedAt = now;
@@ -182,5 +183,10 @@ public class Task {
             throw new IllegalArgumentException("priority must be between 0 and 4");
         }
         return value;
+    }
+
+    /** PostgreSQL stores timestamps to microsecond precision; normalize before returning a write. */
+    private static Instant databasePrecision(Instant value) {
+        return value == null ? null : value.truncatedTo(ChronoUnit.MICROS);
     }
 }

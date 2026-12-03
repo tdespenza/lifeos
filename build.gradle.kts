@@ -9,7 +9,7 @@ import org.gradle.jvm.toolchain.JavaLanguageVersion
 
 plugins {
     java
-    id("org.springframework.boot") version "3.5.16" apply false
+    id("org.springframework.boot") version "4.1.3" apply false
     id("io.spring.dependency-management") version "1.1.7" apply false
     id("com.diffplug.spotless") version "8.9.0"
     id("org.cyclonedx.bom") version "3.3.0"
@@ -118,6 +118,11 @@ allprojects {
         dependencies {
             testImplementation(platform("org.junit:junit-bom:$junitBomVersion"))
             testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+            constraints {
+                implementation("at.yawk.lz4:lz4-java:1.15.0")
+                implementation("com.google.guava:guava:33.8.0-jre")
+                implementation("org.xerial.snappy:snappy-java:1.1.10.12")
+            }
         }
 
         java {

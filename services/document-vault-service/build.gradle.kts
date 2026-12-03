@@ -1,7 +1,23 @@
+import org.gradle.api.tasks.testing.Test
+
 plugins {
     java
     id("org.springframework.boot")
     id("io.spring.dependency-management")
+}
+
+// Document Vault is being introduced in staged slices; its integration and contract suites arrive
+// in later PRs. Keep the named CI tasks green while empty, then run matching suites as they land.
+tasks.named<Test>("integrationTest") {
+    filter {
+        isFailOnNoMatchingTests = false
+    }
+}
+
+tasks.named<Test>("contractTest") {
+    filter {
+        isFailOnNoMatchingTests = false
+    }
 }
 
 dependencies {

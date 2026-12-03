@@ -1,0 +1,72 @@
+spring:
+  application:
+    name: trust-ledger-service
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${TRUST_LEDGER_DATASOURCE_URL}
+    username: ${TRUST_LEDGER_DATASOURCE_USERNAME}
+    password: ${TRUST_LEDGER_DATASOURCE_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  flyway:
+    enabled: true
+    validate-migration-naming: true
+  kafka:
+    bootstrap-servers: ${LIFEOS_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+      properties:
+        isolation.level: read_committed
+    listener:
+      ack-mode: record
+
+server:
+  port: ${TRUST_LEDGER_SERVICE_PORT:8087}
+
+identity:
+  base-url: ${LIFEOS_IDENTITY_BASE_URL:http://localhost:8081}
+  workload-identity: ${TRUST_LEDGER_TASK_GOAL_WORKLOAD_IDENTITY:trust-ledger-service}
+  workload-token: ${IDENTITY_TRUST_LEDGER_WORKLOAD_TOKEN}
+  expected-policy-version: ${IDENTITY_AUTHORIZATION_POLICY_VERSION:v2}
+
+trust-ledger:
+  inbound-request-timeout: ${TRUST_LEDGER_INBOUND_REQUEST_TIMEOUT:10s}
+  max-document-bytes: ${TRUST_LEDGER_MAX_DOCUMENT_BYTES:104857600}
+  max-merkle-leaves: ${TRUST_LEDGER_MAX_MERKLE_LEAVES:10000}
+  media-anchor:
+    workload-identity: ${TRUST_LEDGER_MEDIA_ANCHOR_WORKLOAD_IDENTITY:media-service}
+    workload-token: ${MEDIA_TRUST_LEDGER_WORKLOAD_TOKEN}
+  besu:
+    enabled: ${TRUST_LEDGER_BESU_ENABLED:false}
+    rpc-url: ${TRUST_LEDGER_BESU_RPC_URL:http://localhost:8545}
+    private-key: ${TRUST_LEDGER_BESU_PRIVATE_KEY:}
+    contract-address: ${TRUST_LEDGER_BESU_CONTRACT_ADDRESS:}
+    function-name: ${TRUST_LEDGER_BESU_FUNCTION_NAME:anchorRoot}
+    chain-id: ${TRUST_LEDGER_BESU_CHAIN_ID:1337}
+    gas-limit: ${TRUST_LEDGER_BESU_GAS_LIMIT:120000}
+    gas-price-wei: ${TRUST_LEDGER_BESU_GAS_PRICE_WEI:1000000000}
+    request-timeout: ${TRUST_LEDGER_BESU_REQUEST_TIMEOUT:5s}
+    receipt-polling-interval: ${TRUST_LEDGER_BESU_RECEIPT_POLLING_INTERVAL:250ms}
+    receipt-polling-attempts: ${TRUST_LEDGER_BESU_RECEIPT_POLLING_ATTEMPTS:20}
+
+management:
+  server:
+    port: ${TRUST_LEDGER_MANAGEMENT_PORT:9087}
+    address: ${TRUST_LEDGER_MANAGEMENT_ADDRESS:127.0.0.1}
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      access: unrestricted
+      show-details: never
+      probes:
+        enabled: true

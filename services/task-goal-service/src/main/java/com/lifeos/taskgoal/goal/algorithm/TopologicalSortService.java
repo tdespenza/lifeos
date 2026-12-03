@@ -31,7 +31,7 @@ public class TopologicalSortService {
     /** Maximum user-provided node-label length retained in memory or returned to the caller. */
     public static final int MAX_NODE_LABEL_LENGTH = 128;
 
-    private final BoundedTopologicalOrder orderer = new BoundedTopologicalOrder(MAX_NODES, MAX_EDGES);
+    private final BoundedTopologicalOrder orderer = new BoundedTopologicalOrder(MAX_NODES, MAX_NODES, MAX_EDGES);
 
     public List<String> order(List<String> nodes, List<DependencyEdge> edges) {
         validateCollections(nodes, edges);

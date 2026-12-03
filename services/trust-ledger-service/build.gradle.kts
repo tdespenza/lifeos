@@ -1,3 +1,5 @@
+import org.gradle.api.tasks.testing.Test
+
 plugins {
     java
     id("org.springframework.boot")
@@ -22,4 +24,18 @@ dependencies {
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testRuntimeOnly("com.h2database:h2")
+}
+
+// Trust Ledger is being introduced in staged slices; its integration and contract suites arrive in
+// later PRs. Keep the named CI tasks green while empty, and run matching suites as soon as they land.
+tasks.named<Test>("integrationTest") {
+    filter {
+        isFailOnNoMatchingTests = false
+    }
+}
+
+tasks.named<Test>("contractTest") {
+    filter {
+        isFailOnNoMatchingTests = false
+    }
 }

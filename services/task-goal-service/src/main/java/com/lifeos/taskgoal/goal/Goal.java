@@ -9,6 +9,7 @@ import jakarta.persistence.Index;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -83,8 +84,8 @@ public class Goal {
         this.ownerAccountId = Objects.requireNonNull(ownerAccountId, "ownerAccountId must not be null");
         this.tenantId = Objects.requireNonNull(tenantId, "tenantId must not be null");
         this.priority = requirePriority(priority);
-        this.dueAt = dueAt;
-        Instant now = Instant.now();
+        this.dueAt = databasePrecision(dueAt);
+        Instant now = databasePrecision(Instant.now());
         this.createdAt = now;
         this.updatedAt = now;
         this.status = GoalStatus.ACTIVE;
@@ -148,14 +149,14 @@ public class Goal {
         requireActive("rename");
         title = Objects.requireNonNull(newTitle, "newTitle must not be null");
         priority = requirePriority(newPriority);
-        dueAt = newDueAt;
-        updatedAt = Instant.now();
+        dueAt = databasePrecision(newDueAt);
+        updatedAt = databasePrecision(Instant.now());
     }
 
     /** Moves an active goal into its completed state exactly once. */
     public void complete() {
         requireActive("complete");
-        Instant now = Instant.now();
+        Instant now = databasePrecision(Instant.now());
         status = GoalStatus.COMPLETED;
         completedAt = now;
         updatedAt = now;
@@ -166,7 +167,7 @@ public class Goal {
         if (status == GoalStatus.ARCHIVED) {
             throw new GoalLifecycleTransitionException("archive");
         }
-        Instant now = Instant.now();
+        Instant now = databasePrecision(Instant.now());
         status = GoalStatus.ARCHIVED;
         archivedAt = now;
         updatedAt = now;
@@ -183,5 +184,10 @@ public class Goal {
             throw new IllegalArgumentException("priority must be between 0 and 4");
         }
         return value;
+    }
+
+    /** PostgreSQL stores timestamps to microsecond precision; normalize before returning a write. */
+    private static Instant databasePrecision(Instant value) {
+        return value == null ? null : value.truncatedTo(ChronoUnit.MICROS);
     }
 }

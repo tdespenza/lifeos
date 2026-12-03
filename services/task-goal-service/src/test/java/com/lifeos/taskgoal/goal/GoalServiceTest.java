@@ -16,6 +16,8 @@ import com.lifeos.taskgoal.authorization.TaskAuthorizationDenied;
 import com.lifeos.taskgoal.authorization.TaskSubject;
 import com.lifeos.taskgoal.goal.algorithm.DependencyEdge;
 import com.lifeos.taskgoal.goal.algorithm.TopologicalSortService;
+import com.lifeos.taskgoal.goal.idempotency.GoalCreationIdempotencyService;
+import com.lifeos.taskgoal.goal.idempotency.GoalMutationIdempotencyService;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -41,20 +43,32 @@ class GoalServiceTest {
     @Mock
     private TaskAccessService accessService;
 
+    @Mock
+    private GoalCreationIdempotencyService idempotencyService;
+
+    @Mock
+    private GoalMutationIdempotencyService mutationIdempotencyService;
+
     private GoalService service;
     private TaskSubject subject;
 
     @BeforeEach
     void setUp() {
-        service = new GoalService(repository, topologicalSortService, accessService);
+        service = new GoalService(
+                repository, topologicalSortService, accessService, idempotencyService, mutationIdempotencyService);
         subject = new TaskSubject(UUID.randomUUID(), UUID.randomUUID(), "password", ACCESS_TOKEN_PROOF);
     }
 
     @Test
     void createDerivesOwnerAndTenantFromValidatedSubjectBeforePersistence() {
-        when(repository.save(any(Goal.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        String title = "Prepare architecture review";
+        String idempotencyKey = "request-1";
+        when(idempotencyService.createOrReplay(
+                        eq(subject.accountId()), eq(subject.tenantId()), eq(idempotencyKey), eq(title), any(UUID.class)))
+                .thenAnswer(invocation -> new Goal(
+                        invocation.getArgument(4), title, subject.accountId(), subject.tenantId()));
 
-        Goal created = service.create(subject, "Prepare architecture review");
+        Goal created = service.create(subject, title, idempotencyKey);
 
         assertThat(created.getOwnerAccountId()).isEqualTo(subject.accountId());
         assertThat(created.getTenantId()).isEqualTo(subject.tenantId());
@@ -64,7 +78,8 @@ class GoalServiceTest {
         assertThat(resource.getValue().tenantId()).isEqualTo(subject.tenantId());
         assertThat(resource.getValue().attributes())
                 .containsExactlyEntriesOf(java.util.Map.of("ownerAccountId", subject.accountId().toString()));
-        verify(repository).save(created);
+        verify(idempotencyService).createOrReplay(
+                subject.accountId(), subject.tenantId(), idempotencyKey, title, created.getId());
     }
 
     @Test

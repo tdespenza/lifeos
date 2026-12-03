@@ -1,0 +1,44 @@
+spring:
+  application:
+    name: analytics-service
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: ${ANALYTICS_DATASOURCE_URL}
+    username: ${ANALYTICS_DATASOURCE_USERNAME}
+    password: ${ANALYTICS_DATASOURCE_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  flyway:
+    enabled: true
+
+server:
+  port: ${ANALYTICS_SERVICE_PORT:8091}
+
+analytics:
+  gateway-proof-secret: ${ANALYTICS_GATEWAY_PROOF_SECRET}
+  workload-token: ${IDENTITY_ANALYTICS_WORKLOAD_TOKEN}
+  assistant-workload-identity: ${ANALYTICS_ASSISTANT_WORKLOAD_IDENTITY:ai-assistant-service}
+  assistant-workload-token: ${ANALYTICS_AI_ASSISTANT_WORKLOAD_TOKEN:}
+  kafka-enabled: ${ANALYTICS_KAFKA_ENABLED:false}
+  inbound-request-timeout: ${ANALYTICS_INBOUND_REQUEST_TIMEOUT:10s}
+
+management:
+  server:
+    port: ${ANALYTICS_MANAGEMENT_PORT:9091}
+    address: ${ANALYTICS_MANAGEMENT_ADDRESS:127.0.0.1}
+  endpoints:
+    access:
+      default: none
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      access: unrestricted
+      show-details: never
+      probes:
+        enabled: true

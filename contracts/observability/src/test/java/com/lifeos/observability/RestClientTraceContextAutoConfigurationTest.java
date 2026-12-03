@@ -22,7 +22,7 @@ class RestClientTraceContextAutoConfigurationTest {
         new ApplicationContextRunner()
                 .withUserConfiguration(RestClientTraceContextAutoConfiguration.class)
                 .run(context -> assertThat(context).hasSingleBean(
-                        org.springframework.boot.web.client.RestClientCustomizer.class));
+                        org.springframework.boot.restclient.RestClientCustomizer.class));
     }
 
     @Test

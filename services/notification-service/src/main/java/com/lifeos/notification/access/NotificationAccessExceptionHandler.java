@@ -1,9 +1,5 @@
 package com.lifeos.notification.access;
 
-import com.lifeos.notification.endpoint.EndpointIdempotencyConflictException;
-import com.lifeos.notification.endpoint.EndpointIdempotencyUnavailableException;
-import com.lifeos.notification.endpoint.EndpointNotFoundException;
-import com.lifeos.notification.endpoint.InvalidEndpointIdempotencyKeyException;
 import com.lifeos.notification.stream.NotificationStreamCapacityExceededException;
 import com.lifeos.notification.stream.NotificationStreamResyncRequiredException;
 import org.springframework.http.HttpStatus;
@@ -26,24 +22,9 @@ public class NotificationAccessExceptionHandler {
         return problem(HttpStatus.SERVICE_UNAVAILABLE, "AUTHENTICATION_UNAVAILABLE", "Authentication is unavailable");
     }
 
-    @ExceptionHandler({IllegalArgumentException.class, InvalidEndpointIdempotencyKeyException.class})
+    @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<ProblemDetail> handleInvalidRequest() {
         return problem(HttpStatus.BAD_REQUEST, "INVALID_NOTIFICATION_REQUEST", "Notification request is not valid");
-    }
-
-    @ExceptionHandler(EndpointIdempotencyConflictException.class)
-    public ResponseEntity<ProblemDetail> handleIdempotencyConflict() {
-        return problem(HttpStatus.CONFLICT, "IDEMPOTENCY_CONFLICT", "Idempotency key conflicts with an existing request");
-    }
-
-    @ExceptionHandler(EndpointIdempotencyUnavailableException.class)
-    public ResponseEntity<ProblemDetail> handleIdempotencyUnavailable() {
-        return problem(HttpStatus.SERVICE_UNAVAILABLE, "IDEMPOTENCY_UNAVAILABLE", "Retry shortly");
-    }
-
-    @ExceptionHandler(EndpointNotFoundException.class)
-    public ResponseEntity<ProblemDetail> handleEndpointNotFound() {
-        return problem(HttpStatus.NOT_FOUND, "NOTIFICATION_ENDPOINT_NOT_FOUND", "Notification endpoint is not available");
     }
 
     @ExceptionHandler(NotificationStreamCapacityExceededException.class)

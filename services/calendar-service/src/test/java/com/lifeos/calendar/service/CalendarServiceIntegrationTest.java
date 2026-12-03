@@ -196,8 +196,8 @@ class CalendarServiceIntegrationTest {
                 new CreateCalendarTimeBlockRequest(
                         com.lifeos.calendar.domain.CalendarLinkType.FOCUS,
                         null,
-                        start.plusSeconds(3_600),
-                        start.plusSeconds(5_400),
+                        start.plusSeconds(7_200),
+                        start.plusSeconds(9_000),
                         "America/Chicago"),
                 "calendar-adjacent-block");
 

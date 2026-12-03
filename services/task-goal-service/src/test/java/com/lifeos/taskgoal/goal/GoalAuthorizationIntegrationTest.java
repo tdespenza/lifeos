@@ -76,6 +76,7 @@ class GoalAuthorizationIntegrationTest {
     void authenticatedCallerCanCreateListAndReadOnlyItsOwnGoals() throws Exception {
         MvcResult created = mockMvc.perform(post("/api/v1/goals")
                         .header("Authorization", BEARER)
+                        .header("Idempotency-Key", "create-launch-1")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"title\":\"Prepare launch\"}"))
                 .andExpect(status().isCreated())

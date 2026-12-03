@@ -4,6 +4,26 @@ spring:
   threads:
     virtual:
       enabled: true
+  datasource:
+    # Media never falls back to an embedded or shared production database.
+    url: ${MEDIA_DATASOURCE_URL}
+    username: ${MEDIA_DATASOURCE_USERNAME}
+    password: ${MEDIA_DATASOURCE_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  flyway:
+    enabled: true
+    baseline-on-migrate: ${MEDIA_FLYWAY_BASELINE_ON_MIGRATE:false}
+    baseline-version: ${MEDIA_FLYWAY_BASELINE_VERSION:1}
+    validate-migration-naming: true
+  servlet:
+    multipart:
+      resolve-lazily: true
+      max-file-size: ${MEDIA_MULTIPART_MAX_FILE_SIZE:50MB}
+      max-request-size: ${MEDIA_MULTIPART_MAX_REQUEST_SIZE:51MB}
+      file-size-threshold: 0B
 
 server:
   port: ${MEDIA_SERVICE_PORT:8089}
@@ -45,6 +65,9 @@ media:
     connect-timeout: ${MEDIA_TRUST_LEDGER_CONNECT_TIMEOUT:2s}
     read-timeout: ${MEDIA_TRUST_LEDGER_READ_TIMEOUT:5s}
     max-concurrent-requests: ${MEDIA_TRUST_LEDGER_MAX_CONCURRENT_REQUESTS:8}
+  session-expiry:
+    enabled: ${MEDIA_SESSION_EXPIRY_ENABLED:true}
+    poll-delay: ${MEDIA_SESSION_EXPIRY_POLL_DELAY:1s}
 
 identity:
   base-url: ${LIFEOS_IDENTITY_BASE_URL:http://localhost:8081}
@@ -79,7 +102,7 @@ management:
         liveness:
           include: livenessState
         readiness:
-          include: readinessState
+          include: readinessState,db
   health:
     livenessstate:
       enabled: true

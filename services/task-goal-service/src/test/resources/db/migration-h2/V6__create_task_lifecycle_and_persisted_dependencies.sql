@@ -17,7 +17,6 @@ CREATE TABLE task (
         OR (status = 'COMPLETED' AND completed_at IS NOT NULL AND canceled_at IS NULL)
         OR (status = 'CANCELED' AND completed_at IS NULL AND canceled_at IS NOT NULL)
     ),
-    CONSTRAINT ck_task_priority CHECK (priority BETWEEN 0 AND 4),
     CONSTRAINT ck_task_version CHECK (version >= 0)
 );
 

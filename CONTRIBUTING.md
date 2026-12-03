@@ -67,14 +67,11 @@ The workflows need the repository setting **Allow GitHub Actions to create and a
 * PRs are squash-merged only (`allow_merge_commit` and `allow_rebase_merge` are disabled repo-wide); branches are auto-deleted on merge.
 * A PR must be updated after its base branch advances. The merge button remains blocked
   until the **Branch is up to date** check passes again.
-* Every non-draft PR receives an automatic CodeRabbit full-review request from [`.github/workflows/coderabbit-review.yml`](.github/workflows/coderabbit-review.yml), once per head commit. If the workflow is unavailable, comment `@coderabbitai full review` manually. Wait for the review to finish and address every actionable finding before merging; the `code-review` Claude Code skill is also expected to run.
+* Pull requests run standard CI and branch-freshness checks. No automated AI code review action is configured.
 
 ## Testing
 
 Every meaningful change should include tests or a documented reason why tests don't apply — see [CLAUDE.md](CLAUDE.md)'s "Implement With Verification" section. Run `./gradlew build` before opening a PR; it compiles and runs the full test suite.
-
-Run `bash scripts/test-coderabbit-review-workflow.sh` when changing the CodeRabbit workflow to
-validate its non-draft gate, exact head-commit de-duplication marker, and trusted bot-author filter.
 
 Run `bash scripts/test-pr-branch-up-to-date-workflow.sh` when changing the branch freshness
 workflow to validate its API-only trust boundary and merge-blocking contract.

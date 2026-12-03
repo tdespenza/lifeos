@@ -27,6 +27,7 @@ import com.lifeos.calendar.domain.CalendarTimeBlockRepository;
 import com.lifeos.calendar.reminder.CalendarReminderTransactions;
 import com.lifeos.events.v1.NotificationChannel;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -188,7 +189,7 @@ class CalendarServiceIntegrationTest {
 
     @Test
     void acceptsAnAdjacentFocusBlockBecauseCalendarIntervalsAreHalfOpen() {
-        Instant start = Instant.now().plusSeconds(120);
+        Instant start = Instant.now().plusSeconds(120).truncatedTo(ChronoUnit.MICROS);
         service.createEvent(subject, eventRequest("Meeting", start, List.of()), "calendar-adjacent-event");
 
         var result = service.createTimeBlock(

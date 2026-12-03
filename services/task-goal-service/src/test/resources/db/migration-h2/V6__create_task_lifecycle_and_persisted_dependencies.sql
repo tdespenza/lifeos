@@ -8,6 +8,8 @@ CREATE TABLE task (
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
     completed_at TIMESTAMP WITH TIME ZONE,
     canceled_at TIMESTAMP WITH TIME ZONE,
+    priority INTEGER NOT NULL DEFAULT 3,
+    due_at TIMESTAMP WITH TIME ZONE,
     version BIGINT NOT NULL DEFAULT 0,
     CONSTRAINT pk_task PRIMARY KEY (id),
     CONSTRAINT ck_task_lifecycle_state CHECK (
@@ -15,6 +17,7 @@ CREATE TABLE task (
         OR (status = 'COMPLETED' AND completed_at IS NOT NULL AND canceled_at IS NULL)
         OR (status = 'CANCELED' AND completed_at IS NULL AND canceled_at IS NOT NULL)
     ),
+    CONSTRAINT ck_task_priority CHECK (priority BETWEEN 0 AND 4),
     CONSTRAINT ck_task_version CHECK (version >= 0)
 );
 

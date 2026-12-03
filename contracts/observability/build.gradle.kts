@@ -4,6 +4,7 @@ plugins {
 
 dependencies {
     api("org.springframework.boot:spring-boot-autoconfigure:4.1.3")
+    api("org.springframework.boot:spring-boot-restclient:4.1.3")
     api("org.springframework:spring-web:7.0.11")
     api("io.opentelemetry:opentelemetry-api:1.49.0")
 

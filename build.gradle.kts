@@ -173,6 +173,7 @@ allprojects {
         dependencies {
             implementation(project(":contracts:observability"))
             implementation("org.springframework.boot:spring-boot-jackson2")
+            implementation("org.springframework.boot:spring-boot-restclient")
         }
 
         val testSourceSet = extensions.getByType<SourceSetContainer>().getByName("test")

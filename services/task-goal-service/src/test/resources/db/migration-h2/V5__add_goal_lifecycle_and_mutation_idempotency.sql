@@ -37,7 +37,7 @@ CREATE TABLE goal_mutation_idempotency (
     CONSTRAINT uk_goal_mutation_idempotency_scope_key
         UNIQUE (actor_account_id, tenant_id, goal_id, operation, idempotency_key_hash),
     CONSTRAINT ck_goal_mutation_idempotency_operation
-        CHECK (operation = 'UPDATE' OR operation = 'COMPLETE' OR operation = 'ARCHIVE'),
+        CHECK (operation IN ('UPDATE', 'COMPLETE', 'ARCHIVE')),
     CONSTRAINT ck_goal_mutation_idempotency_expected_version
         CHECK (expected_version >= 0),
     CONSTRAINT ck_goal_mutation_idempotency_result_version

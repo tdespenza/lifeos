@@ -9,12 +9,23 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.UUID;
 import org.flywaydb.core.Flyway;
+import org.h2.jdbcx.JdbcConnectionPool;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /** Verifies the supported one-time baseline path for a pre-owner-scoped goal schema. */
 class TaskGoalFlywayMigrationTest {
 
     private static final String H2_MIGRATION_LOCATION = "classpath:db/migration-h2";
+    private JdbcConnectionPool flywayConnectionPool;
+
+    @AfterEach
+    void closeFlywayConnectionPool() {
+        if (flywayConnectionPool != null) {
+            flywayConnectionPool.dispose();
+            flywayConnectionPool = null;
+        }
+    }
 
     @Test
     void appliesV2ThroughV6ToAnExistingV1BaselinedSchemaWithoutInventingOwnership() throws Exception {
@@ -39,8 +50,12 @@ class TaskGoalFlywayMigrationTest {
             }
         }
 
+        // H2 2.4.240 compiles CHECK constraints with the creating session; retain its
+        // pooled connection while the assertions exercise the migrated schema.
+        flywayConnectionPool = JdbcConnectionPool.create(databaseUrl, "sa", "");
+        flywayConnectionPool.setMaxConnections(1);
         Flyway.configure()
-                .dataSource(databaseUrl, "sa", "")
+                .dataSource(flywayConnectionPool)
                 // H2 cannot parse PostgreSQL's CREATE INDEX CONCURRENTLY in the production V3.
                 .locations(H2_MIGRATION_LOCATION)
                 .baselineOnMigrate(true)

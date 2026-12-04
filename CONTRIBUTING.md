@@ -11,6 +11,13 @@ To build and run this project locally you need:
 
 No local Gradle install is required — use the wrapper (`./gradlew`), which pins the exact Gradle version the project builds with.
 
+The desktop shell requires `LIFEOS_API_BASE_URL` to be an HTTPS origin, such as
+`https://api.example.com`, with a certificate trusted by the Java runtime. It does
+not fall back to the local HTTP gateway. Configure a TLS gateway before using
+desktop authentication; paths, credentials, queries, and fragments are not
+valid in this setting. Desktop authentication is still memory-only and does
+not yet resume sessions from platform secure storage.
+
 ## Getting started
 
 ```bash

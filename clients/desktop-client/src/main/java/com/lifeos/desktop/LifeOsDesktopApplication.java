@@ -32,18 +32,24 @@ import javafx.stage.Stage;
 public final class LifeOsDesktopApplication extends Application {
 
     private static final Pattern ACCESS_TOKEN = Pattern.compile("\\\"accessToken\\\"\\s*:\\s*\\\"([^\\\"]+)\\\"");
-    private static final URI API_BASE = URI.create(System.getenv().getOrDefault("LIFEOS_API_BASE_URL", "http://localhost:8080"));
     private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2))
+            .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
     private Stage stage;
+    private URI apiBase;
     private String accessToken;
 
     @Override
     public void start(Stage primaryStage) {
         stage = primaryStage;
         stage.setTitle("LifeOS");
+        try {
+            apiBase = ApiOrigin.parse(System.getenv("LIFEOS_API_BASE_URL")).uri();
+        } catch (IllegalArgumentException exception) {
+            apiBase = null;
+        }
         showAuthentication();
     }
 
@@ -71,13 +77,17 @@ public final class LifeOsDesktopApplication extends Application {
         Button submit = new Button("Sign in");
         submit.setDefaultButton(true);
         submit.setAccessibleText("Submit authentication request");
+        if (apiBase == null) {
+            status.setText("Configure LIFEOS_API_BASE_URL as an HTTPS origin, then restart LifeOS.");
+            submit.setDisable(true);
+        }
 
         register.selectedProperty().addListener((observable, oldValue, selected) -> {
             title.setText(selected ? "Create your LifeOS account" : "Sign in to LifeOS");
             submit.setText(selected ? "Create account" : "Sign in");
             displayName.setVisible(selected);
             displayName.setManaged(selected);
-            status.setText("");
+            if (apiBase != null) status.setText("");
         });
         submit.setOnAction(event -> {
             String emailValue = email.getText().strip();
@@ -134,8 +144,8 @@ public final class LifeOsDesktopApplication extends Application {
                 .orTimeout(8, java.util.concurrent.TimeUnit.SECONDS);
     }
 
-    private static HttpRequest jsonRequest(String path, String body, String idempotencyKey) {
-        HttpRequest.Builder builder = HttpRequest.newBuilder(API_BASE.resolve(path))
+    private HttpRequest jsonRequest(String path, String body, String idempotencyKey) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(apiBase.resolve(path))
                 .timeout(Duration.ofSeconds(8))
                 .header("Accept", "application/json")
                 .header("Content-Type", "application/json")
@@ -247,7 +257,7 @@ public final class LifeOsDesktopApplication extends Application {
             return;
         }
         status.setText("Loading bounded owner-scoped data…");
-        sendDestination(HttpRequest.newBuilder(API_BASE.resolve(path))
+        sendDestination(HttpRequest.newBuilder(apiBase.resolve(path))
                 .timeout(Duration.ofSeconds(5))
                 .header("Accept", "application/json")
                 .header("Authorization", "Bearer " + accessToken)
@@ -299,7 +309,7 @@ public final class LifeOsDesktopApplication extends Application {
         var action = actionDialog.showAndWait();
         if (action.isEmpty() || action.get().isBlank()) return;
         String body = "{\"actionItem\":\"" + jsonEscape(action.get().strip()) + "\",\"priority\":3,\"dueAt\":null}";
-        HttpRequest request = HttpRequest.newBuilder(API_BASE.resolve(
+        HttpRequest request = HttpRequest.newBuilder(apiBase.resolve(
                         "/api/v1/media/sessions/" + sessionId + "/post-session/tasks"))
                 .timeout(Duration.ofSeconds(8))
                 .header("Accept", "application/json")

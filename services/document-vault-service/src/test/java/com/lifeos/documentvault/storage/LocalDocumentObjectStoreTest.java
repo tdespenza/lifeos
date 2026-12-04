@@ -79,6 +79,22 @@ class LocalDocumentObjectStoreTest {
     }
 
     @Test
+    void boundedReadEnforcesTheByteCeilingAndDeadline() {
+        LocalDocumentObjectStore store = store(Clock.systemUTC());
+        byte[] content = "x".repeat(8192).getBytes(StandardCharsets.UTF_8);
+        StagedDocumentObject staged = store.stage(new ByteArrayInputStream(content),
+                DocumentContentType.PLAIN_TEXT, 8193, Duration.ofSeconds(1));
+        String reference = store.promote(staged, UUID.randomUUID()).objectReference();
+        assertThat(store.read(reference, content.length, staged.checksumSha256(), 8192, Duration.ofSeconds(1)))
+                .isEqualTo(content);
+        assertThatThrownBy(() -> store.read(reference, content.length, staged.checksumSha256(), 8191, Duration.ofSeconds(1)))
+                .isInstanceOf(DocumentObjectStorageException.class);
+        LocalDocumentObjectStore expiring = store(new ExpiringClock());
+        assertThatThrownBy(() -> expiring.read(reference, content.length, staged.checksumSha256(), 8192, Duration.ofMillis(1)))
+                .isInstanceOf(DocumentUploadDeadlineExceededException.class);
+    }
+
+    @Test
     void extractsOnlyABoundedUtf8PrefixForPlainTextSearch() {
         LocalDocumentObjectStore store = store(Clock.systemUTC());
         StagedDocumentObject staged = store.stage(

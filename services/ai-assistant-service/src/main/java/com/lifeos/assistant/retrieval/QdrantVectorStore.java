@@ -70,34 +70,6 @@ public class QdrantVectorStore {
         }
     }
 
-    public SearchResult fetchDocument(UUID ownerAccountId, UUID documentId) {
-        if (!properties.isEnabled() || ownerAccountId == null || documentId == null) {
-            return SearchResult.unavailable();
-        }
-        if (!permits.tryAcquire()) {
-            return SearchResult.unavailable();
-        }
-        try {
-            JsonNode response = restClient.post()
-                    .uri("/collections/{collection}/points/scroll", properties.getCollection())
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .headers(headers -> addApiKey(headers))
-                    .body(Map.of(
-                            "limit", properties.getMaxChunksPerDocument(),
-                            "with_payload", true,
-                            "filter", Map.of("must", List.of(
-                                    Map.of("key", "owner_account_id", "match", Map.of("value", ownerAccountId.toString())),
-                                    Map.of("key", "document_id", "match", Map.of("value", documentId.toString()))))))
-                    .retrieve()
-                    .body(JsonNode.class);
-            return parse(response);
-        } catch (RuntimeException exception) {
-            return SearchResult.unavailable();
-        } finally {
-            permits.release();
-        }
-    }
-
     private SearchResult parse(JsonNode response) {
         if (response == null || !response.has("result")) {
             return SearchResult.unavailable();

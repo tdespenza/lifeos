@@ -124,19 +124,27 @@ provider and never written to the assistant database or logs. An empty index ret
 Qdrant or provider returns `503 GROUNDED_ANSWER_UNAVAILABLE`; the service never falls back to an
 unbounded PostgreSQL scan or invents an answer. Grounded questions and document summaries require
 active Profile AI personalization consent with the `DOCUMENTS` context category; missing or
-revoked consent returns `403 DOCUMENT_AI_NOT_AUTHORIZED` before vector retrieval.
+revoked consent returns `403 DOCUMENT_AI_NOT_AUTHORIZED` before evidence retrieval.
 
-`POST /api/v1/assistant/documents/{documentId}/summary` uses the same owner-filtered index and
-returns `documentVersion`, bounded `sourceChunkIds`, and a generated summary. The authenticated
+`POST /api/v1/assistant/documents/{documentId}/summary` obtains a bounded authorized snapshot
+directly from Vault and returns `documentVersion`, `sourceChunkIds`, and a generated summary. The authenticated
 Profile must have active AI personalization consent with the `DOCUMENTS` context category; a
-missing or revoked category returns `403 DOCUMENT_AI_NOT_AUTHORIZED` before retrieval. Older
-indexed versions are ignored in favor of the highest indexed version, and chunks from another
-document are discarded defensively. Missing, cross-owner, unindexed, or unavailable documents
+missing or revoked category returns `403 DOCUMENT_AI_NOT_AUTHORIZED` before retrieval. The
+metadata version is rechecked after object extraction, including version zero. Missing, cross-owner,
+unreadable, oversized, unsupported, or unavailable documents
 produce the same bounded `503` response, so document existence is not disclosed. The local
 deterministic provider labels its extractive output `local-deterministic/rules-v1`; this is a
 bounded development workflow, not a claim of production model quality.
 
-For the local reference stack, start Qdrant explicitly and opt both services in:
+Only complete nonblank UTF-8 plain text, CSV and Markdown objects up to 8,192 bytes are supported;
+the configured prompt budget may impose a smaller limit. PDF, Office, HTML and images are not
+supported. Results are ephemeral. The source IDs identify the original Vault chunks: recognized
+PII is redacted from the provider prompt, and prompt-injection patterns are rejected. Configure the
+independent `assistant.vault` workload credential and Vault URL over HTTPS outside loopback; the
+token must match Vault's assistant projection token. No malware scanner is provided. See
+[ADR-052](../adr/ADR-052-authorized-document-summary-evidence.md).
+
+For grounded-question search in the local reference stack, start Qdrant explicitly and opt both services in:
 `docker compose --env-file infrastructure/docker-compose/.env -f infrastructure/docker-compose/docker-compose.yml --profile vector up -d qdrant`,
 then set `QDRANT_ENABLED=true` and `DOCUMENT_VAULT_QDRANT_ENABLED=true` in the untracked service
 environment. The local profile is loopback-only and unauthenticated; it is not a production

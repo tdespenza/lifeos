@@ -27,12 +27,8 @@ returns a structured retryable `503` and never falls back to a full database sca
 claims. The default embedding is deterministic and bounded for local contract testing only; a
 reviewed model embedding adapter is required for production semantic quality.
 
-Document summaries additionally require active Profile AI personalization consent with the
-`DOCUMENTS` context category. Retrieval is pinned to the highest indexed version for the requested
-document, rejects invalid negative versions, and returns the bounded chunk UUIDs used by the
-provider. A local deterministic provider may produce an extractive, clearly labeled summary when
-explicitly enabled; provider-backed generation and production embedding quality remain deployment
-responsibilities.
+Document summaries require Profile `DOCUMENTS` consent and obtain an authoritative Vault evidence
+snapshot instead of reading this projection; see [ADR-052](ADR-052-authorized-document-summary-evidence.md).
 
 ## Consequences
 

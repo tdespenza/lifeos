@@ -49,7 +49,8 @@ import org.springframework.test.web.servlet.MvcResult;
     "document-vault.idempotency-secret=contract-idempotency-secret",
     "document-vault.audit-client-fingerprint-secret=contract-audit-secret",
     "document-vault.proof-outbox.relay-enabled=false",
-    "identity.workload-token=contract-workload-token"
+    "identity.workload-token=contract-workload-token",
+    "document-vault.assistant-projection.workload-token=evidence-workload-token"
 })
 @AutoConfigureMockMvc
 class DocumentVaultControllerContractTest {
@@ -100,6 +101,45 @@ class DocumentVaultControllerContractTest {
         documentRepository.deleteAll();
         subject = subject();
         when(accessService.authenticate(anyString())).thenAnswer(invocation -> subject);
+    }
+
+    @Test
+    void evidenceRequiresWorkloadAndReturnsOnlyOwnerScopedVerifiedText() throws Exception {
+        MvcResult uploaded = mockMvc.perform(multipart("/api/v1/documents")
+                        .file(new MockMultipartFile("file", "ignored.txt", "text/plain",
+                                "A readable document".getBytes(StandardCharsets.UTF_8)))
+                        .header(HttpHeaders.AUTHORIZATION, BEARER)
+                        .header("Idempotency-Key", "evidence-upload")
+                        .param("title", "Evidence"))
+                .andExpect(status().isCreated()).andReturn();
+        UUID documentId = UUID.fromString(objectMapper.readTree(uploaded.getResponse().getContentAsString())
+                .path("id").asText());
+        String body = evidenceRequest(subject, documentId);
+        mockMvc.perform(post("/api/v1/internal/assistant/document-evidence")
+                        .header("X-LifeOS-Workload-Identity", "ai-assistant-service")
+                        .header("X-LifeOS-Workload-Token", "wrong")
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/v1/internal/assistant/document-evidence")
+                        .header("X-LifeOS-Workload-Identity", "ai-assistant-service")
+                        .header("X-LifeOS-Workload-Token", "evidence-workload-token")
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.documentVersion").value(0))
+                .andExpect(jsonPath("$.chunks[0].text").value("A readable document"))
+                .andExpect(jsonPath("$.objectReference").doesNotExist());
+        mockMvc.perform(post("/api/v1/internal/assistant/document-evidence")
+                        .header("X-LifeOS-Workload-Identity", "ai-assistant-service")
+                        .header("X-LifeOS-Workload-Token", "evidence-workload-token")
+                        .contentType(MediaType.APPLICATION_JSON).content(evidenceRequest(subject(), documentId)))
+                .andExpect(status().isNotFound());
+    }
+
+    private static String evidenceRequest(DocumentVaultSubject subject, UUID documentId) {
+        return """
+                {"subjectId":"%s","sessionId":"%s","authenticationMethod":"%s",
+                 "accessTokenProof":"%s","documentId":"%s","maxCharacters":1024}
+                """.formatted(subject.accountId(), subject.sessionId(), subject.authenticationMethod(),
+                        subject.accessTokenProof(), documentId);
     }
 
     @Test

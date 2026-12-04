@@ -96,7 +96,7 @@ public final class AssistantDtos {
         }
     }
 
-    public record DocumentSummaryRequest(@Max(2_048) Integer maxOutputTokens) {
+    public record DocumentSummaryRequest(Integer maxOutputTokens) {
     }
 
     public record DocumentSummaryResponse(

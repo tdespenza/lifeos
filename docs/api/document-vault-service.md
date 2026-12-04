@@ -13,7 +13,7 @@ URLs remain available for local development and service-level verification.
 
 ## Security and authorization boundary
 
-Every endpoint requires `Authorization: Bearer <LifeOS access token>`. The service validates the
+Public document endpoints require `Authorization: Bearer <LifeOS access token>`. The service validates the
 bearer with Identity using the `document-vault-service` workload credential, then requests an
 exact V2 decision using only service-derived facts:
 
@@ -31,6 +31,15 @@ missing ID and an ID belonging to another account therefore both return the same
 body and never disclose an object reference, filename, title, tag, checksum, or ownership fact.
 An explicit Identity policy denial is `403`; validation/decision/audit dependency failure is
 fail-closed `503` with `Retry-After: 1`.
+
+The internal `POST /api/v1/internal/assistant/document-evidence` endpoint authenticates the
+assistant workload using `document-vault.assistant-projection.workload-identity` and
+`document-vault.assistant-projection.workload-token`. Its default token is empty and fails closed.
+It reconstructs the subject from the trusted workload's Identity proof and obtains the same
+owner-scoped Identity READ decision. The response contains complete bounded text and the current
+metadata version only after verifying the object length and checksum and rechecking the version.
+Absent and denied documents share a generic response. See
+[ADR-052](../adr/ADR-052-authorized-document-summary-evidence.md) for format limits.
 
 Every request has a validated or generated `X-Correlation-ID`. ECS logs, OpenTelemetry tracing,
 Prometheus, and the redacted audit table exclude bearer values, raw idempotency keys, client

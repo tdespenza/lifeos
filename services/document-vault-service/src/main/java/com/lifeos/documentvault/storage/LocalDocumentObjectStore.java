@@ -1,6 +1,7 @@
 package com.lifeos.documentvault.storage;
 
 import com.lifeos.documentvault.config.DocumentVaultStorageProperties;
+import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -23,6 +24,13 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -47,6 +55,8 @@ public class LocalDocumentObjectStore implements DocumentObjectStore {
     private final DocumentOcrExtractor ocrExtractor;
     private final Path stagingRoot;
     private final Path objectRoot;
+    private final ExecutorService readExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    private final Semaphore readPermits = new Semaphore(8, true);
 
     public LocalDocumentObjectStore(DocumentVaultStorageProperties properties, Clock documentVaultClock) {
         this(properties, documentVaultClock, DocumentOcrExtractor.disabled());
@@ -163,9 +173,49 @@ public class LocalDocumentObjectStore implements DocumentObjectStore {
             int maxBytes, Duration deadline) {
         if (expectedLength < 1 || maxBytes < 1 || expectedLength > maxBytes
                 || checksumSha256 == null || !checksumSha256.matches("[0-9a-f]{64}")
-                || deadline == null || deadline.isNegative() || deadline.isZero()) {
+                || deadline == null || deadline.compareTo(Duration.ofMillis(1)) < 0
+                || deadline.compareTo(Duration.ofSeconds(30)) > 0) {
             throw new DocumentObjectStorageException();
         }
+        Future<byte[]> future;
+        try {
+            future = readExecutor.submit(() -> {
+                if (!readPermits.tryAcquire()) {
+                    throw new DocumentObjectStorageException();
+                }
+                try {
+                    return readObject(objectReference, expectedLength, checksumSha256, maxBytes, deadline);
+                } finally {
+                    readPermits.release();
+                }
+            });
+        } catch (RuntimeException exception) {
+            throw new DocumentObjectStorageException();
+        }
+        try {
+            return future.get(deadline.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (InterruptedException exception) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new DocumentObjectStorageException();
+        } catch (TimeoutException exception) {
+            future.cancel(true);
+            throw new DocumentUploadDeadlineExceededException();
+        } catch (ExecutionException exception) {
+            if (exception.getCause() instanceof DocumentUploadDeadlineExceededException deadlineException) {
+                throw deadlineException;
+            }
+            throw new DocumentObjectStorageException();
+        }
+    }
+
+    @PreDestroy
+    void closeReads() {
+        readExecutor.shutdownNow();
+    }
+
+    private byte[] readObject(String objectReference, long expectedLength, String checksumSha256,
+            int maxBytes, Duration deadline) {
         ObjectReference reference = ObjectReference.parse(objectReference);
         Instant deadlineAt = clock.instant().plus(deadline);
         try (DirectoryStream<Path> root = Files.newDirectoryStream(objectRoot)) {

@@ -15,6 +15,12 @@ public interface DocumentObjectStore {
 
     StoredDocumentObject promote(StagedDocumentObject staged, UUID documentId);
 
+    /** Reads an entire bounded object only after validating its length and digest. */
+    default byte[] read(String objectReference, long expectedLength, String checksumSha256,
+            int maxBytes, Duration deadline) {
+        throw new DocumentObjectStorageException();
+    }
+
     void discard(StagedDocumentObject staged);
 
     void delete(String objectReference);

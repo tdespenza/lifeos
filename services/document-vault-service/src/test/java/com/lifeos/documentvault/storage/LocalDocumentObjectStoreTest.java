@@ -53,6 +53,32 @@ class LocalDocumentObjectStoreTest {
     }
 
     @Test
+    void boundedReadRejectsAlteredOrUnsafeObjects() throws Exception {
+        LocalDocumentObjectStore store = store(Clock.systemUTC());
+        byte[] content = "private document".getBytes(StandardCharsets.UTF_8);
+        StagedDocumentObject staged = store.stage(new ByteArrayInputStream(content),
+                DocumentContentType.PLAIN_TEXT, 1_024, Duration.ofSeconds(1));
+        UUID documentId = UUID.randomUUID();
+        String reference = store.promote(staged, documentId).objectReference();
+
+        assertThat(store.read(reference, content.length, staged.checksumSha256(), content.length,
+                Duration.ofSeconds(1))).isEqualTo(content);
+        assertThatThrownBy(() -> store.read(reference, content.length, staged.checksumSha256(), content.length - 1,
+                Duration.ofSeconds(1))).isInstanceOf(DocumentObjectStorageException.class);
+        assertThatThrownBy(() -> store.read("local:../../etc:passwd", content.length, staged.checksumSha256(), 1_024,
+                Duration.ofSeconds(1))).isInstanceOf(DocumentObjectStorageException.class);
+        Path object = temporaryDirectory.resolve("objects").resolve(documentId.toString())
+                .resolve(staged.stagingId() + ".blob");
+        Files.writeString(object, "altered content!");
+        assertThatThrownBy(() -> store.read(reference, content.length, staged.checksumSha256(), 1_024,
+                Duration.ofSeconds(1))).isInstanceOf(DocumentObjectStorageException.class);
+        Files.delete(object);
+        Files.createSymbolicLink(object, temporaryDirectory.resolve("outside"));
+        assertThatThrownBy(() -> store.read(reference, content.length, staged.checksumSha256(), 1_024,
+                Duration.ofSeconds(1))).isInstanceOf(DocumentObjectStorageException.class);
+    }
+
+    @Test
     void extractsOnlyABoundedUtf8PrefixForPlainTextSearch() {
         LocalDocumentObjectStore store = store(Clock.systemUTC());
         StagedDocumentObject staged = store.stage(

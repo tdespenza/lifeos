@@ -5,18 +5,23 @@ import java.io.IOException;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.channels.Channels;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.SecureDirectoryStream;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributeView;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -150,6 +155,54 @@ public class LocalDocumentObjectStore implements DocumentObjectStore {
             return new StoredDocumentObject("local:" + documentId + ":" + staged.stagingId());
         } catch (IOException exception) {
             throw new DocumentObjectStorageException(exception);
+        }
+    }
+
+    @Override
+    public byte[] read(String objectReference, long expectedLength, String checksumSha256,
+            int maxBytes, Duration deadline) {
+        if (expectedLength < 1 || maxBytes < 1 || expectedLength > maxBytes
+                || checksumSha256 == null || !checksumSha256.matches("[0-9a-f]{64}")
+                || deadline == null || deadline.isNegative() || deadline.isZero()) {
+            throw new DocumentObjectStorageException();
+        }
+        ObjectReference reference = ObjectReference.parse(objectReference);
+        Instant deadlineAt = clock.instant().plus(deadline);
+        try (DirectoryStream<Path> root = Files.newDirectoryStream(objectRoot)) {
+            if (!(root instanceof SecureDirectoryStream<Path> secureRoot)) {
+                throw new DocumentObjectStorageException();
+            }
+            try (SecureDirectoryStream<Path> directory = secureRoot.newDirectoryStream(
+                    Path.of(reference.documentId().toString()), LinkOption.NOFOLLOW_LINKS)) {
+                Path filename = Path.of(reference.stagingId() + ".blob");
+                if (!directory.getFileAttributeView(filename, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+                        .readAttributes().isRegularFile()) {
+                    throw new DocumentObjectStorageException();
+                }
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                try (InputStream input = Channels.newInputStream(directory.newByteChannel(
+                                filename, Set.of(StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)));
+                        ByteArrayOutputStream output = new ByteArrayOutputStream((int) expectedLength)) {
+                    byte[] buffer = new byte[Math.min(BUFFER_SIZE, maxBytes)];
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        checkDeadline(deadlineAt);
+                        if (count > maxBytes - output.size()) {
+                            throw new DocumentObjectStorageException();
+                        }
+                        digest.update(buffer, 0, count);
+                        output.write(buffer, 0, count);
+                    }
+                    checkDeadline(deadlineAt);
+                    if (output.size() != expectedLength
+                            || !MessageDigest.isEqual(digest.digest(), HexFormat.of().parseHex(checksumSha256))) {
+                        throw new DocumentObjectStorageException();
+                    }
+                    return output.toByteArray();
+                }
+            }
+        } catch (IOException | NoSuchAlgorithmException exception) {
+            throw new DocumentObjectStorageException();
         }
     }
 

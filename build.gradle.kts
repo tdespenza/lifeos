@@ -175,6 +175,7 @@ allprojects {
             implementation("org.springframework.boot:spring-boot-jackson2")
             implementation("org.springframework.boot:spring-boot-restclient")
             testImplementation(platform("org.testcontainers:testcontainers-bom:2.0.5"))
+            testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
         }
 
         val testSourceSet = extensions.getByType<SourceSetContainer>().getByName("test")

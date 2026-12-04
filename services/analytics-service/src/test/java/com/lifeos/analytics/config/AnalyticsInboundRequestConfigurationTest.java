@@ -25,7 +25,7 @@ class AnalyticsInboundRequestConfigurationTest {
                 .analyticsInboundRequestTimeoutCustomizer(properties)
                 .customize(factory);
         Connector connector = new Connector();
-        factory.getTomcatConnectorCustomizers().forEach(customizer -> customizer.customize(connector));
+        factory.getConnectorCustomizers().forEach(customizer -> customizer.customize(connector));
         Http11NioProtocol protocol = (Http11NioProtocol) connector.getProtocolHandler();
 
         assertThat(protocol.getConnectionTimeout()).isEqualTo(7_000);

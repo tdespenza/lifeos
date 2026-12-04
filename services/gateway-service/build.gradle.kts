@@ -29,6 +29,8 @@ dependencies {
     implementation(project(":contracts:grpc-contracts"))
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-graphql")
+    // 25.2 refreshes GraphQL Java's shaded Guava copy to the fixed 33.8.0 line.
+    implementation("com.graphql-java:graphql-java:25.2")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-data-redis")
     implementation("org.springframework.boot:spring-boot-starter-validation")
@@ -36,13 +38,7 @@ dependencies {
     implementation("io.micrometer:micrometer-tracing-bridge-otel")
     implementation("io.opentelemetry:opentelemetry-exporter-otlp")
     implementation("io.grpc:grpc-netty-shaded:1.83.1")
-    implementation("com.google.guava:guava:33.8.0-jre")
-
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testImplementation("org.testcontainers:testcontainers")
-}
-
-configurations.configureEach {
-    resolutionStrategy.force("com.google.guava:guava:33.8.0-jre")
 }

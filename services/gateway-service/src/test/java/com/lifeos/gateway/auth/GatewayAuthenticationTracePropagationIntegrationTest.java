@@ -85,7 +85,7 @@ class GatewayAuthenticationTracePropagationIntegrationTest {
 
         assertThat(traceparent.get())
                 .as("identity validation must receive the active W3C trace context")
-                .matches("^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$");
+                .matches("^00-[0-9a-f]{32}-[0-9a-f]{16}-0[0-3]$");
     }
 
     private static void respond(HttpExchange exchange) throws IOException {

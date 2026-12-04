@@ -10,7 +10,7 @@ import org.apache.catalina.connector.Connector;
 import org.apache.coyote.ProtocolHandler;
 import org.apache.coyote.http11.Http11NioProtocol;
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.web.embedded.tomcat.TomcatServletWebServerFactory;
+import org.springframework.boot.tomcat.servlet.TomcatServletWebServerFactory;
 
 /** Focused connector tests for the identity service's inbound deadline policy. */
 class IdentityInboundRequestConfigurationTest {
@@ -24,7 +24,7 @@ class IdentityInboundRequestConfigurationTest {
 
         configuration.identityInboundRequestTimeoutCustomizer(properties).customize(factory);
         Connector connector = new Connector();
-        factory.getTomcatConnectorCustomizers().forEach(customizer -> customizer.customize(connector));
+        factory.getConnectorCustomizers().forEach(customizer -> customizer.customize(connector));
         Http11NioProtocol protocol = (Http11NioProtocol) connector.getProtocolHandler();
 
         assertThat(protocol.getConnectionTimeout()).isEqualTo(7_000);

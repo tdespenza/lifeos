@@ -9,18 +9,30 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.UUID;
 import org.flywaydb.core.Flyway;
+import org.h2.jdbcx.JdbcConnectionPool;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 /** Verifies the supported one-time baseline path for a pre-owner-scoped goal schema. */
 class TaskGoalFlywayMigrationTest {
 
     private static final String H2_MIGRATION_LOCATION = "classpath:db/migration-h2";
+    private JdbcConnectionPool flywayConnectionPool;
+
+    @AfterEach
+    void closeFlywayConnectionPool() {
+        if (flywayConnectionPool != null) {
+            flywayConnectionPool.dispose();
+            flywayConnectionPool = null;
+        }
+    }
 
     @Test
     void appliesV2ThroughV6ToAnExistingV1BaselinedSchemaWithoutInventingOwnership() throws Exception {
         String databaseUrl = "jdbc:h2:mem:task-goal-flyway-v2;MODE=PostgreSQL;DB_CLOSE_DELAY=-1";
         UUID legacyGoalId = UUID.randomUUID();
-        try (Connection connection = DriverManager.getConnection(databaseUrl, "sa", "");
+        flywayConnectionPool = JdbcConnectionPool.create(databaseUrl, "sa", "");
+        try (Connection connection = flywayConnectionPool.getConnection();
                 Statement statement = connection.createStatement()) {
             statement.execute("""
                     CREATE TABLE goal (
@@ -39,8 +51,10 @@ class TaskGoalFlywayMigrationTest {
             }
         }
 
+        // H2 2.4.240 compiles CHECK constraints with the creating session; retain its
+        // pooled connection while the assertions exercise the migrated schema.
         Flyway.configure()
-                .dataSource(databaseUrl, "sa", "")
+                .dataSource(flywayConnectionPool)
                 // H2 cannot parse PostgreSQL's CREATE INDEX CONCURRENTLY in the production V3.
                 .locations(H2_MIGRATION_LOCATION)
                 .baselineOnMigrate(true)

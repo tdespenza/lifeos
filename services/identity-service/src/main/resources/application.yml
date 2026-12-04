@@ -4,6 +4,9 @@ spring:
   threads:
     virtual:
       enabled: true
+  http:
+    converters:
+      preferred-json-mapper: jackson2
   datasource:
     # Database coordinates and credentials are deployment secrets. There are intentionally no
     # production defaults: a missing or blank value must prevent startup instead of silently

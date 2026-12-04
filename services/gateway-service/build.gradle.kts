@@ -22,15 +22,15 @@ tasks.withType<JavaExec>().configureEach {
     jvmArgs("--enable-preview")
 }
 
-// Spring Boot 3.5.16 manages Netty 4.1.135.Final through Lettuce. Override the
-// BOM property until the next Spring Boot BOM carries the fixed 4.1.136.Final
-// release (CVE-2026-59901); keep every Netty component on one compatible line.
-extra["netty.version"] = "4.1.136.Final"
+// Keep Netty on a single patched line for CVE-2026-75595.
+extra["netty.version"] = "4.2.17.Final"
 
 dependencies {
     implementation(project(":contracts:grpc-contracts"))
-    implementation("org.springframework.boot:spring-boot-starter-web")
+    implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-graphql")
+    // 25.2 refreshes GraphQL Java's shaded Guava copy to the fixed 33.8.0 line.
+    implementation("com.graphql-java:graphql-java:25.2")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-data-redis")
     implementation("org.springframework.boot:spring-boot-starter-validation")
@@ -38,8 +38,7 @@ dependencies {
     implementation("io.micrometer:micrometer-tracing-bridge-otel")
     implementation("io.opentelemetry:opentelemetry-exporter-otlp")
     implementation("io.grpc:grpc-netty-shaded:1.83.1")
-
     testImplementation("org.springframework.boot:spring-boot-starter-test")
-    testImplementation("org.testcontainers:junit-jupiter")
+    testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testImplementation("org.testcontainers:testcontainers")
 }

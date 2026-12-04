@@ -20,6 +20,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.http.MediaType;
+import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -45,6 +46,8 @@ class PasskeyRegistrationControllerTest {
     void setUp() {
         mvc = MockMvcBuilders.standaloneSetup(
                         new PasskeyRegistrationController(registrationService, validationService, clientAddressResolver))
+                .setMessageConverters(new MappingJackson2HttpMessageConverter(
+                        new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules()))
                 .build();
         org.mockito.Mockito.lenient().when(clientAddressResolver.resolve(any())).thenReturn("127.0.0.1");
         org.mockito.Mockito.lenient().when(validationService.validate("access-token"))

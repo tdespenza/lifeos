@@ -4,20 +4,20 @@ plugins {
     id("io.spring.dependency-management")
 }
 
-// Spring Boot 3.5.16 manages Netty 4.1.135.Final through Lettuce. Override the
-// BOM property until the next Spring Boot BOM carries the fixed 4.1.136.Final
-// release (CVE-2026-59901); keep every Netty component on one compatible line.
-extra["netty.version"] = "4.1.136.Final"
+// Keep Netty on a single patched line for CVE-2026-75595.
+extra["netty.version"] = "4.2.17.Final"
 
 dependencies {
+    testImplementation("org.springframework.boot:spring-boot-starter-data-jpa-test")
+    testImplementation("org.springframework.boot:spring-boot-starter-flyway-test")
     implementation(project(":contracts:event-contracts"))
-    implementation("org.springframework.boot:spring-boot-starter-web")
+    implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-data-jpa")
     implementation("org.springframework.boot:spring-boot-starter-data-redis")
-    implementation("org.springframework.kafka:spring-kafka")
+    implementation("org.springframework.boot:spring-boot-starter-kafka")
     implementation("org.springframework.boot:spring-boot-starter-validation")
-    implementation("org.flywaydb:flyway-core")
+    implementation("org.springframework.boot:spring-boot-starter-flyway")
     implementation("org.springframework.security:spring-security-crypto")
     implementation("org.springframework.security:spring-security-oauth2-jose")
     implementation("com.yubico:webauthn-server-core:2.9.0")

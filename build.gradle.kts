@@ -172,6 +172,8 @@ allprojects {
 
         dependencies {
             implementation(project(":contracts:observability"))
+            implementation("org.springframework.boot:spring-boot-micrometer-tracing")
+            implementation("org.springframework.boot:spring-boot-micrometer-tracing-opentelemetry")
             implementation("org.springframework.boot:spring-boot-jackson2")
             implementation("org.springframework.boot:spring-boot-restclient")
             testImplementation(platform("org.testcontainers:testcontainers-bom:2.0.5"))

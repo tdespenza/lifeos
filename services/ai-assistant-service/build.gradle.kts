@@ -11,7 +11,7 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-data-jpa")
     implementation("org.springframework.boot:spring-boot-starter-validation")
     implementation("org.springframework.kafka:spring-kafka")
-    implementation("org.flywaydb:flyway-core")
+    implementation("org.springframework.boot:spring-boot-starter-flyway")
     implementation(platform("org.mongodb:mongodb-driver-bom:5.5.2"))
     implementation("org.mongodb:mongodb-driver-sync")
     implementation("io.micrometer:micrometer-registry-prometheus")

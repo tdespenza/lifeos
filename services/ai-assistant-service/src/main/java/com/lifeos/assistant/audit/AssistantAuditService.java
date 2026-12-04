@@ -53,12 +53,14 @@ public class AssistantAuditService {
                     outputFingerprint,
                     clientFingerprint,
                     auditHash(record, inputFingerprint, outputFingerprint, clientFingerprint)));
-            outboxRepository.saveAndFlush(new AiAuditHashOutboxEvent(
-                    auditEvent,
-                    com.lifeos.events.v1.EventContract.AI_AUDIT_HASH_REQUESTED_V1_TYPE,
-                    com.lifeos.events.v1.EventContract.AI_AUDIT_HASH_REQUESTED_V1_TOPIC,
-                    eventFactory.createPayload(auditEvent),
-                    auditEvent.getOccurredAt()));
+            if (auditEvent.getOwnerAccountId() != null && auditEvent.getConversationId() != null) {
+                outboxRepository.saveAndFlush(new AiAuditHashOutboxEvent(
+                        auditEvent,
+                        com.lifeos.events.v1.EventContract.AI_AUDIT_HASH_REQUESTED_V1_TYPE,
+                        com.lifeos.events.v1.EventContract.AI_AUDIT_HASH_REQUESTED_V1_TOPIC,
+                        eventFactory.createPayload(auditEvent),
+                        auditEvent.getOccurredAt()));
+            }
         } catch (AssistantAuditUnavailableException exception) {
             throw exception;
         } catch (RuntimeException exception) {

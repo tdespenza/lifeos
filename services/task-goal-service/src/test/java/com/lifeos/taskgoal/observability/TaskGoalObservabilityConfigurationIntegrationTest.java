@@ -8,7 +8,8 @@ import io.micrometer.prometheusmetrics.PrometheusMeterRegistry;
 import io.micrometer.tracing.Tracer;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
+import org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfigureMetrics;
+import org.springframework.boot.micrometer.tracing.test.autoconfigure.AutoConfigureTracing;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.env.Environment;
 
@@ -23,7 +24,8 @@ import org.springframework.core.env.Environment;
     "spring.flyway.enabled=false",
     "identity.workload-token=integration-test-workload-token"
 })
-@AutoConfigureObservability
+@AutoConfigureMetrics
+@AutoConfigureTracing
 class TaskGoalObservabilityConfigurationIntegrationTest {
 
     @Autowired

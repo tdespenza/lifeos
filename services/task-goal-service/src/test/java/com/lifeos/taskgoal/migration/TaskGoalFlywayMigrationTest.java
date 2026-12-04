@@ -32,7 +32,6 @@ class TaskGoalFlywayMigrationTest {
         String databaseUrl = "jdbc:h2:mem:task-goal-flyway-v2;MODE=PostgreSQL;DB_CLOSE_DELAY=-1";
         UUID legacyGoalId = UUID.randomUUID();
         flywayConnectionPool = JdbcConnectionPool.create(databaseUrl, "sa", "");
-        flywayConnectionPool.setMaxConnections(1);
         try (Connection connection = flywayConnectionPool.getConnection();
                 Statement statement = connection.createStatement()) {
             statement.execute("""

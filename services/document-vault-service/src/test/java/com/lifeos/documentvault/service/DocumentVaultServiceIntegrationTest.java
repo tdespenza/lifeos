@@ -2,6 +2,8 @@ package com.lifeos.documentvault.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
 
 import com.lifeos.documentvault.audit.DocumentVaultSecurityAuditEventRepository;
 import com.lifeos.documentvault.authorization.DocumentVaultAccessService;
@@ -18,6 +20,8 @@ import com.lifeos.documentvault.proof.DocumentProofOutboxEventRepository;
 import com.lifeos.documentvault.proof.DocumentProofOutboxTransactions;
 import com.lifeos.documentvault.proof.DocumentProofRequestRepository;
 import com.lifeos.documentvault.proof.DocumentProofRequestState;
+import com.lifeos.documentvault.storage.QdrantDocumentIndex;
+import java.util.List;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -76,6 +80,9 @@ class DocumentVaultServiceIntegrationTest {
     @MockitoBean
     private DocumentVaultAccessService accessService;
 
+    @MockitoBean
+    private QdrantDocumentIndex index;
+
     private DocumentVaultSubject subject;
 
     @DynamicPropertySource
@@ -91,6 +98,8 @@ class DocumentVaultServiceIntegrationTest {
         idempotencyRepository.deleteAll();
         documentRepository.deleteAll();
         subject = subject();
+        when(index.search(any(), any(), any())).thenReturn(
+                new QdrantDocumentIndex.SearchResult(QdrantDocumentIndex.Status.DISABLED, List.of(), false));
     }
 
     @Test
@@ -148,6 +157,47 @@ class DocumentVaultServiceIntegrationTest {
         assertThat(page.hasNext()).isTrue();
         assertThat(page.results()).extracting(DocumentSearchResult::id).doesNotContain(otherDocument.document().id());
         assertThat(page.results().getFirst().relevance()).isGreaterThanOrEqualTo(60);
+    }
+
+    @Test
+    void verifiesVectorCandidatesAgainstOwnerTenantAndVersionBeforeRanking() {
+        var owned = upload(subject, metadata("Unrelated title", DocumentSource.UPLOAD), "vector-owned");
+        var other = upload(subject(), metadata("Other private", DocumentSource.UPLOAD), "vector-other");
+        when(index.search(any(), any(), any())).thenReturn(new QdrantDocumentIndex.SearchResult(
+                QdrantDocumentIndex.Status.AVAILABLE, List.of(
+                        new QdrantDocumentIndex.Candidate(owned.document().id(), owned.document().version(), 0.5),
+                        new QdrantDocumentIndex.Candidate(owned.document().id(), owned.document().version(), 0.9),
+                        new QdrantDocumentIndex.Candidate(other.document().id(), other.document().version(), 1.0),
+                        new QdrantDocumentIndex.Candidate(UUID.randomUUID(), 0, 1.0),
+                        new QdrantDocumentIndex.Candidate(owned.document().id(), owned.document().version() + 1, 1.0)), false));
+        DocumentSearchPage page = service.search(subject, new DocumentSearchQuery("needle", 0, 20));
+        assertThat(page.results()).hasSize(1);
+        assertThat(page.results().getFirst().id()).isEqualTo(owned.document().id());
+        assertThat(page.results().getFirst().vectorScore()).isEqualTo(0.9);
+        assertThat(page.results().getFirst().matchSources()).containsExactly("VECTOR");
+        assertThat(page.indexFreshness()).isEqualTo("UNKNOWN");
+    }
+
+    @Test
+    void ranksLexicalAndVectorMatchesBeforePaginating() {
+        var lexical = upload(subject, metadata("Travel notes", DocumentSource.UPLOAD), "rank-lexical");
+        var overlap = upload(subject, metadata("Travel receipt", DocumentSource.UPLOAD), "rank-overlap");
+        var vectorOnly = upload(subject, new DocumentMetadata("Other", List.of(),
+                Instant.parse("2026-08-18T12:00:00Z"), DocumentSource.UPLOAD, DocumentClassification.PRIVATE), "rank-vector");
+        when(index.search(any(), any(), any())).thenReturn(new QdrantDocumentIndex.SearchResult(
+                QdrantDocumentIndex.Status.AVAILABLE, List.of(
+                        new QdrantDocumentIndex.Candidate(overlap.document().id(), overlap.document().version(), 0.2),
+                        new QdrantDocumentIndex.Candidate(vectorOnly.document().id(), vectorOnly.document().version(), 0.9)), false));
+        var first = service.search(subject, new DocumentSearchQuery("travel", 0, 1));
+        var second = service.search(subject, new DocumentSearchQuery("travel", 1, 1));
+        var third = service.search(subject, new DocumentSearchQuery("travel", 2, 1));
+        assertThat(first.results().getFirst().id()).isEqualTo(overlap.document().id());
+        assertThat(first.results().getFirst().matchSources()).contains("METADATA", "VECTOR");
+        assertThat(first.hasNext()).isTrue();
+        assertThat(second.results().getFirst().id()).isEqualTo(lexical.document().id());
+        assertThat(third.results().getFirst().id()).isEqualTo(vectorOnly.document().id());
+        assertThat(third.results().getFirst().relevance()).isEqualTo(20);
+        assertThat(third.hasNext()).isFalse();
     }
 
     @Test

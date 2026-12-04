@@ -1,6 +1,7 @@
+import 'zone.js';
 import { bootstrapApplication } from '@angular/platform-browser';
 import { CommonModule } from '@angular/common';
-import { Component } from '@angular/core';
+import { Component, NgZone } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 
 type Destination = 'home' | 'plan' | 'calendar' | 'money' | 'vault' | 'assistant' | 'sessions' | 'settings';
@@ -9,7 +10,7 @@ type Dashboard = { periodDays: number; metrics: Metric[]; sourceVersion: string 
 type TrendPoint = { date: string; value: number; sourceVersion: string };
 type Trend = { metricKey: string; points: TrendPoint[]; requestedDays: number };
 type WorkspaceItem = { kind: string; id: string; title: string; detail: string; status?: string };
-type WorkspaceData = { source: string; items: WorkspaceItem[]; emptyMessage: string };
+type WorkspaceData = { source: string; items: WorkspaceItem[]; emptyMessage: string; limitation?: string };
 
 const NAVIGATION: ReadonlyArray<{ id: Destination; label: string; description: string }> = [
   { id: 'home', label: 'Home', description: 'Priorities, reminders, and measured signals.' },
@@ -161,6 +162,7 @@ const NAVIGATION: ReadonlyArray<{ id: Destination; label: string; description: s
                   <p class="field-help">This is an explicit confirmation. The transcript never creates a task automatically.</p>
                 </form>
                 <p *ngIf="actionMessage" class="status status-partial" role="status">{{ actionMessage }}</p>
+                <p *ngIf="data.limitation" class="status status-partial" role="status">{{ data.limitation }}</p>
                 <div *ngIf="data.items.length" class="workspace-list">
                   <article *ngFor="let item of data.items" class="workspace-item">
                     <div>
@@ -350,7 +352,7 @@ export class DashboardComponent {
   private accessToken?: string;
   private workspaceRequestVersion = 0;
 
-  constructor() {}
+  constructor(private readonly zone: NgZone) {}
 
   get currentItem() {
     return this.navigation.find((item) => item.id === this.destination) ?? this.navigation[0];
@@ -431,7 +433,7 @@ export class DashboardComponent {
     } catch {
       this.authError = 'We could not complete that request. Check your details and try again.';
     } finally {
-      this.authBusy = false;
+      this.zone.run(() => { this.authBusy = false; });
     }
   }
 
@@ -736,7 +738,9 @@ export class DashboardComponent {
       if (requestVersion !== this.workspaceRequestVersion || this.destination !== destination) return;
       this.workspaceError = 'No private data was loaded. Check the gateway connection and try again.';
     } finally {
-      if (requestVersion === this.workspaceRequestVersion) this.workspaceLoading = false;
+      this.zone.run(() => {
+        if (requestVersion === this.workspaceRequestVersion) this.workspaceLoading = false;
+      });
     }
   }
 
@@ -755,8 +759,20 @@ export class DashboardComponent {
       };
     }
     if (destination === 'vault') {
-      const result = await this.fetchJson('/api/v1/documents/search?q=lifeos&pageSize=20');
-      return this.workspaceDataFromList('document search', this.asList(result), 'No matching documents were found.');
+      const result = await this.fetchJson('/api/v1/documents/search?q=lifeos&size=20');
+      if (!this.isRecord(result) || !Array.isArray(result['results'])) throw new Error('invalid search response');
+      const status = result['vectorStatus'];
+      const limitation = [
+        status === 'AVAILABLE' ? 'Vector search available.' : 'Vector search unavailable or disabled; showing lexical matches only.',
+        'Index freshness is unknown; missing results do not prove absence.',
+        result['catalogTruncated'] === true ? 'The metadata catalog window was truncated.' : '',
+        result['vectorCandidatesTruncated'] === true ? 'The vector candidate limit was reached.' : '',
+      ].filter(Boolean).join(' ');
+      const items = result['results'].filter(this.isRecord).map((item) => ({
+        ...this.workspaceItem('Document', item),
+        detail: `Relevance ${item['relevance']} · ${Array.isArray(item['matchSources']) ? item['matchSources'].join(', ') : 'source unavailable'}`,
+      }));
+      return { source: 'document search', items, emptyMessage: 'No matching documents were found.', limitation };
     }
     if (destination === 'plan') {
       const [tasks, goals] = await Promise.all([

@@ -32,6 +32,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
@@ -205,40 +209,62 @@ public class DocumentVaultManagementService {
                 DocumentVaultAuthorizationResource.forCollection(subject));
         int catalogLimit = properties.getMaxSearchCatalogEntries();
         List<VaultDocument> catalog = documentRepository.findByOwnerAccountIdAndTenantIdOrderByUpdatedAtDescIdAsc(
-                subject.accountId(),
-                subject.tenantId(),
-                PageRequest.of(0, catalogLimit + 1));
+                subject.accountId(), subject.tenantId(), PageRequest.of(0, catalogLimit + 1));
         boolean catalogTruncated = catalog.size() > catalogLimit;
-        int catalogSize = Math.min(catalog.size(), catalogLimit);
-        List<VaultDocument> matches = new ArrayList<>(catalogSize);
-        for (int index = 0; index < catalogSize; index++) {
-            VaultDocument document = catalog.get(index);
+        Map<UUID, VaultDocument> documents = new HashMap<>();
+        for (int i = 0; i < Math.min(catalog.size(), catalogLimit); i++) {
+            VaultDocument document = catalog.get(i);
             if (matchesSearch(document, query.value())) {
-                matches.add(document);
+                documents.put(document.getId(), document);
             }
         }
-        matches.sort(Comparator.comparingInt((VaultDocument document) -> relevance(document, query.value()))
-                .reversed()
+        QdrantDocumentIndex.SearchResult vector = qdrantDocumentIndex.search(subject.accountId(), subject.tenantId(), query.value());
+        Map<UUID, Double> scores = new HashMap<>();
+        if (!vector.candidates().isEmpty()) {
+            Set<UUID> ids = new java.util.HashSet<>();
+            vector.candidates().forEach(candidate -> ids.add(candidate.documentId()));
+            Map<UUID, VaultDocument> authoritative = new HashMap<>();
+            documentRepository.findByIdInAndOwnerAccountIdAndTenantId(ids, subject.accountId(), subject.tenantId())
+                    .forEach(document -> authoritative.put(document.getId(), document));
+            for (QdrantDocumentIndex.Candidate candidate : vector.candidates()) {
+                VaultDocument document = authoritative.get(candidate.documentId());
+                if (document != null && document.getVersion() == candidate.version()) {
+                    documents.put(document.getId(), document);
+                    scores.merge(document.getId(), candidate.score(), Math::max);
+                }
+            }
+        }
+        List<VaultDocument> matches = new ArrayList<>(documents.values());
+        matches.sort(Comparator.comparingInt((VaultDocument document) -> relevance(document, query.value())).reversed()
+                .thenComparing(document -> scores.get(document.getId()), Comparator.nullsLast(Comparator.reverseOrder()))
                 .thenComparing(VaultDocument::getUpdatedAt, Comparator.reverseOrder())
                 .thenComparing(VaultDocument::getId));
         long requestedOffset = (long) query.page() * query.size();
         int start = requestedOffset >= matches.size() ? matches.size() : (int) requestedOffset;
         int end = Math.min(start + query.size(), matches.size());
-        boolean hasNext = end < matches.size();
         List<DocumentSearchResult> results = new ArrayList<>(end - start);
         for (int index = start; index < end; index++) {
             VaultDocument document = matches.get(index);
-            results.add(new DocumentSearchResult(
-                    document.getId(),
-                    document.getTitle(),
-                    document.getSource(),
-                    document.getDocumentTimestamp(),
-                    document.getVersion(),
-                    relevance(document, query.value())));
+            Set<String> sources = new LinkedHashSet<>();
+            if (document.getTitle().toLowerCase(Locale.ROOT).contains(query.value())
+                    || document.getTags().stream().anyMatch(tag -> tag.contains(query.value()))) {
+                sources.add("METADATA");
+            }
+            if (DocumentSearchTokenHasher.containsAny(properties.getIdempotencySecret(),
+                    document.getContentSearchTokenDigests(), query.value())) {
+                sources.add("CONTENT_TOKEN");
+            }
+            if (scores.containsKey(document.getId())) {
+                sources.add("VECTOR");
+            }
+            results.add(new DocumentSearchResult(document.getId(), document.getTitle(), document.getSource(),
+                    document.getDocumentTimestamp(), document.getVersion(), relevance(document, query.value()),
+                    List.copyOf(sources), scores.get(document.getId())));
         }
         auditService.record(DocumentVaultAuditEventType.DOCUMENT_SEARCHED, subject.accountId(), "SEARCHED");
         metrics.record("search", "success");
-        return new DocumentSearchPage(List.copyOf(results), query.page(), query.size(), hasNext, catalogTruncated);
+        return new DocumentSearchPage(List.copyOf(results), query.page(), query.size(), end < matches.size(),
+                catalogTruncated, vector.status(), vector.truncated(), "UNKNOWN");
     }
 
     /** Creates an owner-scoped proof request and durable outbox event for a future Trust Ledger worker. */

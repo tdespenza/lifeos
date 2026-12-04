@@ -21,6 +21,7 @@ tasks.named<Test>("contractTest") {
 }
 
 dependencies {
+    implementation(project(":contracts:document-embedding"))
     testImplementation("org.springframework.boot:spring-boot-starter-data-jpa-test")
     testImplementation("org.springframework.boot:spring-boot-starter-flyway-test")
     implementation(project(":contracts:event-contracts"))

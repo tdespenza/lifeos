@@ -137,7 +137,7 @@ provider/ledger operation. Only the specific capabilities that are actually impl
 - FR37: Allow a user to upload files [DONE — owner-scoped multipart staging with signature/type/size/deadline bounds and durable exact retry]
 - FR38: Store document metadata [DONE — versioned title/tags/timestamp/source/classification with strong ETags]
 - FR39: Store files via a secure storage reference rather than embedding them in the database [DONE — opaque reference/checksum/size metadata only; no byte column]
-- FR40: Allow a user to search documents [PARTIAL — bounded owner metadata plus privacy-safe UTF-8 text/CSV/Markdown/HTML, well-formed PDF, DOCX, PPTX, XLSX, and PNG/JPEG dimension-token search; an opt-in local Tesseract OCR boundary is implemented with strict process/output limits, while deployment-approved OCR binaries, other binary extraction, and exhaustive full-text indexing remain pending]
+- FR40: Allow a user to search documents [PARTIAL — bounded owner/tenant-filtered vector candidates with unknown freshness and semantic recall, plus bounded owner metadata and privacy-safe UTF-8 text/CSV/Markdown/HTML, well-formed PDF, DOCX, PPTX, XLSX, and PNG/JPEG dimension-token search; an opt-in local Tesseract OCR boundary is implemented with strict process/output limits, while deployment-approved OCR binaries, other binary extraction, and exhaustive full-text indexing remain pending]
 - FR41: Generate an AI summary of a document [PARTIAL — owner-filtered Qdrant retrieval, explicit DOCUMENTS consent, latest-version source attribution, deterministic local summary, and audit boundary exist; reviewed production provider, embedding quality, and deployment remain]
 - FR42: Request a blockchain proof-of-existence for a document [PARTIAL — Document Vault durably reserves an owner-scoped request and publishes a versioned CloudEvent through a leased, retrying Kafka outbox relay with a durable dead-letter path; Trust Ledger now has an opt-in durable consumer/projection that records `PENDING_EXTERNAL_ANCHOR`; Besu/Web3j anchoring and verification status remain pending]
 
@@ -359,7 +359,7 @@ The baseline UX contract is in [`docs/ux-designs/DESIGN.md`](ux-designs/DESIGN.m
 - FR37: Epic 11 - Document upload [DONE]
 - FR38: Epic 11 - Document metadata [DONE]
 - FR39: Epic 11 - Secure storage reference [DONE]
-- FR40: Epic 11 - Document search [PARTIAL — owner metadata plus privacy-safe UTF-8 text/CSV/Markdown/HTML, well-formed PDF, DOCX, PPTX, XLSX, and PNG/JPEG dimension-token search; an opt-in bounded local Tesseract OCR adapter exists, while deployment-approved OCR binaries, other binary extraction, and exhaustive indexing remain]
+- FR40: Epic 11 - Document search [PARTIAL — bounded vector candidates with unknown freshness and semantic recall, owner metadata plus privacy-safe UTF-8 text/CSV/Markdown/HTML, well-formed PDF, DOCX, PPTX, XLSX, and PNG/JPEG dimension-token search; an opt-in bounded local Tesseract OCR adapter exists, while deployment-approved OCR binaries, other binary extraction, and exhaustive indexing remain]
 - FR41: Epic 11 - AI document summary (consumes Epic 10)
 - FR42: Epic 11 - Blockchain proof request (consumes Epic 8)
 - FR43: Epic 12 - Session scheduling [PARTIAL — secure owner-only control-plane foundation]
@@ -1967,7 +1967,7 @@ So that recommendations and tool actions can be explained and investigated.
 Users upload, search, and get AI summaries of their documents, with tamper-evident proof-of-existence available on request.
 
 - **FRs covered:** FR37, FR38, FR39, FR40, FR41, FR42, FR54
-- **Status:** FR37–FR39 are done. FR40 is a bounded owner-metadata and privacy-safe UTF-8 text/CSV/Markdown/HTML/PDF/DOCX/PPTX/XLSX token-search foundation with dimension-token support and an opt-in bounded PNG/JPEG Tesseract OCR adapter; deployment-approved OCR binaries, other binary extraction, and exhaustive indexing remain pending. FR41/FR54 now have an opt-in owner-filtered Qdrant projection/retrieval boundary; FR41 additionally requires the Profile `DOCUMENTS` consent category, pins summaries to one latest document version, and returns source chunk IDs. Reviewed model/embedding deployment, production Qdrant, and provider-backed generation remain partial/pending.
+- **Status:** FR37–FR39 are done. FR40 is a bounded hybrid search with unknown vector freshness and semantic recall, plus an owner-metadata and privacy-safe UTF-8 text/CSV/Markdown/HTML/PDF/DOCX/PPTX/XLSX token-search foundation with dimension-token support and an opt-in bounded PNG/JPEG Tesseract OCR adapter; deployment-approved OCR binaries, other binary extraction, and exhaustive indexing remain pending. FR41/FR54 now have an opt-in owner-filtered Qdrant projection/retrieval boundary; FR41 additionally requires the Profile `DOCUMENTS` consent category, pins summaries to one latest document version, and returns source chunk IDs. Reviewed model/embedding deployment, production Qdrant, and provider-backed generation remain partial/pending.
 - **Implementation notes:** Depends on Epic 1, Epic 8 (FR42), and Epic 10 (FR41, FR54). Upload/metadata/search (FR37–40) can ship as the epic's first stories without waiting on AI or blockchain; FR41/FR42/FR54 are later stories within this same epic once their dependencies exist.
 
 ### Story 11.1: Secure document upload [DONE]
@@ -2024,7 +2024,7 @@ So that storage can scale independently and private content is not embedded in P
 **When** a storage reference is resolved
 **Then** access is denied and no provider credential or permanent public URL is returned.
 
-### Story 11.4: Document search [PARTIAL — owner metadata plus privacy-safe plain-text/PDF/DOCX/PPTX/XLSX token search]
+### Story 11.4: Document search [PARTIAL — bounded hybrid search; projection freshness and semantic recall remain unknown]
 
 As an authenticated user,
 I want to search my document metadata and indexed content,

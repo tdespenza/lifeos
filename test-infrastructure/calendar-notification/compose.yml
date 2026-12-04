@@ -1,0 +1,106 @@
+services:
+  calendar-db:
+    image: postgres:17-alpine
+    environment: &database
+      POSTGRES_USER: fixture
+      POSTGRES_PASSWORD: fixture-database-password
+      POSTGRES_DB: fixture
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fixture -d fixture"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+  notification-db:
+    image: postgres:17-alpine
+    environment: *database
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fixture -d fixture"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+  kafka:
+    image: apache/kafka:4.3.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+    volumes: ["kafka-data:/tmp/kraft-combined-logs"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+  identity:
+    build: .
+    command: [identity]
+  calendar:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/calendar-service.Dockerfile
+      args:
+        JAR_FILE: services/calendar-service/build/libs/calendar-service-0.1.0-SNAPSHOT.jar
+    environment:
+      CALENDAR_DATASOURCE_URL: jdbc:postgresql://calendar-db:5432/fixture
+      CALENDAR_DATASOURCE_USERNAME: fixture
+      CALENDAR_DATASOURCE_PASSWORD: fixture-database-password
+      CALENDAR_IDEMPOTENCY_SECRET: fixture-calendar-idempotency-secret
+      CALENDAR_AUDIT_CLIENT_FINGERPRINT_SECRET: fixture-calendar-audit-secret
+      IDENTITY_CALENDAR_WORKLOAD_TOKEN: fixture-workload-token
+      LIFEOS_IDENTITY_BASE_URL: http://identity:8080
+      LIFEOS_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      CALENDAR_RECURRENCE_MATERIALIZER_ENABLED: 'false'
+      CALENDAR_OUTBOX_MAX_ATTEMPTS: 100
+      CALENDAR_OUTBOX_INITIAL_BACKOFF: 5s
+      CALENDAR_OUTBOX_MAX_BACKOFF: 10s
+      SPRING_KAFKA_PRODUCER_PROPERTIES_MAX_BLOCK_MS: 3000
+      SPRING_KAFKA_PRODUCER_PROPERTIES_DELIVERY_TIMEOUT_MS: 5000
+      SPRING_KAFKA_PRODUCER_PROPERTIES_REQUEST_TIMEOUT_MS: 3000
+      OTEL_TRACING_SAMPLING_PROBABILITY: 0
+    depends_on:
+      calendar-db:
+        condition: service_healthy
+      identity:
+        condition: service_started
+  notification:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/notification-service.Dockerfile
+      args:
+        JAR_FILE: services/notification-service/build/libs/notification-service-0.1.0-SNAPSHOT.jar
+    environment:
+      NOTIFICATION_DATASOURCE_URL: jdbc:postgresql://notification-db:5432/fixture
+      NOTIFICATION_DATASOURCE_USERNAME: fixture
+      NOTIFICATION_DATASOURCE_PASSWORD: fixture-database-password
+      NOTIFICATION_ENDPOINT_ENCRYPTION_KEY: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+      NOTIFICATION_IDEMPOTENCY_SECRET: fixture-notification-idempotency-secret
+      IDENTITY_NOTIFICATION_WORKLOAD_TOKEN: fixture-notification-workload-token
+      LIFEOS_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      NOTIFICATION_KAFKA_CONSUMER_GROUP: fixture-notification
+      NOTIFICATION_KAFKA_REALTIME_CONSUMER_ENABLED: 'false'
+      NOTIFICATION_DELIVERY_WORKER_ENABLED: 'false'
+      NOTIFICATION_OUTBOX_RELAY_ENABLED: 'false'
+      OTEL_TRACING_SAMPLING_PROBABILITY: 0
+    depends_on:
+      notification-db:
+        condition: service_healthy
+  driver:
+    build: .
+    user: "0:0"
+    profiles: [driver]
+    volumes: ["state:/state"]
+volumes:
+  kafka-data:
+  state:
+networks:
+  default:
+    internal: true

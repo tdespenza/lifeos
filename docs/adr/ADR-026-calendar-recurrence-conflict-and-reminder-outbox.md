@@ -34,3 +34,5 @@ Calendar events, focus blocks, recurrence, and reminders each cross correctness 
 ## Verification
 
 H2 tests cover API ETags/idempotency, owner-scoped lifecycle paths, half-open conflict behavior, first-write concurrency, recurrence bounds, privacy-safe V2 payloads, reminder/outbox idempotency, and producer dead lettering. `CalendarPostgresReminderLeaseIntegrationTest` uses PostgreSQL 17 Testcontainers to prove concurrent schedulers create one outbox event. Event-contract and notification tests prove V2 serialization, dedicated consumer routing, durable inbox handling, and time-zone persistence.
+
+The opt-in `python3 test-infrastructure/calendar-notification/run.py` proof runs the two service images with separate PostgreSQL databases and Kafka on a private network. It checks the observed V2 record, replay with committed consumer progress, retry and recovery after a broker outage, independent Calendar HTTP operations, and late scheduler expiry. See the [Calendar API guide](../api/calendar-service.md#local-broker-verification) for prerequisites, limits, and scope. It does not establish deployed provider delivery.

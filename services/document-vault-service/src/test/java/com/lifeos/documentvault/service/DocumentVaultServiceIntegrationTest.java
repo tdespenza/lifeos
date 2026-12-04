@@ -179,6 +179,28 @@ class DocumentVaultServiceIntegrationTest {
     }
 
     @Test
+    void ranksLexicalAndVectorMatchesBeforePaginating() {
+        var lexical = upload(subject, metadata("Travel notes", DocumentSource.UPLOAD), "rank-lexical");
+        var overlap = upload(subject, metadata("Travel receipt", DocumentSource.UPLOAD), "rank-overlap");
+        var vectorOnly = upload(subject, new DocumentMetadata("Other", List.of(),
+                Instant.parse("2026-08-18T12:00:00Z"), DocumentSource.UPLOAD, DocumentClassification.PRIVATE), "rank-vector");
+        when(index.search(any(), any(), any())).thenReturn(new QdrantDocumentIndex.SearchResult(
+                QdrantDocumentIndex.Status.AVAILABLE, List.of(
+                        new QdrantDocumentIndex.Candidate(overlap.document().id(), overlap.document().version(), 0.2),
+                        new QdrantDocumentIndex.Candidate(vectorOnly.document().id(), vectorOnly.document().version(), 0.9)), false));
+        var first = service.search(subject, new DocumentSearchQuery("travel", 0, 1));
+        var second = service.search(subject, new DocumentSearchQuery("travel", 1, 1));
+        var third = service.search(subject, new DocumentSearchQuery("travel", 2, 1));
+        assertThat(first.results().getFirst().id()).isEqualTo(overlap.document().id());
+        assertThat(first.results().getFirst().matchSources()).contains("METADATA", "VECTOR");
+        assertThat(first.hasNext()).isTrue();
+        assertThat(second.results().getFirst().id()).isEqualTo(lexical.document().id());
+        assertThat(third.results().getFirst().id()).isEqualTo(vectorOnly.document().id());
+        assertThat(third.results().getFirst().relevance()).isEqualTo(20);
+        assertThat(third.hasNext()).isFalse();
+    }
+
+    @Test
     void proofRequestIsDurableExactlyOnceAndReplaysTheOriginalSnapshot() {
         DocumentCommandResult created = upload(subject, metadata("Proof candidate", DocumentSource.UPLOAD), "proof-document");
 

@@ -554,3 +554,43 @@ jobs:
           LIFEOS_CHAOS_IDENTITY_BASE_URL: ${{ vars.STAGING_IDENTITY_BASE_URL }}
           LIFEOS_CHAOS_TASK_GOAL_BASE_URL: ${{ vars.STAGING_TASK_GOAL_BASE_URL }}
         run: bash scripts/run-chaos-experiment.sh
+
+  build:
+    name: build
+    if: always()
+    needs:
+      - format
+      - compile
+      - static-analysis
+      - architecture
+      - tests
+      - sbom
+      - source-security
+      - container
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require core CI checks to succeed
+        env:
+          FORMAT_RESULT: ${{ needs.format.result }}
+          COMPILE_RESULT: ${{ needs.compile.result }}
+          STATIC_ANALYSIS_RESULT: ${{ needs.static-analysis.result }}
+          ARCHITECTURE_RESULT: ${{ needs.architecture.result }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+          SBOM_RESULT: ${{ needs.sbom.result }}
+          SOURCE_SECURITY_RESULT: ${{ needs.source-security.result }}
+          CONTAINER_RESULT: ${{ needs.container.result }}
+        run: |
+          set -euo pipefail
+          if [[ "${FORMAT_RESULT}" != "success" ||
+                "${COMPILE_RESULT}" != "success" ||
+                "${STATIC_ANALYSIS_RESULT}" != "success" ||
+                "${ARCHITECTURE_RESULT}" != "success" ||
+                "${TESTS_RESULT}" != "success" ||
+                "${SBOM_RESULT}" != "success" ||
+                "${SOURCE_SECURITY_RESULT}" != "success" ||
+                "${CONTAINER_RESULT}" != "success" ]]; then
+            echo "::error::At least one required CI check did not succeed."
+            exit 1
+          fi
+          echo "All required CI checks succeeded."

@@ -38,11 +38,11 @@ dependencies {
     implementation("io.grpc:grpc-netty-shaded:1.83.1")
     implementation("com.google.guava:guava:33.8.0-jre")
 
-configurations.configureEach {
-    resolutionStrategy.force("com.google.guava:guava:33.8.0-jre")
-}
-
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testImplementation("org.testcontainers:testcontainers")
+}
+
+configurations.configureEach {
+    resolutionStrategy.force("com.google.guava:guava:33.8.0-jre")
 }

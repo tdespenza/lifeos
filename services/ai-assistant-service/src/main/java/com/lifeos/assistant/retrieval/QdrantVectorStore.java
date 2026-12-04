@@ -1,5 +1,6 @@
 package com.lifeos.assistant.retrieval;
 
+import com.lifeos.contracts.documentembedding.DocumentEmbedding;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.ArrayList;

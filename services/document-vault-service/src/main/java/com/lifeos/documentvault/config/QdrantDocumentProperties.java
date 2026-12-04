@@ -39,6 +39,10 @@ public class QdrantDocumentProperties {
     @Max(4096)
     private int maxChunkCharacters = 1600;
 
+    @Min(1)
+    @Max(256)
+    private int maxSearchCandidates = 100;
+
     @NotNull
     private Duration timeout = Duration.ofSeconds(2);
 
@@ -96,6 +100,14 @@ public class QdrantDocumentProperties {
 
     public void setMaxChunkCharacters(int maxChunkCharacters) {
         this.maxChunkCharacters = maxChunkCharacters;
+    }
+
+    public int getMaxSearchCandidates() {
+        return maxSearchCandidates;
+    }
+
+    public void setMaxSearchCandidates(int maxSearchCandidates) {
+        this.maxSearchCandidates = maxSearchCandidates;
     }
 
     public Duration getTimeout() {

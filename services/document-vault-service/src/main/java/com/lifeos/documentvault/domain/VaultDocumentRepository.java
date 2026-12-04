@@ -17,6 +17,9 @@ public interface VaultDocumentRepository extends JpaRepository<VaultDocument, UU
 
     Optional<VaultDocument> findByIdAndOwnerAccountIdAndTenantId(UUID id, UUID ownerAccountId, String tenantId);
 
+    List<VaultDocument> findByIdInAndOwnerAccountIdAndTenantId(
+            java.util.Collection<UUID> ids, UUID ownerAccountId, String tenantId);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @QueryHints(@QueryHint(name = "jakarta.persistence.lock.timeout", value = "5000"))
     @Query("select document from VaultDocument document where document.id = :id "

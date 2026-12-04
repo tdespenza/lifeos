@@ -65,6 +65,7 @@ document-vault:
     collection: ${QDRANT_COLLECTION:lifeos_documents_v1}
     api-key: ${QDRANT_API_KEY:}
     vector-size: ${QDRANT_VECTOR_SIZE:32}
+    max-search-candidates: ${QDRANT_MAX_SEARCH_CANDIDATES:100}
     max-chunks-per-document: ${QDRANT_MAX_CHUNKS_PER_DOCUMENT:64}
     max-chunk-characters: ${QDRANT_MAX_CHUNK_CHARACTERS:1600}
     timeout: ${QDRANT_TIMEOUT:2s}

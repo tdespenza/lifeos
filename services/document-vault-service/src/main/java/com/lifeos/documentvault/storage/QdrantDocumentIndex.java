@@ -1,17 +1,16 @@
 package com.lifeos.documentvault.storage;
 
+import com.lifeos.contracts.documentembedding.DocumentEmbedding;
 import com.lifeos.documentvault.config.QdrantDocumentProperties;
 import com.lifeos.documentvault.domain.VaultDocument;
 import com.lifeos.documentvault.service.DocumentVaultMetrics;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
@@ -21,6 +20,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
+import tools.jackson.databind.JsonNode;
 
 /** Optional, best-effort vector projection; the Postgres document row remains authoritative. */
 @Component
@@ -29,6 +29,7 @@ public class QdrantDocumentIndex {
     private final RestClient restClient;
     private final QdrantDocumentProperties properties;
     private final DocumentVaultMetrics metrics;
+    private final Semaphore searchPermits = new Semaphore(32);
     private final AtomicBoolean collectionReady = new AtomicBoolean();
 
     @Autowired
@@ -117,7 +118,7 @@ public class QdrantDocumentIndex {
                             .getBytes(StandardCharsets.UTF_8));
             points.add(Map.of(
                     "id", chunkId,
-                    "vector", embed(snippet),
+                    "vector", DocumentEmbedding.embed(snippet, properties.getVectorSize()),
                     "payload", Map.of(
                             "document_id", document.getId(),
                             "chunk_id", chunkId,
@@ -129,19 +130,73 @@ public class QdrantDocumentIndex {
         return List.copyOf(points);
     }
 
-    private float[] embed(String text) {
+    public enum Status {
+        AVAILABLE, DISABLED, UNAVAILABLE
+    }
+
+    public record Candidate(UUID documentId, long version, double score) {
+    }
+
+    public record SearchResult(Status status, List<Candidate> candidates, boolean truncated) {
+    }
+
+    /** Performs a bounded, nonblocking search; any malformed or cross-scope result fails closed. */
+    public SearchResult search(UUID owner, String tenant, String query) {
+        long started = System.nanoTime();
+        Status status = Status.UNAVAILABLE;
+        boolean acquired = false;
         try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] bytes = digest.digest(text.getBytes(StandardCharsets.UTF_8));
-            float[] vector = new float[properties.getVectorSize()];
-            for (int index = 0; index < vector.length; index++) {
-                int first = bytes[index % bytes.length] & 0xff;
-                int second = bytes[(index * 7 + 3) % bytes.length] & 0xff;
-                vector[index] = ((first / 255.0f) * 2.0f) - 1.0f + ((second / 255.0f) - 0.5f) * 0.05f;
+            if (!properties.isEnabled()) {
+                status = Status.DISABLED;
+                return new SearchResult(status, List.of(), false);
             }
-            return vector;
-        } catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 is required", exception);
+            acquired = searchPermits.tryAcquire();
+            if (!acquired) {
+                return new SearchResult(status, List.of(), false);
+            }
+            int limit = properties.getMaxSearchCandidates();
+            JsonNode response = restClient.post()
+                    .uri("/collections/{collection}/points/search", properties.getCollection())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .headers(this::addApiKey)
+                    .body(Map.of(
+                            "vector", DocumentEmbedding.embed(query, properties.getVectorSize()),
+                            "limit", limit,
+                            "with_payload", List.of("document_id", "document_version", "owner_account_id", "tenant_id"),
+                            "filter", Map.of("must", List.of(
+                                    Map.of("key", "owner_account_id", "match", Map.of("value", owner.toString())),
+                                    Map.of("key", "tenant_id", "match", Map.of("value", tenant))))))
+                    .retrieve().body(JsonNode.class);
+            if (response == null || !response.path("result").isArray() || response.path("result").size() > limit) {
+                throw new IllegalArgumentException("invalid vector response");
+            }
+            List<Candidate> candidates = new ArrayList<>();
+            for (JsonNode point : response.path("result")) {
+                JsonNode payload = point.path("payload");
+                JsonNode score = point.path("score");
+                JsonNode version = payload.path("document_version");
+                if (!score.isNumber() || !Double.isFinite(score.asDouble()) || !version.isIntegralNumber()
+                        || !version.canConvertToLong() || version.asLong() < 0
+                        || !owner.toString().equals(payload.path("owner_account_id").asText(null))
+                        || !tenant.equals(payload.path("tenant_id").asText(null))) {
+                    throw new IllegalArgumentException("invalid vector point");
+                }
+                String id = payload.path("document_id").asText(null);
+                UUID documentId = UUID.fromString(id);
+                if (!documentId.toString().equals(id)) {
+                    throw new IllegalArgumentException("invalid document ID");
+                }
+                candidates.add(new Candidate(documentId, version.asLong(), score.asDouble()));
+            }
+            status = Status.AVAILABLE;
+            return new SearchResult(status, List.copyOf(candidates), candidates.size() == limit);
+        } catch (RuntimeException exception) {
+            return new SearchResult(Status.UNAVAILABLE, List.of(), false);
+        } finally {
+            if (acquired) {
+                searchPermits.release();
+            }
+            metrics.recordVectorSearch(status.name().toLowerCase(java.util.Locale.ROOT), System.nanoTime() - started);
         }
     }
 

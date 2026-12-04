@@ -1,10 +1,12 @@
 package com.lifeos.documentvault.storage;
 
 import static org.mockito.Mockito.mock;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withException;
 
 import com.lifeos.documentvault.config.QdrantDocumentProperties;
 import com.lifeos.documentvault.domain.DocumentClassification;
@@ -13,6 +15,7 @@ import com.lifeos.documentvault.domain.DocumentSource;
 import com.lifeos.documentvault.domain.VaultDocument;
 import com.lifeos.documentvault.service.DocumentVaultMetrics;
 import java.time.Instant;
+import java.net.SocketTimeoutException;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
@@ -54,6 +57,78 @@ class QdrantDocumentIndexTest {
         index.index(document(), "private evidence");
 
         server.verify();
+    }
+
+    @Test
+    void searchFiltersScopeAndRejectsForgedPayload() {
+        QdrantDocumentProperties properties = new QdrantDocumentProperties();
+        properties.setEnabled(true);
+        RestClient.Builder builder = RestClient.builder().baseUrl("https://qdrant.test");
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        QdrantDocumentIndex index = new QdrantDocumentIndex(builder.build(), properties, mock(DocumentVaultMetrics.class));
+        VaultDocument document = document();
+        server.expect(requestTo("https://qdrant.test/collections/lifeos_documents_v1/points/search"))
+                .andExpect(jsonPath("$.limit").value(100))
+                .andExpect(jsonPath("$.filter.must[0].match.value").value(document.getOwnerAccountId().toString()))
+                .andExpect(jsonPath("$.filter.must[1].match.value").value(document.getTenantId()))
+                .andRespond(withSuccess("""
+                        {"result":[{"score":0.9,"payload":{"document_id":"22222222-2222-4222-8222-222222222222",
+                        "owner_account_id":"11111111-1111-1111-8111-111111111111",
+                        "tenant_id":"forged","document_version":0}}]}
+                        """, MediaType.APPLICATION_JSON));
+        assertThat(index.search(document.getOwnerAccountId(), document.getTenantId(), "evidence").status())
+                .isEqualTo(QdrantDocumentIndex.Status.UNAVAILABLE);
+        server.verify();
+    }
+
+    @Test
+    void searchReturnsBoundedVersionedCandidates() {
+        QdrantDocumentProperties properties = new QdrantDocumentProperties();
+        properties.setEnabled(true);
+        properties.setMaxSearchCandidates(1);
+        RestClient.Builder builder = RestClient.builder().baseUrl("https://qdrant.test");
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        QdrantDocumentIndex index = new QdrantDocumentIndex(builder.build(), properties, mock(DocumentVaultMetrics.class));
+        VaultDocument document = document();
+        server.expect(requestTo("https://qdrant.test/collections/lifeos_documents_v1/points/search"))
+                .andExpect(jsonPath("$.with_payload[0]").value("document_id"))
+                .andRespond(withSuccess("""
+                        {"result":[{"score":0.9,"payload":{"document_id":"22222222-2222-4222-8222-222222222222",
+                        "owner_account_id":"11111111-1111-1111-8111-111111111111",
+                        "tenant_id":"personal:11111111-1111-1111-8111-111111111111","document_version":0}}]}
+                        """, MediaType.APPLICATION_JSON));
+        var result = index.search(document.getOwnerAccountId(), document.getTenantId(), "evidence");
+        assertThat(result.status()).isEqualTo(QdrantDocumentIndex.Status.AVAILABLE);
+        assertThat(result.truncated()).isTrue();
+        assertThat(result.candidates()).containsExactly(new QdrantDocumentIndex.Candidate(document.getId(), 0, 0.9));
+        server.verify();
+    }
+
+    @Test
+    void timeoutAndMalformedResponsesAreUnavailable() {
+        QdrantDocumentProperties properties = new QdrantDocumentProperties();
+        properties.setEnabled(true);
+        RestClient.Builder builder = RestClient.builder().baseUrl("https://qdrant.test");
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        QdrantDocumentIndex index = new QdrantDocumentIndex(builder.build(), properties, mock(DocumentVaultMetrics.class));
+        VaultDocument document = document();
+        server.expect(requestTo("https://qdrant.test/collections/lifeos_documents_v1/points/search"))
+                .andRespond(withException(new SocketTimeoutException("timeout")));
+        server.expect(requestTo("https://qdrant.test/collections/lifeos_documents_v1/points/search"))
+                .andRespond(withSuccess("{\"result\":{}}", MediaType.APPLICATION_JSON));
+        assertThat(index.search(document.getOwnerAccountId(), document.getTenantId(), "evidence").status())
+                .isEqualTo(QdrantDocumentIndex.Status.UNAVAILABLE);
+        assertThat(index.search(document.getOwnerAccountId(), document.getTenantId(), "evidence").status())
+                .isEqualTo(QdrantDocumentIndex.Status.UNAVAILABLE);
+        server.verify();
+    }
+
+    @Test
+    void disabledSearchReportsItsState() {
+        QdrantDocumentIndex index = new QdrantDocumentIndex(RestClient.builder().build(),
+                new QdrantDocumentProperties(), mock(DocumentVaultMetrics.class));
+        assertThat(index.search(document().getOwnerAccountId(), document().getTenantId(), "evidence").status())
+                .isEqualTo(QdrantDocumentIndex.Status.DISABLED);
     }
 
     private static VaultDocument document() {

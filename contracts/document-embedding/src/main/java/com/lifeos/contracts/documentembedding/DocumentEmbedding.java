@@ -1,4 +1,4 @@
-package com.lifeos.assistant.retrieval;
+package com.lifeos.contracts.documentembedding;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;

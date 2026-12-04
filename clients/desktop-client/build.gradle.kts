@@ -15,6 +15,7 @@ val javafxPlatform = when {
 }
 
 dependencies {
+    implementation("com.fasterxml.jackson.core:jackson-databind:2.20.1")
     implementation("org.openjfx:javafx-controls:21.0.7:$javafxPlatform")
     implementation("org.openjfx:javafx-graphics:21.0.7:$javafxPlatform")
     implementation("org.openjfx:javafx-base:21.0.7:$javafxPlatform")

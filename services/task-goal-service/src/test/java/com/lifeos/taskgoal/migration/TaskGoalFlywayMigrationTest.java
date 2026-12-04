@@ -31,7 +31,9 @@ class TaskGoalFlywayMigrationTest {
     void appliesV2ThroughV6ToAnExistingV1BaselinedSchemaWithoutInventingOwnership() throws Exception {
         String databaseUrl = "jdbc:h2:mem:task-goal-flyway-v2;MODE=PostgreSQL;DB_CLOSE_DELAY=-1";
         UUID legacyGoalId = UUID.randomUUID();
-        try (Connection connection = DriverManager.getConnection(databaseUrl, "sa", "");
+        flywayConnectionPool = JdbcConnectionPool.create(databaseUrl, "sa", "");
+        flywayConnectionPool.setMaxConnections(1);
+        try (Connection connection = flywayConnectionPool.getConnection();
                 Statement statement = connection.createStatement()) {
             statement.execute("""
                     CREATE TABLE goal (
@@ -52,8 +54,6 @@ class TaskGoalFlywayMigrationTest {
 
         // H2 2.4.240 compiles CHECK constraints with the creating session; retain its
         // pooled connection while the assertions exercise the migrated schema.
-        flywayConnectionPool = JdbcConnectionPool.create(databaseUrl, "sa", "");
-        flywayConnectionPool.setMaxConnections(1);
         Flyway.configure()
                 .dataSource(flywayConnectionPool)
                 // H2 cannot parse PostgreSQL's CREATE INDEX CONCURRENTLY in the production V3.

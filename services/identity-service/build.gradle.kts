@@ -5,9 +5,11 @@ plugins {
 }
 
 // Keep Netty on a single patched line for CVE-2026-75595.
-extra["netty.version"] = "4.1.137.Final"
+extra["netty.version"] = "4.2.17.Final"
 
 dependencies {
+    testImplementation("org.springframework.boot:spring-boot-starter-data-jpa-test")
+    testImplementation("org.springframework.boot:spring-boot-starter-flyway-test")
     implementation(project(":contracts:event-contracts"))
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-actuator")

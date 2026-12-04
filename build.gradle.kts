@@ -176,8 +176,6 @@ allprojects {
             implementation("org.springframework.boot:spring-boot-restclient")
             testImplementation(platform("org.testcontainers:testcontainers-bom:2.0.5"))
             testImplementation("org.springframework.boot:spring-boot-resttestclient")
-            testImplementation("org.springframework.boot:spring-boot-starter-data-jpa-test")
-            testImplementation("org.springframework.boot:spring-boot-starter-flyway-test")
             testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
         }
 

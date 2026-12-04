@@ -23,7 +23,7 @@ tasks.withType<JavaExec>().configureEach {
 }
 
 // Keep Netty on a single patched line for CVE-2026-75595.
-extra["netty.version"] = "4.1.137.Final"
+extra["netty.version"] = "4.2.17.Final"
 
 dependencies {
     implementation(project(":contracts:grpc-contracts"))
@@ -37,6 +37,10 @@ dependencies {
     implementation("io.opentelemetry:opentelemetry-exporter-otlp")
     implementation("io.grpc:grpc-netty-shaded:1.83.1")
     implementation("com.google.guava:guava:33.8.0-jre")
+
+configurations.configureEach {
+    resolutionStrategy.force("com.google.guava:guava:33.8.0-jre")
+}
 
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testImplementation("org.testcontainers:testcontainers-junit-jupiter")

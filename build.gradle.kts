@@ -121,6 +121,7 @@ allprojects {
             constraints {
                 implementation("at.yawk.lz4:lz4-java:1.15.0")
                 implementation("com.google.guava:guava:33.8.0-jre")
+                implementation("org.bouncycastle:bcprov-jdk18on:1.85.2")
                 implementation("org.xerial.snappy:snappy-java:1.1.10.12")
             }
         }

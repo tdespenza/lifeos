@@ -36,6 +36,10 @@ spring:
     listener:
       ack-mode: record
     producer:
+      properties:
+        max.block.ms: 5000
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 10000
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.apache.kafka.common.serialization.StringSerializer
 
@@ -67,6 +71,10 @@ trust-ledger:
     request-timeout: ${TRUST_LEDGER_BESU_REQUEST_TIMEOUT:5s}
     receipt-polling-interval: ${TRUST_LEDGER_BESU_RECEIPT_POLLING_INTERVAL:250ms}
     receipt-polling-attempts: ${TRUST_LEDGER_BESU_RECEIPT_POLLING_ATTEMPTS:20}
+  root-anchor:
+    enabled: ${TRUST_LEDGER_ROOT_ANCHOR_ENABLED:false}
+    signer-private-key: ${TRUST_LEDGER_ROOT_ANCHOR_SIGNER_PRIVATE_KEY:}
+    confirmation-depth: ${TRUST_LEDGER_ROOT_ANCHOR_CONFIRMATION_DEPTH:1}
   media-anchor:
     workload-identity: ${TRUST_LEDGER_MEDIA_ANCHOR_WORKLOAD_IDENTITY:media-service}
     workload-token: ${IDENTITY_MEDIA_WORKLOAD_TOKEN}

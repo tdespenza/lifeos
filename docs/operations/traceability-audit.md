@@ -32,6 +32,6 @@ bash scripts/verify-architecture.sh
 bash scripts/verify-pipeline-scripts.sh
 bash scripts/verify-observability-stack.sh
 bash scripts/verify-client-foundations.sh
-bash scripts/verify-blockchain-foundation.sh
+bash scripts/test-local-root-anchor.sh
 git diff --check
 ```

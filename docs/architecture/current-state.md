@@ -49,11 +49,11 @@ cover:
 - **`services/trust-ledger-service`** (8087; management 9087) — authenticated, bounded document
   hash proofs, Merkle construction, local path verification, and an opt-in Kafka consumer that
   durably records Document Vault proof commands as `PENDING_EXTERNAL_ANCHOR` in its own
-  `lifeos_trust_ledger` database. An explicit owner-scoped anchor endpoint and durable idempotency
-  state can submit only a digest through an opt-in Web3j/Besu adapter and report `CONFIRMED` only
-  after a receipt; it also accepts an internal, workload-authenticated, digest-only Media
-  session-summary command with durable idempotency. Private network, contract, and signing-key
-  operations remain deployment work.
+  `lifeos_trust_ledger` database. Owner-scoped Merkle-root requests commit a transactional
+  outbox before the opt-in worker signs and sends a digest-only call. Status reflects canonical
+  Besu receipt evidence and confirmation depth. The service also accepts an internal,
+  workload-authenticated Media session-summary anchor command. Production network, contract,
+  and signing-key operations remain deployment work.
 - **`services/document-vault-service`** (8088; management 9088) — owner-scoped multipart staging,
   versioned document metadata, bounded deterministic metadata plus plain-text/PDF/DOCX/PPTX/XLSX token
   search, durable idempotency, and an opaque local-development object-store reference in

@@ -148,30 +148,46 @@ Parameters:
 - `page` — `0`–`1000`, default `0`;
 - `size` — `1`–`50`, default `20`.
 
-Search is owner/tenant-filtered before a response is built. It searches title and canonical tags,
-plus HMAC token digests extracted from at most 64 KiB of bounded UTF-8 text (`text/plain`, CSV,
-Markdown, or HTML), the first 100 pages of a well-formed, unencrypted PDF, and bounded DOCX/PPTX/XLSX
-XML parts. Raw content is never stored in PostgreSQL. Malformed/encrypted
-PDFs and binary media remain metadata-searchable; exhaustive legal-discovery indexing and vector
-search are intentionally outside this bounded foundation. Results
-include `source` and deterministic relevance (exact title 100, title prefix 80, title contains 60,
-tag match 40), then tie-break by `updatedAt DESC, id ASC`.
+Search authorizes the personal collection and filters by owner and tenant. Lexical matching uses
+title, canonical tags, and HMAC token digests. The extractor reads up to 64 KiB of UTF-8 plain text,
+CSV, Markdown, or HTML, the first 100 pages of a well-formed, unencrypted PDF, and bounded
+DOCX/PPTX/XLSX XML parts. Malformed or encrypted PDFs supply no content tokens. A file with no
+searchable tokens can still match its title or tags. PostgreSQL stores digests, while file contents
+stay in private storage.
 
-The database reads a fixed leading owner catalog window using the
-`(owner_account_id, tenant_id, updated_at DESC, id ASC)` index. The default window is 10,000
-metadata-only rows (`DOCUMENT_VAULT_MAX_SEARCH_CATALOG_ENTRIES`, allowed range 100–20,000); it
-never falls back to an unbounded query or total-count scan. The service filters/ranks only that
-window in memory, so each request is O(W log W) worst case and O(W) memory for fixed W. The
-response sets `catalogTruncated: true` when the owner has newer catalog entries beyond that
-window; clients should refine a broad term rather than treating it as an exhaustive archive search.
+The database reads a fixed leading owner catalog window with the
+`(owner_account_id, tenant_id, updated_at DESC, id ASC)` index. The window defaults to 10,000 rows
+(`DOCUMENT_VAULT_MAX_SEARCH_CATALOG_ENTRIES`, range 100–20,000). `catalogTruncated` reports a larger
+catalog. There is no total count or unbounded fallback.
+
+When enabled, Qdrant is queried with owner and tenant filters and a fixed candidate limit (default
+100, maximum 256; `QDRANT_MAX_SEARCH_CANDIDATES`). Vault caps the response at 1 KiB per requested
+candidate plus 1 KiB for the envelope. Vault closes the body stream before transport cleanup on
+oversized or unsuccessful responses. One owner/tenant-scoped database lookup verifies
+candidate IDs and current document versions; missing or stale points are discarded and chunks are
+deduplicated by their highest score. Results include document `source`, `matchSources` (METADATA,
+CONTENT_TOKEN, VECTOR), `relevance`, and nullable `vectorScore`. Relevance is exact title 100,
+prefix 80, contains 60, tag 40, content token 30, and vector-only 20. Ties use descending vector
+score (unscored last), descending update time, then ascending ID. Sorting costs O((W+C) log(W+C))
+time and O(W+C) memory, for catalog bound W and candidate bound C.
+
+`vectorStatus` is AVAILABLE, DISABLED, or UNAVAILABLE; on disabled, saturated, malformed, timed-out,
+or failed vector searches the bounded lexical results remain available. `vectorCandidatesTruncated`
+means the candidate cap was reached, not that more matches definitely exist. `indexFreshness` is
+always UNKNOWN. VECTOR means a returned point matched the current row version. A missed projection
+can omit a match, and old points can consume the candidate budget. The deterministic embedding has
+unverified semantic recall.
+
+Ordering is repeatable for unchanged catalog and index results. Mutations, ANN changes, or dependency
+availability changes can shift offset pages; clients should restart from page zero after changes.
 
 ## Optional Qdrant projection
 
 When `DOCUMENT_VAULT_QDRANT_ENABLED=true`, a successful upload projects at most 64 extracted text
 chunks (1,600 characters each by default) to the configured Qdrant collection. Each point carries
 the document UUID, immutable version, owner UUID, tenant value, chunk UUID, and bounded snippet;
-the PostgreSQL row and object store remain authoritative. Projection is best effort and never
-turns a committed upload into a failure. A matching upload retry retries the projection, allowing
+the PostgreSQL row and object store remain authoritative. Projection is best effort and a Qdrant
+failure does not fail an upload. A matching upload retry can refresh the projection, allowing
 an operator to repair an unavailable index without duplicating the document. The AI service filters
 every query by owner UUID and reports `503 GROUNDED_ANSWER_UNAVAILABLE` when Qdrant is unavailable.
 The deterministic embedding is a bounded foundation, not a claim of production semantic quality;

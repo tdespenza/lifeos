@@ -22,6 +22,7 @@ import com.lifeos.documentvault.proof.DocumentProofOutboxEventRepository;
 import com.lifeos.documentvault.proof.DocumentProofRequestRepository;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -210,6 +211,27 @@ class DocumentVaultControllerContractTest {
                         .header(HttpHeaders.AUTHORIZATION, BEARER)
                         .param("q", "x"))
                 .andExpect(status().isBadRequest());
+
+        for (var invalid : Map.of("q", "x".repeat(129), "page", "1001", "size", "51").entrySet()) {
+            var request = get("/api/v1/documents/search").header(HttpHeaders.AUTHORIZATION, BEARER)
+                    .param(invalid.getKey(), invalid.getValue());
+            if (!invalid.getKey().equals("q")) {
+                request.param("q", "travel");
+            }
+            mockMvc.perform(request).andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
+    void searchReportsLimitationsEvenForEmptyResults() throws Exception {
+        mockMvc.perform(get("/api/v1/documents/search").param("q", "needle")
+                        .header(HttpHeaders.AUTHORIZATION, BEARER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.results").isEmpty())
+                .andExpect(jsonPath("$.vectorStatus").value("DISABLED"))
+                .andExpect(jsonPath("$.indexFreshness").value("UNKNOWN"))
+                .andExpect(jsonPath("$.catalogTruncated").value(false))
+                .andExpect(jsonPath("$.vectorCandidatesTruncated").value(false));
     }
 
     @Test

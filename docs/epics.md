@@ -359,7 +359,7 @@ The baseline UX contract is in [`docs/ux-designs/DESIGN.md`](ux-designs/DESIGN.m
 - FR37: Epic 11 - Document upload [DONE]
 - FR38: Epic 11 - Document metadata [DONE]
 - FR39: Epic 11 - Secure storage reference [DONE]
-- FR40: Epic 11 - Document search [PARTIAL — owner metadata plus privacy-safe UTF-8 text/CSV/Markdown/HTML, well-formed PDF, DOCX, PPTX, XLSX, and PNG/JPEG dimension-token search; an opt-in bounded local Tesseract OCR adapter exists, while deployment-approved OCR binaries, other binary extraction, and exhaustive indexing remain]
+- FR40: Epic 11 - Document search [PARTIAL — bounded vector candidates with unknown freshness and semantic recall, owner metadata plus privacy-safe UTF-8 text/CSV/Markdown/HTML, well-formed PDF, DOCX, PPTX, XLSX, and PNG/JPEG dimension-token search; an opt-in bounded local Tesseract OCR adapter exists, while deployment-approved OCR binaries, other binary extraction, and exhaustive indexing remain]
 - FR41: Epic 11 - AI document summary (consumes Epic 10)
 - FR42: Epic 11 - Blockchain proof request (consumes Epic 8)
 - FR43: Epic 12 - Session scheduling [PARTIAL — secure owner-only control-plane foundation]
@@ -2024,7 +2024,7 @@ So that storage can scale independently and private content is not embedded in P
 **When** a storage reference is resolved
 **Then** access is denied and no provider credential or permanent public URL is returned.
 
-### Story 11.4: Document search [PARTIAL — owner metadata plus privacy-safe plain-text/PDF/DOCX/PPTX/XLSX token search]
+### Story 11.4: Document search [PARTIAL — bounded hybrid search; projection freshness and semantic recall remain unknown]
 
 As an authenticated user,
 I want to search my document metadata and indexed content,

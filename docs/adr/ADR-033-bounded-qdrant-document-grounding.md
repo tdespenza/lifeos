@@ -40,3 +40,14 @@ This creates an independently observable, eventually consistent vector projectio
 contract that can be exercised with a local Qdrant deployment. It does not claim durable outbox
 reconciliation, model quality, managed consent UX, MongoDB conversation memory, or a hosted provider;
 those remain explicit follow-up work before marking FR41/FR54 complete.
+
+## Document Vault search extension
+
+Vault search uses the same deterministic embedding with owner and tenant payload filters, explicit
+candidate and response-byte caps, a timeout, and a nonblocking concurrency limit. PostgreSQL verifies
+current ownership and version in one bounded batch before Vault merges the results with the fixed
+lexical window. Disabled or unavailable vector retrieval degrades to lexical results, with explicit
+availability, truncation, and UNKNOWN freshness. Missed projections and stale points can reduce
+recall, and offset pages are stable only while both sources and their availability remain unchanged.
+Vault closes the response stream on rejection so transport cleanup cancels the remaining read.
+Aborting a response can cost connection reuse and bounds work during an upstream failure.

@@ -60,6 +60,10 @@ public class AssistantToolConfirmation {
         this.confirmedAt = Instant.now();
     }
 
+    public UUID getId() {
+        return id;
+    }
+
     public String getRequestFingerprint() {
         return requestFingerprint;
     }

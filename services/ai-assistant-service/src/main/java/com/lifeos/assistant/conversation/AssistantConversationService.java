@@ -1,6 +1,7 @@
 package com.lifeos.assistant.conversation;
 
 import com.lifeos.assistant.audit.AssistantAuditDecision;
+import com.lifeos.assistant.audit.AssistantAuditRecord.ContextId;
 import com.lifeos.assistant.audit.AssistantAuditRecord.ContextState;
 import com.lifeos.assistant.audit.AssistantAuditRecord.Output;
 import com.lifeos.assistant.audit.AssistantAuditRecord.Template;
@@ -24,6 +25,7 @@ import com.lifeos.assistant.tool.AssistantToolOperation;
 import com.lifeos.assistant.tool.AssistantToolOperationNotAllowedException;
 import com.lifeos.assistant.tool.AssistantToolPlan;
 import com.lifeos.assistant.tool.AssistantToolPolicy;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
@@ -93,7 +95,7 @@ public class AssistantConversationService {
         var decision = generationDecision(subject, conversationId, Template.NOT_APPLICABLE);
         int outputTokens = requestedOutputTokens == null ? properties.getMaxOutputTokens() : requestedOutputTokens;
         decision.requestedTokens(outputTokens);
-        return decision.run(() -> {
+        GeneratedTurn turn = decision.run(() -> {
             AssistantConversation conversation = requireOwnedConversation(subject, conversationId);
             AssistantConversationPurpose purpose = conversation.getPurpose();
             Template template = template(purpose);
@@ -118,15 +120,26 @@ public class AssistantConversationService {
                     template.id(), purpose, safety.providerPrompt(), outputTokens);
             AssistantProviderResponse response = generate(decision, request, Output.CONVERSATION_RESPONSE);
             AssistantToolPlan toolPlan = toolPolicy.notExecuted(toolOperation, "CROSS_SERVICE_MUTATION_TOOLS_NOT_ENABLED");
-            // Retention is opt-in and the configured store encrypts both messages.
-            historyStore.append(subject.accountId(), conversationId, "user", safety.providerPrompt());
-            historyStore.append(subject.accountId(), conversationId, "assistant", response.text());
-            metrics.record(purpose, "provider_response");
-            return new AssistantGenerationResult(
+            return new GeneratedTurn(safety.providerPrompt(), new AssistantGenerationResult(
                     conversationId, purpose, response.text(), safety.estimatedInputTokens(), outputTokens,
                     safety.flags().stream().map(Enum::name).sorted().toList(), toolPlan,
-                    response.providerId(), response.modelName(), response.confidenceScore());
+                    response.providerId(), response.modelName(), response.confidenceScore()));
         });
+
+        // The PostgreSQL generation audit commits before either MongoDB history append.
+        try {
+            historyStore.append(subject.accountId(), conversationId, "user", turn.redactedPrompt());
+            historyStore.append(subject.accountId(), conversationId, "assistant", turn.result().content());
+        } catch (RuntimeException exception) {
+            new AssistantAuditDecision(auditService, AssistantAuditRequestKind.CONVERSATION_RETENTION,
+                    Template.NOT_APPLICABLE, subject.accountId(), conversationId).recordFailure(exception);
+            throw exception;
+        }
+        metrics.record(turn.result().purpose(), "provider_response");
+        return turn.result();
+    }
+
+    private record GeneratedTurn(String redactedPrompt, AssistantGenerationResult result) {
     }
 
     public List<AssistantConversationHistoryStore.HistoryEntry> readHistory(
@@ -150,18 +163,24 @@ public class AssistantConversationService {
             decision.context(ContextState.UNAVAILABLE);
             List<AssistantConversationHistoryStore.HistoryEntry> history = historyStore.read(
                     conversation.getOwnerAccountId(), conversation.getId());
-            decision.context(history.isEmpty() ? ContextState.EMPTY : ContextState.AGGREGATE);
             if (history.isEmpty()) {
+                decision.context(ContextState.EMPTY);
                 throw new ConversationHistoryUnavailableException(
                         new IllegalStateException("conversation has no retained messages"));
             }
+            decision.context(ContextState.NOT_REACHED);
             if (outputTokens < 1 || outputTokens > properties.getMaxOutputTokens()) {
                 throw new AssistantOutputLimitExceededException();
             }
+            Transcript transcript = boundedTranscript(history);
+            decision.context(transcript.sourceIds());
             AssistantPromptSafetyAssessment safety = promptSafetyService.assess(
-                    "Summarize the following retained conversation in a concise, factual form.\n" + boundedTranscript(history));
+                    "Summarize the following retained conversation in a concise, factual form.\n" + transcript.content());
             decision.assessed(safety);
-            if (safety.disposition() != AssistantPromptDisposition.SAFE) {
+            if (safety.disposition() == AssistantPromptDisposition.REJECT_PROMPT_INJECTION) {
+                throw new AssistantPromptRejectedException();
+            }
+            if (safety.disposition() == AssistantPromptDisposition.REJECT_INPUT_LIMIT) {
                 throw new AssistantInputLimitExceededException();
             }
             var request = new AssistantProviderRequest(
@@ -191,19 +210,25 @@ public class AssistantConversationService {
         }
     }
 
-    private static String boundedTranscript(List<AssistantConversationHistoryStore.HistoryEntry> history) {
+    private static Transcript boundedTranscript(List<AssistantConversationHistoryStore.HistoryEntry> history) {
+        int maxCharacters = 8_192;
         StringBuilder transcript = new StringBuilder();
+        List<ContextId> sourceIds = new ArrayList<>();
         int start = Math.max(0, history.size() - 16);
-        for (int index = start; index < history.size() && transcript.length() < 8_192; index++) {
+        for (int index = start; index < history.size(); index++) {
             AssistantConversationHistoryStore.HistoryEntry entry = history.get(index);
-            String content = entry.content();
-            int remaining = 8_192 - transcript.length();
-            if (content.length() > remaining) {
-                content = content.substring(0, remaining);
+            int remaining = maxCharacters - transcript.length() - entry.role().length() - 3;
+            if (remaining <= 0) {
+                break;
             }
-            transcript.append(entry.role()).append(": ").append(content).append('\n');
+            transcript.append(entry.role()).append(": ")
+                    .append(entry.content(), 0, Math.min(remaining, entry.content().length())).append('\n');
+            sourceIds.add(new ContextId(entry.id(), null));
         }
-        return transcript.toString();
+        return new Transcript(transcript.toString(), sourceIds);
+    }
+
+    private record Transcript(String content, List<ContextId> sourceIds) {
     }
 
     /** Owner lookup for callers that audit the encompassing operation. */

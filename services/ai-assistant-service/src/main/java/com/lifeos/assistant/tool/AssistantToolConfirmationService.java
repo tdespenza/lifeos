@@ -25,7 +25,7 @@ public class AssistantToolConfirmationService {
         this.transactions = new AssistantToolConfirmationTransactions(repository);
     }
 
-    public void confirm(
+    public UUID confirm(
             UUID conversationId,
             UUID ownerAccountId,
             AssistantToolOperation operation,
@@ -38,16 +38,17 @@ public class AssistantToolConfirmationService {
         var existing = findExisting(conversationId, ownerAccountId, keyHash);
         if (existing.isPresent()) {
             requireMatching(existing.get().getRequestFingerprint(), requestFingerprint);
-            return;
+            return existing.get().getId();
         }
         try {
-            transactions.reserve(conversationId, ownerAccountId, operation, keyHash, requestFingerprint);
+            return transactions.reserve(conversationId, ownerAccountId, operation, keyHash, requestFingerprint).getId();
         } catch (org.springframework.dao.DataIntegrityViolationException exception) {
             var winner = findExisting(conversationId, ownerAccountId, keyHash);
             if (winner.isEmpty()) {
                 throw new AssistantToolConfirmationUnavailableException(exception);
             }
             requireMatching(winner.get().getRequestFingerprint(), requestFingerprint);
+            return winner.get().getId();
         } catch (DataAccessException | TransactionException exception) {
             throw new AssistantToolConfirmationUnavailableException(exception);
         }

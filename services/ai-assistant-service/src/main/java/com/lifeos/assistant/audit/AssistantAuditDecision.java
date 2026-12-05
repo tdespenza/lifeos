@@ -56,6 +56,7 @@ public final class AssistantAuditDecision {
     private int requestedTokens;
     private ContextState contextState = ContextState.NOT_APPLICABLE;
     private List<ContextId> contextIds = List.of();
+    private List<UUID> returnedContextIds = List.of();
     private String provider;
     private String model;
     private Output output = Output.NOT_GENERATED;
@@ -64,6 +65,8 @@ public final class AssistantAuditDecision {
     private BigDecimal confidence;
     private AssistantToolOperation tool = AssistantToolOperation.NONE;
     private ToolState toolState = ToolState.NOT_REQUESTED;
+    private UUID toolConfirmationId;
+    private UUID toolResultId;
     private AssistantAuditOutcome outcome = AssistantAuditOutcome.ALLOWED;
     private AssistantAuditOutcome failure;
 
@@ -83,15 +86,23 @@ public final class AssistantAuditDecision {
         } catch (AssistantAuditUnavailableException exception) {
             throw exception;
         } catch (RuntimeException exception) {
-            if (toolState == ToolState.ATTEMPTED) {
-                toolState = exception instanceof AssistantTaskToolDeniedException
-                        ? ToolState.DENIED : ToolState.INDETERMINATE;
-            }
-            append(failure == null ? classify(exception) : failure);
+            recordFailure(exception);
             throw exception;
         }
         append(outcome);
         return value;
+    }
+
+    public void recordFailure(RuntimeException exception) {
+        if (toolState == ToolState.ATTEMPTED) {
+            toolState = switch (exception) {
+                case AssistantTaskToolDeniedException ignored -> ToolState.DENIED;
+                case AssistantTaskToolUnavailableException unavailable when !unavailable.mayHaveDispatched() ->
+                        ToolState.NOT_DISPATCHED;
+                default -> ToolState.INDETERMINATE;
+            };
+        }
+        append(failure == null ? classify(exception) : failure);
     }
 
     public void conversation(UUID id) {
@@ -117,6 +128,10 @@ public final class AssistantAuditDecision {
     public void context(List<ContextId> ids) {
         contextIds = ids;
         contextState = ids.isEmpty() ? ContextState.EMPTY : ContextState.PRESENT;
+    }
+
+    public void returnedContext(List<UUID> ids) {
+        returnedContextIds = ids;
     }
 
     public void localResult(String providerId, String modelName, Output classification, int characters) {
@@ -155,13 +170,18 @@ public final class AssistantAuditDecision {
         toolState = tool == AssistantToolOperation.NONE ? ToolState.NOT_REQUESTED : ToolState.NOT_EXECUTED;
     }
 
+    public void confirmation(UUID id) {
+        toolConfirmationId = id;
+    }
+
     public void toolAttempt() {
         toolState = ToolState.ATTEMPTED;
         append(AssistantAuditOutcome.TOOL_ATTEMPTED);
     }
 
-    public void toolOutcome(ToolState state, Output classification) {
+    public void toolOutcome(ToolState state, Output classification, UUID resultId) {
         toolState = state;
+        toolResultId = resultId;
         outcome = AssistantAuditOutcome.TOOL_EXECUTED;
         output = classification;
     }
@@ -172,9 +192,9 @@ public final class AssistantAuditDecision {
                 safety == null ? null : safety.providerPrompt(),
                 safety == null ? 0 : safety.inputCharacters(),
                 safety == null ? 0 : safety.estimatedInputTokens(),
-                requestedTokens, contextState, contextIds,
+                requestedTokens, contextState, contextIds, returnedContextIds,
                 safety == null ? null : safety.flags(),
-                provider, model, output, completion, outputCharacters, confidence, tool, toolState,
+                provider, model, output, completion, outputCharacters, confidence, tool, toolState, toolConfirmationId, toolResultId,
                 TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), correlationId));
     }
 

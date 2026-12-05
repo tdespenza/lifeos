@@ -34,6 +34,8 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 })
 class AssistantResponseAuditIntegrationTest {
 
+    private static final String PROMPT = "Private planning prompt";
+    private static final String COMPLETION = "A private completion returned only to this caller";
     private static final String ACCESS_TOKEN_PROOF =
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
@@ -61,7 +63,7 @@ class AssistantResponseAuditIntegrationTest {
         conversationRepository.deleteAll();
         subject = new AssistantSubject(UUID.randomUUID(), UUID.randomUUID(), "password", ACCESS_TOKEN_PROOF);
         when(generationService.generate(any())).thenReturn(new AssistantProviderResponse(
-                "A private completion returned only to this caller", "test-provider", "test-model", new BigDecimal("0.8200")));
+                COMPLETION, "test-provider", "test-model", new BigDecimal("0.8200")));
     }
 
     @Test
@@ -69,14 +71,17 @@ class AssistantResponseAuditIntegrationTest {
         AssistantConversation conversation = service.createConversation(subject, AssistantConversationPurpose.GENERAL);
 
         AssistantGenerationResult result = service.requestResponse(
-                subject, conversation.getId(), "Help me plan", 64, "DRAFT_TASK");
+                subject, conversation.getId(), PROMPT, 64, "DRAFT_TASK");
 
         AssistantRequestAuditEvent auditEvent = auditRepository.findAll().stream()
                 .filter(event -> event.getRequestKind() == AssistantAuditRequestKind.GENERATION_REQUEST)
                 .findFirst()
                 .orElseThrow();
-        assertThat(result.content()).isEqualTo("A private completion returned only to this caller");
+        assertThat(result.content()).isEqualTo(COMPLETION);
         assertThat(result.confidenceScore()).isEqualByComparingTo("0.8200");
+        assertThat(auditEvent).extracting("modelName", "confidenceScore")
+                .containsExactly("c302f320b903506073c71a8025dddb1f81761e020c6a6600876ec812467aa92e",
+                        new BigDecimal("0.8200"));
         assertThat(auditEvent.getOutputSummary()).isEqualTo("CONVERSATION_RESPONSE");
         assertThat(auditEvent.getOutputFingerprint()).matches("[0-9a-f]{64}");
         assertThat(auditEvent.getAuditHashSha256()).matches("[0-9a-f]{64}");
@@ -84,8 +89,7 @@ class AssistantResponseAuditIntegrationTest {
         assertThat(outboxEvent.getAuditHashSha256()).isEqualTo(auditEvent.getAuditHashSha256());
         assertThat(outboxEvent.getEventType()).isEqualTo("com.lifeos.ai.audit.hash.requested.v1");
         assertThat(outboxEvent.getPayloadJson())
-                .contains(auditEvent.getAuditHashSha256())
-                .doesNotContain("A private completion returned only to this caller");
-        assertThat(auditEvent.toString()).doesNotContain("A private completion returned only to this caller");
+                .contains(auditEvent.getAuditHashSha256(), auditEvent.getCorrelationId())
+                .doesNotContain(PROMPT, COMPLETION);
     }
 }

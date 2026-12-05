@@ -34,7 +34,7 @@ final class RestClientAssistantTaskGoalClient implements AssistantTaskGoalClient
     public TaskCreationResult createTask(
             AssistantSubject subject, String title, Integer priority, Instant dueAt, String idempotencyKey) {
         if (!properties.configured() || !permits.tryAcquire()) {
-            throw new AssistantTaskToolUnavailableException();
+            throw AssistantTaskToolUnavailableException.notDispatched();
         }
         try {
             RestClient.RequestBodySpec request = restClient.post()
@@ -71,7 +71,7 @@ final class RestClientAssistantTaskGoalClient implements AssistantTaskGoalClient
     public TaskCreationResult createGoal(
             AssistantSubject subject, String title, Integer priority, Instant dueAt, String idempotencyKey) {
         if (!properties.configured() || !permits.tryAcquire()) {
-            throw new AssistantTaskToolUnavailableException();
+            throw AssistantTaskToolUnavailableException.notDispatched();
         }
         try {
             RestClient.RequestBodySpec request = restClient.post()
@@ -99,7 +99,7 @@ final class RestClientAssistantTaskGoalClient implements AssistantTaskGoalClient
     @Override
     public PlanningSnapshot planningSnapshot(AssistantSubject subject, int maxResults) {
         if (!properties.configured() || !permits.tryAcquire()) {
-            throw new AssistantTaskToolUnavailableException();
+            throw AssistantTaskToolUnavailableException.notDispatched();
         }
         try {
             RestClient.RequestBodySpec request = restClient.post()

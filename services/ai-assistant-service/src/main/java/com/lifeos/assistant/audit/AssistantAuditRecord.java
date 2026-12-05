@@ -21,6 +21,7 @@ public record AssistantAuditRecord(
         int requestedOutputTokens,
         ContextState contextState,
         List<ContextId> contextIds,
+        List<UUID> returnedContextIds,
         Set<AssistantSafetyFlag> safetyFlags,
         String providerId,
         String modelName,
@@ -30,17 +31,21 @@ public record AssistantAuditRecord(
         BigDecimal confidenceScore,
         AssistantToolOperation toolOperation,
         ToolState toolExecutionState,
+        UUID toolConfirmationId,
+        UUID toolResultId,
         long latencyMillis,
         UUID correlationId) {
 
     public static final int MAX_CONTEXT_ENTRIES = 32;
+    private static final int MAX_RETURNED_CONTEXT_ENTRIES = 8;
 
     public AssistantAuditRecord {
         Objects.requireNonNull(correlationId);
-        if (contextIds.size() > MAX_CONTEXT_ENTRIES) {
+        if (contextIds.size() > MAX_CONTEXT_ENTRIES || returnedContextIds.size() > MAX_RETURNED_CONTEXT_ENTRIES) {
             throw new IllegalArgumentException("Audit context exceeds its entry bound");
         }
         contextIds = List.copyOf(contextIds);
+        returnedContextIds = List.copyOf(returnedContextIds);
         safetyFlags = safetyFlags == null ? null : Set.copyOf(safetyFlags);
     }
 
@@ -99,6 +104,6 @@ public record AssistantAuditRecord(
     }
 
     public enum ToolState {
-        NOT_REQUESTED, NOT_EXECUTED, ATTEMPTED, PROPOSED, COMPLETED, DENIED, INDETERMINATE
+        NOT_REQUESTED, NOT_EXECUTED, NOT_DISPATCHED, ATTEMPTED, PROPOSED, COMPLETED, DENIED, INDETERMINATE
     }
 }

@@ -51,6 +51,8 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 @RestControllerAdvice
 public class AssistantExceptionHandler {
 
+    private static final String TOOL_REPLAY = "The action may have happened. Replay the identical confirmed request using the original Idempotency-Key.";
+
     private final AssistantAuditService auditService;
 
     public AssistantExceptionHandler(AssistantAuditService auditService) {
@@ -136,6 +138,9 @@ public class AssistantExceptionHandler {
     @ExceptionHandler(AssistantTaskToolUnavailableException.class)
     public ResponseEntity<AssistantDtos.ErrorResponse> toolUnavailable(
             AssistantTaskToolUnavailableException exception, HttpServletRequest request) {
+        if (exception.mayHaveDispatched()) {
+            return unavailable("TOOL_OUTCOME_INDETERMINATE", TOOL_REPLAY, request);
+        }
         return unavailable("TOOL_UNAVAILABLE", "The task tool is temporarily unavailable", request);
     }
 
@@ -249,8 +254,7 @@ public class AssistantExceptionHandler {
     public ResponseEntity<AssistantDtos.ErrorResponse> auditUnavailable(
             AssistantAuditUnavailableException exception, HttpServletRequest request) {
         if (exception.toolIndeterminate()) {
-            return unavailable("TOOL_AUDIT_INDETERMINATE",
-                    "The tool outcome could not be confirmed. Retry using the original confirmation key.", request);
+            return unavailable("TOOL_AUDIT_INDETERMINATE", TOOL_REPLAY, request);
         }
         return unavailable("ASSISTANT_AUDIT_UNAVAILABLE", "The assistant decision could not be recorded", request);
     }

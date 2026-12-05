@@ -1,5 +1,6 @@
 package com.lifeos.assistant.tool;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
@@ -9,6 +10,7 @@ import static org.mockito.Mockito.when;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
@@ -20,6 +22,12 @@ class AssistantToolConfirmationServiceTest {
 
     @Mock
     private AssistantToolConfirmationRepository repository;
+
+    @BeforeEach
+    void returnSavedConfirmation() {
+        when(repository.saveAndFlush(any(AssistantToolConfirmation.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+    }
 
     @Test
     void storesOnlyKeyedConfirmationMetadata() {
@@ -48,14 +56,15 @@ class AssistantToolConfirmationServiceTest {
         UUID conversationId = UUID.randomUUID();
         UUID ownerAccountId = UUID.randomUUID();
         String key = "confirmation-key";
-        service.confirm(conversationId, ownerAccountId, AssistantToolOperation.DRAFT_TASK, "Call dentist", 3, null, key);
+        UUID reservation = service.confirm(conversationId, ownerAccountId, AssistantToolOperation.DRAFT_TASK, "Call dentist", 3, null, key);
         ArgumentCaptor<AssistantToolConfirmation> captor = ArgumentCaptor.forClass(AssistantToolConfirmation.class);
         verify(repository).saveAndFlush(captor.capture());
         when(repository.findByConversationIdAndOwnerAccountIdAndIdempotencyKeyHash(
                         conversationId, ownerAccountId, hash(key)))
                 .thenReturn(Optional.of(captor.getValue()));
 
-        service.confirm(conversationId, ownerAccountId, AssistantToolOperation.DRAFT_TASK, "Call dentist", 3, null, key);
+        assertThat(service.confirm(conversationId, ownerAccountId, AssistantToolOperation.DRAFT_TASK, "Call dentist", 3, null, key))
+                .isEqualTo(reservation);
 
         verify(repository, times(1)).saveAndFlush(any(AssistantToolConfirmation.class));
     }

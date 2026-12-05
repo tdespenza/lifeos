@@ -56,10 +56,10 @@ public class AssistantToolExecutionService {
             if (!confirmed) {
                 throw new AssistantToolConfirmationRequiredException();
             }
-            confirmationService.confirm(
-                    conversationId, subject.accountId(), operation, title, priority, dueAt, idempotencyKey);
+            decision.confirmation(confirmationService.confirm(
+                    conversationId, subject.accountId(), operation, title, priority, dueAt, idempotencyKey));
             if (operation == AssistantToolOperation.DRAFT_FINANCIAL_NOTE) {
-                decision.toolOutcome(ToolState.PROPOSED, Output.TOOL_PROPOSAL);
+                decision.toolOutcome(ToolState.PROPOSED, Output.TOOL_PROPOSAL, null);
                 return new AssistantTaskGoalClient.TaskCreationResult(
                         null, title, "PROPOSED", 0, null, null, null, null,
                         priority == null ? 0 : priority, dueAt);
@@ -71,7 +71,7 @@ public class AssistantToolExecutionService {
             if (result == null || result.id() == null || result.status() == null || result.version() < 0) {
                 throw new AssistantTaskToolUnavailableException();
             }
-            decision.toolOutcome(ToolState.COMPLETED, Output.TOOL_RESULT);
+            decision.toolOutcome(ToolState.COMPLETED, Output.TOOL_RESULT, result.id());
             return result;
         });
     }

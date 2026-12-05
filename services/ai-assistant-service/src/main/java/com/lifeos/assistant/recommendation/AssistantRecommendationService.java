@@ -54,17 +54,20 @@ public class AssistantRecommendationService {
             } catch (AssistantTaskToolUnavailableException exception) {
                 throw new AssistantRecommendationUnavailableException(exception);
             }
-            if (snapshot == null || snapshot.facts() == null) {
+            if (snapshot == null || snapshot.facts() == null || snapshot.facts().size() > MAX_RESULTS) {
                 throw new AssistantRecommendationUnavailableException();
             }
             Instant now = Instant.now();
-            List<Recommendation> recommendations = snapshot.facts().stream()
+            var candidates = snapshot.facts().stream()
                     .filter(fact -> fact != null && fact.resourceId() != null && fact.title() != null)
+                    .toList();
+            decision.context(candidates.stream().map(fact -> new ContextId(fact.resourceId(), null)).toList());
+            List<Recommendation> recommendations = candidates.stream()
                     .sorted(priorityOrder(now))
                     .limit(maxResults)
                     .map(fact -> toRecommendation(fact, now))
                     .toList();
-            decision.context(recommendations.stream().map(item -> new ContextId(item.resourceId(), null)).toList());
+            decision.returnedContext(recommendations.stream().map(Recommendation::resourceId).toList());
             decision.localResult("deterministic-planner", "priority-deadline-ranker-v1",
                     recommendations.isEmpty() ? Output.NO_ACTIONABLE_ITEMS : Output.GOAL_RECOMMENDATIONS,
                     recommendations.stream().mapToInt(recommendation -> recommendation.title().length()).sum());

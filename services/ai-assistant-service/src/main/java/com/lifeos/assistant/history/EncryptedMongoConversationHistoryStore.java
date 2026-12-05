@@ -97,7 +97,9 @@ public class EncryptedMongoConversationHistoryStore implements AssistantConversa
                 byte[] nonce = Base64.getDecoder().decode(document.getString("nonce"));
                 byte[] ciphertext = Base64.getDecoder().decode(document.getString("ciphertext"));
                 String content = new String(cipher(Cipher.DECRYPT_MODE, nonce).doFinal(ciphertext), StandardCharsets.UTF_8);
-                result.add(new HistoryEntry(document.getString("role"), content,
+                // Keep the Mongo identity reversible for authorized investigation of retained messages.
+                ByteBuffer id = ByteBuffer.allocate(16).putInt(0).put(document.getObjectId("_id").toByteArray());
+                result.add(new HistoryEntry(new UUID(id.getLong(0), id.getLong(8)), document.getString("role"), content,
                         document.getDate("createdAt").toInstant()));
             }
             return List.copyOf(result);

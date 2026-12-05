@@ -15,11 +15,14 @@ eventual hash-only blockchain boundary.
 
 Each new `assistant_request_audit_event` stores a lowercase SHA-256 commitment over its
 canonical persisted fields. The sequence uses the V3 field order with `commitment_version` as its
-first field in version 2. For each field, encode null as `-1:` or prefix its text with the Java
+first field in version 2, followed by the original sequence and then the returned context IDs,
+tool confirmation ID, and tool result ID. For each field, encode null as `-1:` or prefix its text with the Java
 string length and a colon. Hash the UTF-8 bytes of the concatenated sequence. Confidence uses
 four decimal places in version 2. IDs, outcomes, context pairs and safety flags are canonical
 before writing. Raw request and response bodies and client addresses contribute only their
 keyed fingerprints where applicable. The database row ID and timestamp sit outside the sequence.
+The audit boundary uses reviewed provider and model labels or a keyed reference to the actual
+selection. That choice also protects an opaque credential accidentally assigned to a model setting.
 
 A null version with an existing hash identifies version 1. Its sequence starts with the conversation
 ID and retains the original redacted fields and legacy strings as written.
@@ -34,10 +37,13 @@ publishes that hash-only CloudEvent to Kafka with an idempotent producer, capped
 local dead-letter storage. The default deployment keeps the relay disabled.
 
 Decision coverage uses one terminal write with a classified outcome and the metadata of reached
-phases. A confirmed Task/Goal mutation needs a durable attempt first and a committed result before
+phases. The generation audit commits before publishing encrypted history. A later retention
+failure creates a separate correlated fact. Recommendations record considered IDs and the returned
+subset, and summaries reference the retained messages that contributed to their transcript. A confirmed Task/Goal mutation needs a durable attempt first and a committed result before
 the assistant can claim completion. The same downstream idempotency key lets the caller retry an
-indeterminate attempt. Operators investigate using a bounded, owner-checked, correlation/time
-query described in the [Assistant API documentation](../api/ai-assistant-service.md#investigate-a-decision).
+indeterminate attempt. Successful reconciliation records share the original confirmation UUID
+and identify the returned Task or Goal. Operators use bounded, owner-checked correlation and
+confirmation queries. [Assistant API investigation procedure](../api/ai-assistant-service.md#investigate-a-decision)
 
 ## Consequences
 
@@ -52,8 +58,9 @@ query described in the [Assistant API documentation](../api/ai-assistant-service
 ## Verification
 
 `AssistantResponseAuditIntegrationTest` asserts that a successful response persists a 64-character
-commitment while the provider output remains absent from the durable entity representation.
+commitment and a correlation ID in the outbox envelope and excludes the prompt and completion.
 `AssistantAuditCanonicalizationTest` verifies stable context and flag order and decimal scale.
 `AssistantControllerContractTest` reads response-linked audit rows and injects transaction failures
-before and after a tool call. Relay configuration is opt-in and bounded by lease, retry, batch, concurrency, and publish-timeout
-properties under `ai-assistant.audit-outbox`.
+before history publication and before and after a tool call. Relay configuration is opt-in and
+bounded by lease, retry, batch, concurrency, and publish-timeout properties under
+`ai-assistant.audit-outbox`.

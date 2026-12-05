@@ -1,6 +1,7 @@
 package com.lifeos.assistant.tool;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
@@ -13,6 +14,8 @@ import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -65,6 +68,24 @@ class RestClientAssistantTaskGoalClientTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.createTask(
                         SUBJECT, "Write plan", null, Instant.now(), "task-key"))
                 .isInstanceOf(AssistantTaskToolDeniedException.class);
+        server.verify();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aSaturatedClientRejectsBeforeAnyHttpDispatch(boolean goal) {
+        RestClient.Builder builder = RestClient.builder().baseUrl("http://task-goal.test");
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+        RestClientAssistantTaskGoalClient client = new RestClientAssistantTaskGoalClient(
+                builder.build(), properties(), new Semaphore(0));
+        assertThatThrownBy(() -> {
+            if (goal) {
+                client.createGoal(SUBJECT, "Write plan", 3, null, "task-key");
+            } else {
+                client.createTask(SUBJECT, "Write plan", 3, null, "task-key");
+            }
+        }).isInstanceOfSatisfying(AssistantTaskToolUnavailableException.class,
+                failure -> assertThat(failure.mayHaveDispatched()).isFalse());
         server.verify();
     }
 

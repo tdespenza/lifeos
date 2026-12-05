@@ -8,6 +8,7 @@ import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.HexFormat;
+import java.util.Set;
 import java.util.UUID;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -24,6 +25,15 @@ public class AssistantAuditService {
 
     private static final Logger LOG = LoggerFactory.getLogger(AssistantAuditService.class);
     private static final String HMAC_ALGORITHM = "HmacSHA256";
+
+    // These literal labels are reviewed here. Configuration and adapter response strings
+    // outside the lists are represented by a keyed reference even if they look like identifiers.
+    private static final Set<String> PROVIDER_LABELS = Set.of(
+            "disabled", "local-deterministic", "openai-compatible", "deterministic-planner",
+            "deterministic-finance-aggregate", "deterministic-journal-digest", "deterministic-analytics-insights");
+    private static final Set<String> MODEL_LABELS = Set.of(
+            "unconfigured", "priority-deadline-ranker-v1", "bounded-minor-unit-aggregate-v1",
+            "bounded-journal-summary-v1", "bounded-analytics-v1");
 
     private final AssistantRequestAuditEventRepository repository;
     private final AiAuditHashOutboxEventRepository outboxRepository;
@@ -58,7 +68,9 @@ public class AssistantAuditService {
                     record,
                     fingerprint(record.inputForFingerprintOnly()),
                     fingerprint(record.outputForFingerprintOnly()),
-                    fingerprint(RequestContext.CLIENT_ADDRESS.orElse("unknown")));
+                    fingerprint(RequestContext.CLIENT_ADDRESS.orElse("unknown")),
+                    identifierReference("provider", record.providerId(), PROVIDER_LABELS),
+                    identifierReference("model", record.modelName(), MODEL_LABELS));
             transaction.executeWithoutResult(status -> {
                 repository.save(auditEvent);
                 if (auditEvent.getOwnerAccountId() != null && auditEvent.getConversationId() != null) {
@@ -79,6 +91,13 @@ public class AssistantAuditService {
             LOG.warn("Assistant audit blocked correlationId={} phase={} kind={}", correlationId, phase, record.requestKind());
             throw new AssistantAuditUnavailableException(toolIndeterminate);
         }
+    }
+
+    private String identifierReference(String field, String value, Set<String> labels) {
+        if (value == null) {
+            return "not-invoked";
+        }
+        return labels.contains(value) ? value : fingerprint("assistant-audit/" + field + ":" + value);
     }
 
     private String fingerprint(String value) {

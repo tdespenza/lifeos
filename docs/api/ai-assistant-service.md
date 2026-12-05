@@ -76,7 +76,10 @@ The endpoint is owner-scoped and returns bounded `{role, content, createdAt}` me
 each message with AES-256-GCM before persistence, stores only owner/conversation indexes and TTL
 metadata in cleartext, prunes conversations to `AI_ASSISTANT_MONGODB_MAX_ENTRIES`, and applies
 `AI_ASSISTANT_MONGODB_RETENTION_DAYS`. The user prompt written to history is the same PII-redacted
-prompt sent to the provider. Disabled or unavailable storage returns `503 ASSISTANT_HISTORY_UNAVAILABLE`
+prompt sent to the provider. The generation audit commits in PostgreSQL before either message is
+published to history. A subsequent MongoDB failure returns `ASSISTANT_HISTORY_UNAVAILABLE` when
+the correlated retention-failure audit succeeds. PostgreSQL and MongoDB commit independently.
+Disabled or unavailable storage returns `503 ASSISTANT_HISTORY_UNAVAILABLE`
 and never falls back to PostgreSQL or an unbounded in-memory buffer.
 
 For local development, start the loopback-only reference MongoDB with `--profile mongo`, generate
@@ -241,13 +244,23 @@ Transport and capacity rejections before MVC processing are handled by the inbou
 `outcome` is the terminal decision. `output_summary` classifies the result or model response,
 including a response generated before a later failure. The row carries the selected prompt-template
 ID, requested token budget, provider/model as available, safety flags, latency, and optional model
-confidence in the range zero to one. `not-invoked` indicates no provider or local algorithm was selected.
-`unavailable` replaces an invalid provider/model identifier. `NOT_APPLICABLE` marks an operation
+confidence in the range zero to one. `not-invoked` indicates no provider or local algorithm was
+selected. A reviewed provider or model label can appear verbatim. Other identifiers appear as
+64-character keyed references. An authorized deployment responder can compare against an expected
+identifier using HMAC-SHA-256 with the audit key and the UTF-8 input
+`assistant-audit/provider:<identifier>` or `assistant-audit/model:<identifier>`. Compare within the
+deployment and audit key in use at the time of the request. `NOT_APPLICABLE` marks an operation
 without a prompt template or retrieval, as appropriate for the column.
 
 `retrieved_context_ids` contains sorted UUID entries. Grounded calls list one
 `documentId/chunkId` pair per selected chunk. The same bounded selection supplies generation.
-Other context markers are `NOT_REACHED` before retrieval, `UNAVAILABLE` when retrieval failed,
+Session summaries record only the messages included in the bounded transcript. These UUIDs
+encode the Mongo `ObjectId` with a four-byte zero prefix. An authorized history investigator can
+remove the hyphens and the first eight hex digits to recover the original document ID. For
+planning recommendations, `retrieved_context_ids` lists the candidates considered and
+`returned_context_ids` lists the selected IDs in response order.
+
+Other context markers are `NOT_REACHED` before evidence selection, `UNAVAILABLE` when retrieval failed,
 `EMPTY` when there was no evidence, and `AGGREGATE` for evidence without source UUIDs. Historical
 rows can contain `NONE`. Safety flags use `NOT_ASSESSED` before safety runs and `NONE` when it finds
 no flags. Keyed HMAC fingerprints support linkage while keeping prompt and completion bodies and
@@ -268,7 +281,8 @@ start time as `timestamptz`.
 ```sql
 SELECT occurred_at, request_kind, outcome, prompt_template_id, requested_output_tokens,
        retrieved_context_ids, provider_id, model_name, output_summary, confidence_score,
-       safety_flags, tool_operation, tool_execution_state, commitment_version
+       safety_flags, returned_context_ids, tool_operation, tool_execution_state,
+       tool_confirmation_id, tool_result_id, commitment_version
 FROM assistant_request_audit_event
 WHERE correlation_id = $1 AND owner_account_id = $2 AND occurred_at >= $3
 ORDER BY occurred_at, id
@@ -280,24 +294,38 @@ For pre-authentication and MVC validation failures, use the same time-bounded qu
 Share the relevant classification and explanation with the verified user through support. Limit
 the database query to incident responders with read access to this audit table.
 
-A failure to persist yields `503 ASSISTANT_AUDIT_UNAVAILABLE`. If a mutating tool already ran and its
-terminal audit write fails, the response is `503 TOOL_AUDIT_INDETERMINATE`. Match the correlation ID
-with the audit-blocked diagnostic and look for an `ATTEMPTED` row or a terminal `INDETERMINATE` row.
-Either can indicate a completed downstream mutation. Retry the identical confirmed action with its
-original idempotency key. Task/Goal can return its original snapshot, and the assistant records
-the outcome under the retry response's correlation ID. An unavailable dependency can also return
-`TOOL_UNAVAILABLE` with a durable indeterminate outcome. Operators can monitor transaction failures
-with `assistant.audit.blocked` and its bounded `phase` tag.
+An audit write failure before the tool adapter yields `503 ASSISTANT_AUDIT_UNAVAILABLE`.
+`NOT_DISPATCHED` indicates the local adapter blocked the call, such as when all permits were in
+use. `INDETERMINATE` indicates that the write might have happened. If terminal audit persistence
+also fails after a possible dispatch, the response is `503 TOOL_AUDIT_INDETERMINATE` and the original
+correlation can show only `ATTEMPTED`. Use the associated diagnostic and the bounded
+`assistant.audit.blocked` phase metric to distinguish audit persistence failures.
+
+For a retry after an indeterminate action, take `tool_confirmation_id` from the original
+correlation lookup. Bind the verified account, that confirmation UUID, and the incident start time
+to the following read-only query. A `COMPLETED` row identifies the downstream Task or Goal with
+`tool_result_id` and links to the retry's correlation ID. Use the authorized Task/Goal path to
+verify that resource. Support needs the correlation ID from the user and the confirmation reference
+from the database.
+
+```sql
+SELECT occurred_at, correlation_id, outcome, tool_operation, tool_execution_state, tool_result_id
+FROM assistant_request_audit_event
+WHERE owner_account_id = $1 AND tool_confirmation_id = $2 AND occurred_at >= $3
+ORDER BY occurred_at, id
+LIMIT 100;
+```
 
 Ordinary decisions add one synchronous database transaction. Confirmed Task/Goal mutations add
-a second audit transaction before the outbound call. Context serialization sorts at most 32 UUID
-entries and uses at most 2,367 characters. The correlation/time index adds one entry per audit row
-and supports the time-ordered, limited investigation query. V6 uses transactional DDL, which
-holds a write-blocking table lock during index creation. Measure migration time against a
+a second audit transaction before the outbound call. Retention writes follow the generation
+commit, and a retention failure has its own correlated record. Context serialization sorts at
+most 32 UUID entries and uses at most 2,367 characters. The confirmation and correlation indexes
+support both bounded lookups and each add one index entry per row. V6 uses transactional DDL,
+which holds a write-blocking table lock during index creation. Measure migration time against a
 deployment-sized clone before rollout. Existing rows keep their original hashes and payloads.
-In a scratch PostgreSQL 17 run with 100,000 synthetic background rows, one response-linked lookup
-used the index and four shared-buffer hits, with 0.028 ms of execution time. This was a warm
-query-plan check for a single match.
+On scratch PostgreSQL 17 with 100,000 synthetic background rows, both documented queries used
+their indexes. Warm execution took 0.018 ms for the original attempt and 0.008 ms for three
+reconciliation rows.
 
 ## Confirmed task tool execution
 
@@ -322,10 +350,12 @@ record and return the same snapshot. The assistant sends an Identity-issued subj
 separate workload credential to Task/Goal; it never forwards the user's bearer token. Task/Goal
 performs its own `task:create` Identity decision and ownership checks before writing.
 
-Unconfirmed requests return `409 TOOL_CONFIRMATION_REQUIRED`; unsupported operations return
-`422 TOOL_OPERATION_NOT_ALLOWED`; downstream authorization denial returns `403 TOOL_NOT_AUTHORIZED`;
-bounded downstream failure returns `503 TOOL_UNAVAILABLE` with `Retry-After: 1`. The workload token
-is supplied through `TASK_GOAL_AI_ASSISTANT_WORKLOAD_TOKEN` and is blank/fail-closed by default.
+Unconfirmed requests return `409 TOOL_CONFIRMATION_REQUIRED`. Unsupported operations return
+`422 TOOL_OPERATION_NOT_ALLOWED`, and downstream authorization denial returns `403 TOOL_NOT_AUTHORIZED`.
+A local dispatch rejection returns `503 TOOL_UNAVAILABLE` with `Retry-After: 1`. If the downstream
+action may already have happened, the assistant returns `503 TOOL_OUTCOME_INDETERMINATE` or, when
+the terminal audit cannot commit, `503 TOOL_AUDIT_INDETERMINATE`. Replay the identical confirmed
+request with its original `Idempotency-Key`. The workload token is supplied through `TASK_GOAL_AI_ASSISTANT_WORKLOAD_TOKEN` and is blank/fail-closed by default.
 `DRAFT_GOAL` uses the same explicit confirmation, workload-authenticated Task/Goal authorization,
 durable idempotency, and versioned snapshot semantics as `DRAFT_TASK`; its response `Location` points
 to `/api/v1/goals/{id}`. `DRAFT_FINANCIAL_NOTE` is a confirmed, non-mutating proposal: it records

@@ -65,6 +65,7 @@ class AiAuditHashOutboxEventTest {
                 8,
                 AssistantAuditRecord.ContextState.NOT_APPLICABLE,
                 List.of(),
+                List.of(),
                 Set.of(),
                 "provider",
                 "model",
@@ -74,8 +75,10 @@ class AiAuditHashOutboxEventTest {
                 new BigDecimal("0.8000"),
                 AssistantToolOperation.NONE,
                 AssistantAuditRecord.ToolState.NOT_REQUESTED,
+                null,
+                null,
                 20,
                 UUID.randomUUID());
-        return new AssistantRequestAuditEvent(record, null, null, CLIENT_DIGEST);
+        return new AssistantRequestAuditEvent(record, null, null, CLIENT_DIGEST, "not-invoked", "not-invoked");
     }
 }

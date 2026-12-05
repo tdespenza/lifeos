@@ -11,6 +11,6 @@ public interface AssistantConversationHistoryStore {
 
     List<HistoryEntry> read(UUID ownerAccountId, UUID conversationId);
 
-    record HistoryEntry(String role, String content, Instant createdAt) {
+    record HistoryEntry(UUID id, String role, String content, Instant createdAt) {
     }
 }

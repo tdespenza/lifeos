@@ -12,10 +12,8 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.HexFormat;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -29,7 +27,6 @@ import java.util.stream.Collectors;
 public class AssistantRequestAuditEvent {
 
     private static final int CURRENT_COMMITMENT_VERSION = 2;
-    private static final Pattern IDENTIFIER = Pattern.compile("[a-zA-Z0-9][a-zA-Z0-9._:/-]*");
 
     @Id
     private UUID id;
@@ -66,6 +63,9 @@ public class AssistantRequestAuditEvent {
     @Column(name = "retrieved_context_ids", nullable = false, updatable = false, length = 2367)
     private String retrievedContextIds;
 
+    @Column(name = "returned_context_ids", updatable = false, length = 295)
+    private String returnedContextIds;
+
     @Column(name = "safety_flags", nullable = false, updatable = false, length = 256)
     private String safetyFlags;
 
@@ -92,6 +92,12 @@ public class AssistantRequestAuditEvent {
 
     @Column(name = "tool_execution_state", nullable = false, updatable = false, length = 32)
     private String toolExecutionState;
+
+    @Column(name = "tool_confirmation_id", updatable = false)
+    private UUID toolConfirmationId;
+
+    @Column(name = "tool_result_id", updatable = false)
+    private UUID toolResultId;
 
     @Column(name = "latency_millis", nullable = false, updatable = false)
     private long latencyMillis;
@@ -124,7 +130,9 @@ public class AssistantRequestAuditEvent {
             AssistantAuditRecord record,
             String inputFingerprint,
             String outputFingerprint,
-            String clientFingerprint) {
+            String clientFingerprint,
+            String providerReference,
+            String modelReference) {
         id = UUID.randomUUID();
         conversationId = record.conversationId();
         ownerAccountId = record.ownerAccountId();
@@ -140,15 +148,19 @@ public class AssistantRequestAuditEvent {
                         .map(context -> context.chunkId() == null ? context.sourceId().toString()
                                 : context.sourceId() + "/" + context.chunkId())
                         .distinct().sorted().collect(Collectors.joining(","));
+        returnedContextIds = record.returnedContextIds().isEmpty() ? null
+                : record.returnedContextIds().stream().map(UUID::toString).collect(Collectors.joining(","));
         safetyFlags = safetyFlags(record);
-        providerId = identifier(record.providerId(), 64);
-        modelName = identifier(record.modelName(), 128);
+        providerId = providerReference;
+        modelName = modelReference;
         outputSummary = record.outputSummary().name();
         this.outputFingerprint = optionalDigest(outputFingerprint, "outputFingerprint");
         outputCharacters = nonNegative(record.outputCharacters(), "outputCharacters");
         confidenceScore = confidence(record.confidenceScore());
         toolOperation = record.toolOperation().name();
         toolExecutionState = record.toolExecutionState().name();
+        toolConfirmationId = record.toolConfirmationId();
+        toolResultId = record.toolResultId();
         latencyMillis = nonNegative(record.latencyMillis(), "latencyMillis");
         correlationId = record.correlationId().toString();
         this.clientFingerprint = digest(clientFingerprint, "clientFingerprint");
@@ -217,21 +229,6 @@ public class AssistantRequestAuditEvent {
                 : record.safetyFlags().stream().map(Enum::name).sorted().collect(Collectors.joining(","));
     }
 
-    private static String identifier(String value, int maximumLength) {
-        if (value == null) {
-            return "not-invoked";
-        }
-        if (value.length() > maximumLength || !IDENTIFIER.matcher(value).matches() || value.contains("://")) {
-            return "unavailable";
-        }
-        String lower = value.toLowerCase(Locale.ROOT);
-        if (lower.startsWith("sk-") || lower.startsWith("ghp_") || lower.startsWith("github_pat_")
-                || (lower.startsWith("eyj") && lower.chars().filter(character -> character == '.').count() == 2L)) {
-            return "unavailable";
-        }
-        return value;
-    }
-
     /** The length-prefixed sequence is taken from the exact values written to PostgreSQL. */
     private String commitment() {
         StringBuilder canonical = new StringBuilder(768);
@@ -239,7 +236,8 @@ public class AssistantRequestAuditEvent {
             commitmentVersion, conversationId, ownerAccountId, requestKind, outcome, promptTemplateId,
             inputFingerprint, inputCharacters, estimatedInputTokens, requestedOutputTokens, retrievedContextIds,
             safetyFlags, providerId, modelName, outputSummary, outputFingerprint, outputCharacters, confidenceScore,
-            toolOperation, toolExecutionState, latencyMillis, correlationId, clientFingerprint
+            toolOperation, toolExecutionState, latencyMillis, correlationId, clientFingerprint,
+            returnedContextIds, toolConfirmationId, toolResultId
         };
         for (Object field : fields) {
             if (field == null) {

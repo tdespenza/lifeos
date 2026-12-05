@@ -17,6 +17,7 @@ import graphql.language.FragmentSpread;
 import graphql.language.InlineFragment;
 import graphql.language.NodeUtil;
 import graphql.language.OperationDefinition;
+import graphql.language.Selection;
 import graphql.language.SelectionSet;
 import graphql.schema.CoercingParseValueException;
 import graphql.validation.ValidationError;
@@ -55,8 +56,10 @@ class DashboardQueryLimits extends SimplePerformantInstrumentation {
             return CompletableFuture.completedFuture(new ExecutionResultImpl(
                     result.getData(), List.of(DashboardGraphQlError.EXECUTION_FAILED.asError())));
         }
-        var error = requestError(result.getErrors().getFirst());
-        return CompletableFuture.completedFuture(new ExecutionResultImpl(error.asError()));
+        var error = result.getErrors().getFirst();
+        var locations = error.getLocations();
+        var safeError = requestError(error).asError(locations == null || locations.isEmpty() ? null : locations.getFirst());
+        return CompletableFuture.completedFuture(new ExecutionResultImpl(safeError));
     }
 
     private static DashboardGraphQlError requestError(GraphQLError error) {
@@ -77,7 +80,7 @@ class DashboardQueryLimits extends SimplePerformantInstrumentation {
                         DashboardGraphQlError.INVALID_OPERATION;
                 case WrongType, VariableTypeMismatch, BadValueForDefaultArg, NullValueForNonNullArgument ->
                         DashboardGraphQlError.INVALID_INPUT;
-                default -> DashboardGraphQlError.INVALID_REQUEST;
+                default -> DashboardGraphQlError.SCHEMA_VALIDATION_FAILED;
             };
         }
         return DashboardGraphQlError.INVALID_REQUEST;
@@ -100,16 +103,16 @@ class DashboardQueryLimits extends SimplePerformantInstrumentation {
             }
             for (var selection : selections.getSelections()) {
                 if (--remainingSelections < 0) {
-                    throw rejected();
+                    throw rejected(selection);
                 }
                 switch (selection) {
                     case Field field -> {
                         if (--remainingFields < 0 || depth > MAX_DEPTH) {
-                            throw rejected();
+                            throw rejected(selection);
                         }
                         if (depth == 1 && field.getName().equals("dashboard")) {
                             if (dashboardKey != null && !dashboardKey.equals(field.getResultKey())) {
-                                throw rejected();
+                                throw rejected(selection);
                             }
                             dashboardKey = field.getResultKey();
                         }
@@ -122,13 +125,14 @@ class DashboardQueryLimits extends SimplePerformantInstrumentation {
                             visit(fragment.getSelectionSet(), depth);
                         }
                     }
-                    default -> throw rejected();
+                    default -> throw rejected(selection);
                 }
             }
         }
 
-        private static AbortExecutionException rejected() {
-            return new AbortExecutionException(List.of(DashboardGraphQlError.QUERY_LIMIT_EXCEEDED.asError()));
+        private static AbortExecutionException rejected(Selection<?> selection) {
+            return new AbortExecutionException(List.of(
+                    DashboardGraphQlError.QUERY_LIMIT_EXCEEDED.asError(selection.getSourceLocation())));
         }
     }
 }

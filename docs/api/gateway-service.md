@@ -384,13 +384,15 @@ unavailable sources, and unknown freshness. `generatedAt` records when the gatew
 response.
 
 - `COMPLETE` means all three sources are available.
-- `PARTIAL` means at least one source is available and at least one is unavailable.
+- `PARTIAL` means some metrics are available and some are unavailable.
 - `UNAVAILABLE` means all three sources are unavailable.
 
-Check each source's status before displaying its metrics. Zero values for an unavailable source are
-compatibility placeholders. The REST adapter requests up to 100 Task and Calendar rows and page 0
-with `pageSize=100` from each Finance endpoint. It counts up to 100 rows per read and uses the
-downstream endpoints' time coverage. The gateway sends the bounded period to the gRPC
+Check each source's status before displaying its metrics. Zero values for unavailable metrics are
+compatibility placeholders. Finance may report `PARTIAL` when the budget read succeeded and the
+transaction read failed. In that case the budget count is usable and `finance.transactionStatus`
+is `UNAVAILABLE`. The REST adapter uses compact Task and Calendar dashboard projections and
+page 0 with `pageSize=100` from each Finance endpoint. Each producer projection samples up to
+100 scoped rows and uses the downstream endpoint's time coverage. The gateway sends the bounded period to the gRPC
 sources, whose current v1 implementations return account- and tenant-scoped counts over stored rows.
 
 Each operation may resolve the dashboard under one response key. Compatible selections under the
@@ -409,11 +411,25 @@ GraphQL execution-time request validation failures use HTTP 400.
 | --- | --- |
 | `INVALID_OPERATION` | Use `DashboardV1` as the persisted ID or select an operation by its name in the raw document. |
 | `INVALID_INPUT` | Match the schema's input types. Supply `periodDays` as a JSON integer, or omit it for the default. |
-| `QUERY_LIMIT_EXCEEDED` | Reduce nesting, expanded fields, or fragment selections. Use one dashboard response key. |
-| `INVALID_REQUEST` | Check the JSON and GraphQL syntax and use fields and arguments in the published schema. |
+| `QUERY_LIMIT_EXCEEDED` | Use the reported query location to reduce nesting, expanded fields, or fragment selections. Use one dashboard response key. |
+| `SCHEMA_VALIDATION_FAILED` | Check the field, argument, or fragment at the reported line and column against the dashboard schema. |
+| `INVALID_REQUEST` | Check the JSON or GraphQL syntax. |
 
 For a successful execution, inspect source availability for dependency failures. The gateway
 returns the ingress correlation ID for diagnosis.
+
+### Schema for code generation
+
+Use the [checked-in dashboard SDL](../../services/gateway-service/src/main/resources/graphql/dashboard.graphqls)
+from the same revision as the gateway. The packaged gateway contains this same schema. Extract it
+and pass the file to your GraphQL code generator as the schema input.
+
+```sh
+unzip -p gateway-service.jar BOOT-INF/classes/graphql/dashboard.graphqls > dashboard.graphqls
+```
+
+Full introspection can exceed the dashboard endpoint's query limits. The SDL export provides the
+complete schema for tooling without a runtime request.
 
 See [dashboard operations](../operations/observability.md#operate-the-graphql-dashboard) for
 deployment settings and source telemetry.

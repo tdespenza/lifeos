@@ -6,8 +6,8 @@ through a temporary Unix socket. Every sample opens a new socket and measures th
 connection through receipt of the full response. Payload sizes count JSON body bytes only.
 Authentication and rate-limit decisions use controlled doubles. The default REST adapter builds
 the actual requests and consumes synthetic source responses through the JDK body handler.
-The Task fixture serves the first 100 rows of a 2,500-row history. Finance uses the producers'
-`items` envelope for both pages.
+Task and Calendar fixtures use the compact dashboard projection shapes. Finance uses the
+producers' `items` envelope for both pages.
 
 Run with a Java 25 toolchain. The fixture uses four concurrent HTTP callers, eight permits per
 source, and a circuit failure threshold of 100 so every measured stall exercises the deadline.
@@ -26,9 +26,9 @@ LIFEOS_GATEWAY_UPSTREAM_FAILURE_THRESHOLD=100 \
 
 | Scenario | Samples | p50 | p95 | p99 | JSON payload |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| All sources available | 120 | 5.06 ms | 10.69 ms | 12.67 ms | 518 bytes |
-| Finance transaction read stalled | 24 | 507.80 ms | 517.99 ms | 518.10 ms | 523 bytes |
+| All sources available | 120 | 7.48 ms | 27.27 ms | 76.73 ms | 552–555 bytes |
+| Finance transaction read stalled | 24 | 507.88 ms | 518.47 ms | 518.61 ms | 549 bytes |
 
-Every forced stall returned `PARTIAL`. The measurements cover gateway HTTP, GraphQL execution,
+Every forced stall returned `PARTIAL` and retained the budget count. The measurements cover gateway HTTP, GraphQL execution,
 composition, and response serialization with synthetic dependency timing. Deployment latency,
 database performance, and live mTLS require a representative environment and workload.

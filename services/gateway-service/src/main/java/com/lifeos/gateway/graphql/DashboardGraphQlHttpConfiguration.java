@@ -12,6 +12,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
+import graphql.ExecutionInput;
+import graphql.ExecutionResultImpl;
 import jakarta.servlet.ServletException;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.context.annotation.Bean;
@@ -19,9 +21,11 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.graphql.MediaTypes;
 import org.springframework.graphql.server.WebGraphQlHandler;
+import org.springframework.graphql.server.WebGraphQlResponse;
 import org.springframework.graphql.server.support.SerializableGraphQlRequest;
 import org.springframework.graphql.server.webmvc.GraphQlHttpHandler;
 import org.springframework.graphql.server.webmvc.GraphQlSseHandler;
+import org.springframework.graphql.support.DefaultExecutionGraphQlResponse;
 import org.springframework.http.HttpInputMessage;
 import org.springframework.http.HttpOutputMessage;
 import org.springframework.http.HttpStatus;
@@ -29,6 +33,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.converter.AbstractHttpMessageConverter;
 import org.springframework.web.servlet.function.ServerRequest;
 import org.springframework.web.servlet.function.ServerResponse;
+import reactor.core.publisher.Mono;
 
 /** Reuses Boot's GraphQL route and execution service with bounded HTTP document conversion. */
 @Configuration(proxyBeanMethods = false)
@@ -49,10 +54,14 @@ class DashboardGraphQlHttpConfiguration {
                 try {
                     return super.handleRequest(request);
                 } catch (RequestRejected exception) {
-                    return ServerResponse.status(exception.status)
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .body(Map.of("errors", List.of(exception.error.asError().toSpecification())));
+                    return prepareResponse(request, Mono.just(new RejectedResponse(exception)));
                 }
+            }
+
+            @Override
+            protected HttpStatus selectResponseStatus(WebGraphQlResponse response, MediaType mediaType) {
+                return response instanceof RejectedResponse rejection ? rejection.status
+                        : super.selectResponseStatus(response, mediaType);
             }
         };
     }
@@ -196,6 +205,17 @@ class DashboardGraphQlHttpConfiguration {
 
     private static RequestRejected requestTooLarge() {
         return new RequestRejected(HttpStatus.PAYLOAD_TOO_LARGE, DashboardGraphQlError.REQUEST_TOO_LARGE);
+    }
+
+    private static final class RejectedResponse extends WebGraphQlResponse {
+
+        private final HttpStatus status;
+
+        RejectedResponse(RequestRejected rejection) {
+            super(new DefaultExecutionGraphQlResponse(ExecutionInput.newExecutionInput().query("").build(),
+                    new ExecutionResultImpl(rejection.error.asError())));
+            this.status = rejection.status;
+        }
     }
 
     private static final class RequestRejected extends RuntimeException {

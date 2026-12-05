@@ -10,12 +10,14 @@ import com.lifeos.taskgoal.task.idempotency.TaskCommandOperation;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import org.springframework.data.domain.Limit;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 
 /** Task lifecycle application service; public ownership facts are never accepted from a caller. */
 @Service
 public class TaskService {
+
+    private static final PageRequest DASHBOARD_PAGE = PageRequest.of(0, 100);
 
     private final TaskRepository repository;
     private final TaskAccessService accessService;
@@ -55,12 +57,33 @@ public class TaskService {
         }
     }
 
-    public List<Task> listAll(TaskSubject subject, Limit limit) {
+    public List<Task> listAll(TaskSubject subject) {
+        authorizeList(subject);
+        return repository.findAllByOwnerAccountIdAndTenantIdOrderByCreatedAtAscIdAsc(
+                subject.accountId(), subject.tenantId());
+    }
+
+    public DashboardMetrics dashboard(TaskSubject subject) {
+        authorizeList(subject);
+        var statuses = repository.findDashboardStatuses(subject.accountId(), subject.tenantId(), DASHBOARD_PAGE);
+        int active = 0;
+        int completed = 0;
+        for (TaskStatus status : statuses) {
+            if (status == TaskStatus.ACTIVE) {
+                active++;
+            } else if (status == TaskStatus.COMPLETED) {
+                completed++;
+            }
+        }
+        return new DashboardMetrics(statuses.size(), active, completed);
+    }
+
+    private void authorizeList(TaskSubject subject) {
         accessService.authorize(
                 subject, TaskAuthorizationActions.LIST, TaskAuthorizationResource.forCollection(subject.tenantId()));
-        return repository.findAllByOwnerAccountIdAndTenantIdOrderByCreatedAtAscIdAsc(
-                subject.accountId(), subject.tenantId(), limit);
     }
+
+    public record DashboardMetrics(int total, int active, int completed) {}
 
     public Task get(TaskSubject subject, UUID taskId) {
         return loadAuthorizedTask(subject, taskId, TaskAuthorizationActions.READ);

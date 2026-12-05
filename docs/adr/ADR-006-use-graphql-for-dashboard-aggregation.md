@@ -32,12 +32,14 @@ The gateway issues one unary gRPC request to each of three sources. This fixed f
 per-source call budget. DataLoader batching would apply if future operations fetch repeated
 per-entity data. During mTLS and workload credential provisioning, the default REST adapter
 uses the same three dedicated source bulkheads and deadlines and groups both Finance reads under
-one permit. The REST adapter requests a bounded first page at each producer. Task uses its
-existing owner, tenant, creation time, and ID index for the ordered fetch, so the dashboard reads
-and serializes at most 100 Task rows even for a large history. The gateway makes one attempt per
-read, which bounds load when a source fails. Completed results survive an aggregate timeout. Both
-transports preserve the public non-null metric fields and report availability separately so clients
-can identify zero placeholders.
+one permit. The REST adapter uses compact projections. Task selects up to 100 status values
+using its existing owner, tenant, creation time, and ID index. Calendar selects up to 100 IDs
+within the owner and tenant scope. Both reads allocate space proportional to the bounded sample and
+serialize only counts. The gateway makes one attempt per read, which bounds load when a source
+fails. Completed results survive an aggregate timeout, including the Finance budget count when
+the transaction read fails. Both transports preserve the public non-null metric fields and report
+availability so clients can identify zero placeholders. The packaged SDL is the schema export
+for code generation.
 
 ## Why
 

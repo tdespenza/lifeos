@@ -37,7 +37,6 @@ import org.springframework.stereotype.Component;
 @ConditionalOnProperty(prefix = "gateway.dashboard.grpc", name = "enabled", havingValue = "true")
 public class DashboardGrpcClient implements AutoCloseable {
 
-    private static final String PERSONAL_TENANT = "personal";
     private static final Metadata.Key<String> WORKLOAD_TOKEN = Metadata.Key.of(
             "x-lifeos-workload-token", Metadata.ASCII_STRING_MARSHALLER);
 
@@ -75,9 +74,10 @@ public class DashboardGrpcClient implements AutoCloseable {
     }
 
     static ScopedDashboardRequest request(GatewayAuthenticatedSubject subject, int periodDays, String correlationId) {
+        String accountId = subject.accountId().toString();
         var request = ScopedDashboardRequest.newBuilder()
-                .setAccountId(subject.accountId().toString())
-                .setTenantId(PERSONAL_TENANT)
+                .setAccountId(accountId)
+                .setTenantId(accountId)
                 .setPeriodDays(periodDays);
         if (correlationId != null) {
             request.setMetadata(RequestMetadata.newBuilder().setCorrelationId(correlationId));

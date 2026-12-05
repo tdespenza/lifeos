@@ -84,6 +84,9 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.DEFINED_PORT, properties = {
+    "LIFEOS_GATEWAY_TASK_GOAL_UPSTREAM=https://dashboard-task.invalid",
+    "LIFEOS_GATEWAY_CALENDAR_UPSTREAM=https://dashboard-calendar.invalid",
+    "LIFEOS_GATEWAY_FINANCE_UPSTREAM=https://dashboard-finance.invalid",
     "gateway.authentication.workload-token=test-only-gateway-workload-token",
     "gateway.rate-limit.key-secret=test-only-rate-limit-secret",
     "gateway.dashboard.source-timeout=1200ms",
@@ -92,7 +95,7 @@ import org.springframework.test.web.servlet.MvcResult;
     "management.server.port=8080",
     "server.port=8080",
     "management.health.redis.enabled=false",
-    "management.opentelemetry.tracing.export.otlp.enabled=false"
+    "management.tracing.export.otlp.enabled=false"
 })
 @AutoConfigureMockMvc
 @ContextConfiguration(initializers = DashboardGraphQlContractTest.SameSocketManagement.class)
@@ -107,13 +110,13 @@ class DashboardGraphQlContractTest {
     static final String V1 = """
             {"operationId":"DashboardV1","variables":{"periodDays":999}}""";
     static final GatewayAuthenticatedSubject SUBJECT = subject("00000000-0000-4000-8000-000000000001");
-    private static final String TASKS = "/api/v1/tasks";
-    private static final String EVENTS = "/api/v1/calendar/events";
+    private static final String TASKS = "/api/v1/tasks/dashboard";
+    private static final String EVENTS = "/api/v1/calendar/events/dashboard";
     private static final String BUDGETS = "/api/v1/finance/budgets";
     private static final String TRANSACTIONS = "/api/v1/finance/transactions";
-    private static final URI TASK_ORIGIN = URI.create("http://dashboard-task.invalid");
-    private static final URI CALENDAR_ORIGIN = URI.create("http://dashboard-calendar.invalid");
-    private static final URI FINANCE_ORIGIN = URI.create("http://dashboard-finance.invalid");
+    private static final URI TASK_ORIGIN = URI.create("https://dashboard-task.invalid");
+    private static final URI CALENDAR_ORIGIN = URI.create("https://dashboard-calendar.invalid");
+    private static final URI FINANCE_ORIGIN = URI.create("https://dashboard-finance.invalid");
     private static final String SOURCE_DETAIL = "synthetic-private-source-detail";
     private static final RestFixture SOURCES = new RestFixture();
 
@@ -138,8 +141,11 @@ class DashboardGraphQlContractTest {
     @Autowired
     private ObjectProvider<DashboardGrpcClient> grpc;
 
-    @TestBean
+    @Autowired
     private DashboardRestClient dashboardRestClient;
+
+    @TestBean
+    private HttpClient dashboardHttpClient;
 
     @MockitoBean
     private GatewayAuthenticationClient authenticationClient;
@@ -147,9 +153,8 @@ class DashboardGraphQlContractTest {
     @MockitoBean
     private GatewayRateLimiter rateLimiter;
 
-    static DashboardRestClient dashboardRestClient() {
-        return new DashboardRestClient(SOURCES.client(), new ObjectMapper(),
-                TASK_ORIGIN, CALENDAR_ORIGIN, FINANCE_ORIGIN);
+    static HttpClient dashboardHttpClient() {
+        return SOURCES.client();
     }
 
     @BeforeEach
@@ -178,7 +183,8 @@ class DashboardGraphQlContractTest {
         assertThat(first.at("/tasks/completed").asInt()).isEqualTo(1);
         assertThat(first.at("/calendar/eventCount").asInt()).isEqualTo(100);
         assertThat(first.at("/finance/budgetCount").asInt()).isEqualTo(2);
-        assertThat(first.at("/finance/transactionCount").asInt()).isEqualTo(3);
+        assertThat(first.at("/finance/transactionCount").asInt()).isEqualTo(100);
+        assertThat(first.at("/finance/transactionStatus").asText()).isEqualTo("AVAILABLE");
         assertAvailability(first);
         assertThat(first.path("sources")).allSatisfy(source -> assertThat(source.path("observedAt").isNull()).isTrue());
         assertRestReads(TOKEN);
@@ -203,8 +209,12 @@ class DashboardGraphQlContractTest {
     @Test
     void validationAuthenticatesAndRejectsBeforeSourceCalls(CapturedOutput output) throws Exception {
         assertThat(postDashboard(V1, null).getResponse().getStatus()).isEqualTo(401);
-        assertRequestError(postDashboard("{\"operationId\":\"unknown\"}", TOKEN), 400, "INVALID_OPERATION");
-        assertRequestError(postDashboard("{\"query\":", TOKEN), 400, "INVALID_REQUEST");
+        var invalidOperation = "{\"operationId\":\"unknown\"}";
+        var malformedBody = "{\"query\":";
+        assertRequestError(postDashboard(invalidOperation, TOKEN), 400, "INVALID_OPERATION");
+        assertRequestError(postDashboard(malformedBody, TOKEN), 400, "INVALID_REQUEST");
+        assertGraphQlMediaError(invalidOperation, "INVALID_OPERATION");
+        assertGraphQlMediaError(malformedBody, "INVALID_REQUEST");
         assertRequestError(postDashboard(V1.replace("999", "\"untrusted\""), TOKEN), 200, "INVALID_INPUT");
         assertRequestError(postDashboard(V1.replace("999", "\"untrusted\""), TOKEN,
                 MediaTypes.APPLICATION_GRAPHQL_RESPONSE), 400, "INVALID_INPUT");
@@ -216,7 +226,9 @@ class DashboardGraphQlContractTest {
                 "{ dashboard(accountId: \"untrusted\") { status } }",
                 "{ dashboard(periodDays: 10) { status } dashboard(periodDays: 20) { status } }");
         for (String invalid : invalidSelections) {
-            assertRequestError(raw(invalid), 200, "INVALID_REQUEST");
+            var error = assertRequestError(raw(invalid), 200, "SCHEMA_VALIDATION_FAILED");
+            assertThat(error.at("/locations/0/line").asInt()).isEqualTo(1);
+            assertThat(error.at("/locations/0/column").asInt()).isPositive();
         }
         String expensive = IntStream.range(0, 101).mapToObj(index -> "n" + index + ":status")
                 .collect(Collectors.joining(" ", "{ dashboard { ", " } }"));
@@ -231,7 +243,9 @@ class DashboardGraphQlContractTest {
                 "{ __schema { types { fields { type { ofType { ofType { ofType { ofType { name } } } } } } } } }",
                 expensive);
         for (String invalid : overLimit) {
-            assertRequestError(raw(invalid), 200, "QUERY_LIMIT_EXCEEDED");
+            var error = assertRequestError(raw(invalid), 200, "QUERY_LIMIT_EXCEEDED");
+            assertThat(error.at("/locations/0/line").asInt()).isPositive();
+            assertThat(error.at("/locations/0/column").asInt()).isPositive();
         }
         assertThat(SOURCES.calls).isEmpty();
         assertThat(output.getAll()).doesNotContain(TOKEN, SOURCE_DETAIL.replace('-', '_'));
@@ -247,7 +261,15 @@ class DashboardGraphQlContractTest {
         assertRestReads(TOKEN);
     }
 
-    private void assertRequestError(MvcResult reply, int status, String code) throws IOException {
+    private void assertGraphQlMediaError(String body, String code) throws Exception {
+        var response = postDashboard(body, TOKEN, MediaTypes.APPLICATION_GRAPHQL_RESPONSE);
+        assertThat(response.getResponse().getContentType()).isNotNull();
+        assertThat(MediaTypes.APPLICATION_GRAPHQL_RESPONSE.isCompatibleWith(
+                MediaType.parseMediaType(response.getResponse().getContentType()))).isTrue();
+        assertRequestError(response, 400, code);
+    }
+
+    private JsonNode assertRequestError(MvcResult reply, int status, String code) throws IOException {
         assertThat(reply.getResponse().getStatus()).isEqualTo(status);
         var body = reply.getResponse().getContentAsString();
         assertThat(body).doesNotContain("accountId", "untrusted", SOURCE_DETAIL.replace('-', '_'));
@@ -255,12 +277,13 @@ class DashboardGraphQlContractTest {
         assertThat(result.has("data")).isFalse();
         assertThat(result.at("/errors/0/extensions/code").asText()).isEqualTo(code);
         assertThat(result.at("/errors/0/extensions/classification").asText()).isEqualTo("ValidationError");
+        return result.at("/errors/0");
     }
 
     private static void assertRestReads(String token) {
         assertThat(SOURCES.calls).extracting(request -> request.uri().toString()).containsExactlyInAnyOrder(
-                TASK_ORIGIN + TASKS + "?limit=100",
-                CALENDAR_ORIGIN + EVENTS + "?limit=100",
+                TASK_ORIGIN + TASKS,
+                CALENDAR_ORIGIN + EVENTS,
                 FINANCE_ORIGIN + BUDGETS + "?page=0&pageSize=100",
                 FINANCE_ORIGIN + TRANSACTIONS + "?page=0&pageSize=100");
         assertThat(SOURCES.calls).allSatisfy(request -> {
@@ -309,14 +332,33 @@ class DashboardGraphQlContractTest {
         var result = dashboard(postDashboard(V1, TOKEN));
         assertThat(result.path("status").asText()).isEqualTo("PARTIAL");
         assertThat(result.path("tasks").path("total").asInt()).isEqualTo(100);
-        assertThat(result.path("finance").path("budgetCount").asInt()).isZero();
-        assertAvailability(result, "finance");
+        assertFinancePartial(result);
         assertRestDeadline(BUDGETS, Duration.ofMillis(500));
         assertRestDeadline(TRANSACTIONS, Duration.ofMillis(500));
         assertThat(blocked.isCancelled()).isTrue();
         assertThat(meters.find("gateway.dashboard.source").tags("source", "finance", "outcome", "timeout")
                 .timer().count()).isPositive();
         assertThat(output.getAll()).doesNotContain(TOKEN, SOURCE_DETAIL, FINANCE_ORIGIN.getHost());
+    }
+
+    @Test
+    void rejectedTransactionsPreserveTheBudgetCount() throws Exception {
+        SOURCES.behaviors.put(TRANSACTIONS, new RestReply(504, RestFixture.financePage(4)));
+        var result = dashboard(postDashboard(V1, TOKEN));
+        assertThat(result.path("status").asText()).isEqualTo("PARTIAL");
+        assertFinancePartial(result);
+        assertRestReads(TOKEN);
+    }
+
+    private static void assertFinancePartial(JsonNode result) {
+        assertThat(result.at("/finance/budgetCount").asInt()).isEqualTo(2);
+        assertThat(result.at("/finance/transactionCount").asInt()).isZero();
+        assertThat(result.at("/finance/transactionStatus").asText()).isEqualTo("UNAVAILABLE");
+        assertThat(result.at("/finance/status").asText()).isEqualTo("PARTIAL");
+        assertThat(source(result, "finance").path("status").asText()).isEqualTo("PARTIAL");
+        for (String healthy : List.of("tasks", "calendar")) {
+            assertThat(source(result, healthy).path("status").asText()).isEqualTo("AVAILABLE");
+        }
     }
 
     @Test
@@ -341,15 +383,15 @@ class DashboardGraphQlContractTest {
 
     @Test
     void invalidAndOversizedRestPayloadsProduceUnavailableSources(CapturedOutput output) throws Exception {
-        String rejectedBody = "[{\"status\":\"ACTIVE\",\"title\":\"" + SOURCE_DETAIL + "\"}]";
-        SOURCES.behaviors.put(TASKS, new RestReply(403, rejectedBody));
+        String rejectedBody = "{\"total\":1,\"active\":1,\"completed\":0,\"detail\":\"" + SOURCE_DETAIL + "\"}";
+        SOURCES.behaviors.put(TASKS, new RestReply(503, rejectedBody));
         var partial = dashboard(postDashboard(V1, TOKEN));
         assertThat(partial.path("status").asText()).isEqualTo("PARTIAL");
         assertAvailability(partial, "tasks");
         assertRestReads(TOKEN);
 
         SOURCES.behaviors.put(TASKS, new RestReply(200, SOURCE_DETAIL));
-        SOURCES.behaviors.put(EVENTS, new RestReply(200, "[" + " ".repeat(512 * 1024) + "]"));
+        SOURCES.behaviors.put(EVENTS, new RestReply(200, "{\"eventCount\":100}" + " ".repeat(512 * 1024)));
         SOURCES.behaviors.put(BUDGETS, new RestReply(200, "{\"items\":[42]}"));
         var response = postDashboard(V1, TOKEN);
         assertThat(dashboard(response).path("status").asText()).isEqualTo("UNAVAILABLE");
@@ -425,7 +467,11 @@ class DashboardGraphQlContractTest {
                     var reply = socket.exchange("POST /graphql", "Content-Length: " + V1.length() + "\r\n", V1);
                     long nanos = System.nanoTime() - start;
                     assertThat(reply.status()).contains(" 200 ");
-                    assertThat(json.readTree(reply.body()).at("/data/dashboard/status").asText()).isEqualTo(expectedStatus);
+                    var result = json.readTree(reply.body()).at("/data/dashboard");
+                    assertThat(result.path("status").asText()).isEqualTo(expectedStatus);
+                    if (expectedStatus.equals("PARTIAL")) {
+                        assertFinancePartial(result);
+                    }
                     return new Measurement(nanos, reply.body().getBytes(StandardCharsets.UTF_8).length);
                 });
             }
@@ -556,15 +602,6 @@ class DashboardGraphQlContractTest {
 
     private static final class RestFixture {
 
-        private static final List<String> TASK_HISTORY = IntStream.range(0, 2500)
-                .mapToObj(index -> """
-                        {"status":"%s","title":"%s"}""".formatted(
-                        index == 0 ? "COMPLETED" : "ACTIVE", "t".repeat(255)))
-                .toList();
-        private static final String FULL_TASK_LIST = rows(TASK_HISTORY);
-        private static final String FIRST_TASK_PAGE = rows(TASK_HISTORY.subList(0, 100));
-        private static final String OTHER_TASKS = "[{\"status\":\"ACTIVE\"},{\"status\":\"ACTIVE\"}]";
-
         final ConcurrentLinkedQueue<HttpRequest> calls = new ConcurrentLinkedQueue<>();
         final Map<String, Object> behaviors = new ConcurrentHashMap<>();
         volatile CountDownLatch entered;
@@ -621,11 +658,11 @@ class DashboardGraphQlContractTest {
         private static RestReply defaultReply(HttpRequest request) {
             boolean other = request.headers().firstValue("Authorization").filter(OTHER_TOKEN::equals).isPresent();
             String body = switch (request.uri().getPath()) {
-                case TASKS -> other ? OTHER_TASKS
-                        : "limit=100".equals(request.uri().getQuery()) ? FIRST_TASK_PAGE : FULL_TASK_LIST;
-                case EVENTS -> rows(Collections.nCopies(other ? 4 : 101, "{}"));
+                case TASKS -> other ? "{\"total\":2,\"active\":2,\"completed\":0}"
+                        : "{\"total\":100,\"active\":99,\"completed\":1}";
+                case EVENTS -> other ? "{\"eventCount\":4}" : "{\"eventCount\":100}";
                 case BUDGETS -> financePage(other ? 5 : 2);
-                case TRANSACTIONS -> financePage(other ? 6 : 3);
+                case TRANSACTIONS -> financePage(other ? 6 : 101);
                 default -> throw new AssertionError("Unexpected dashboard source");
             };
             return new RestReply(200, body);

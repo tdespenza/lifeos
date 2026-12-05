@@ -20,6 +20,13 @@ public interface CalendarEventRepository extends JpaRepository<CalendarEvent, UU
             String tenantId, UUID ownerAccountId, Pageable pageable);
 
     @Query("""
+            select event.id from CalendarEvent event
+            where event.tenantId = :tenantId and event.ownerAccountId = :ownerAccountId
+            """)
+    List<UUID> findDashboardEventIds(
+            @Param("tenantId") String tenantId, @Param("ownerAccountId") UUID ownerAccountId, Pageable page);
+
+    @Query("""
             select event from CalendarEvent event
             where event.status = :status
               and event.recurrenceRule is not null

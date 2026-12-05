@@ -54,6 +54,9 @@ Returns `201 Created`, `Location`, and `ETag: "0"`. A matching retry returns the
 ### Read, update, and cancel
 
 - `GET /api/v1/calendar/events?limit={1..200}` returns the first deterministic owner page sorted by `startAt,id`. The SQL query receives the bound; it does not load an unbounded history. Cursor pagination is a follow-up compatibility addition.
+- `GET /api/v1/calendar/events/dashboard` returns `eventCount` for up to 100 authenticated owner and
+  tenant rows. The database query projects IDs only, so event descriptions and reminders stay outside
+  the dashboard response.
 - `GET /api/v1/calendar/events/{eventId}` returns the owner-scoped representation and `ETag`.
 - `PUT /api/v1/calendar/events/{eventId}` uses the create body and requires `Idempotency-Key` plus strong `If-Match: "<version>"`. It replaces future recurrence/reminder work under a new recurrence revision; published notifications cannot be recalled.
 - `POST /api/v1/calendar/events/{eventId}/cancel` requires both headers. It cancels future occurrences, scheduled/leased reminders, and pending local outbox work without deleting audit/history rows.

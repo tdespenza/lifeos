@@ -76,9 +76,10 @@ public class DashboardAggregationService {
         }
 
         var sources = List.of(tasks.status(started), calendar.status(started), finance.status(started));
-        long available = sources.stream().filter(source -> source.status().equals(AVAILABLE)).count();
-        var status = available == sources.size() ? DashboardSnapshot.AggregateStatus.COMPLETE
-                : available == 0 ? DashboardSnapshot.AggregateStatus.UNAVAILABLE : DashboardSnapshot.AggregateStatus.PARTIAL;
+        boolean complete = sources.stream().allMatch(source -> source.status().equals(AVAILABLE));
+        boolean unavailable = sources.stream().allMatch(source -> source.status().equals(UNAVAILABLE));
+        var status = complete ? DashboardSnapshot.AggregateStatus.COMPLETE
+                : unavailable ? DashboardSnapshot.AggregateStatus.UNAVAILABLE : DashboardSnapshot.AggregateStatus.PARTIAL;
         return new DashboardSnapshot(
                 Instant.now().toString(), period, status, tasks.value(), calendar.value(), finance.value(), sources);
     }
@@ -98,7 +99,11 @@ public class DashboardAggregationService {
         return timeout;
     }
 
-    record Observed<T>(T value, String observedAt) {}
+    record Observed<T>(T value, String observedAt, Exception partialFailure) {
+        Observed(T value, String observedAt) {
+            this(value, observedAt, null);
+        }
+    }
 
     @FunctionalInterface
     private interface Read<T> {
@@ -130,6 +135,11 @@ public class DashboardAggregationService {
                         try {
                             remainingNanos(deadline);
                             var observed = read.fetch(deadline);
+                            if (observed.partialFailure() != null) {
+                                // Publish completed metrics and still record the dependency failure.
+                                result = observed;
+                                throw observed.partialFailure();
+                            }
                             remainingNanos(deadline);
                             result = observed;
                             permit.recordSuccess();
@@ -175,8 +185,9 @@ public class DashboardAggregationService {
 
         private DashboardSnapshot.SourceStatus sourceStatus(long started) {
             int elapsed = (int) Math.min(120_000, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
-            return new DashboardSnapshot.SourceStatus(source.tag(), result == null ? UNAVAILABLE : AVAILABLE,
-                    elapsed, result == null ? null : result.observedAt());
+            String availability = result == null ? UNAVAILABLE : result.partialFailure() == null ? AVAILABLE : "PARTIAL";
+            return new DashboardSnapshot.SourceStatus(source.tag(), availability, elapsed,
+                    result == null ? null : result.observedAt());
         }
     }
 }

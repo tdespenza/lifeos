@@ -122,9 +122,10 @@ Both timeout settings allow 1ms–10s. The former `LIFEOS_GATEWAY_DASHBOARD_GRPC
 still supplies the source budget when the new setting is absent. The default REST transport forwards
 the authenticated bearer only to the configured owner-scoped Task, Calendar, and Finance endpoints.
 It limits connects to 500ms, reads to the remaining source budget, and each upstream response to
-512 KiB. Finance Budget and Transaction reads share one permit and one deadline. Deploy the
-Task service with `GET /api/v1/tasks?limit=100` support before rolling out the REST adapter so large
-histories are bounded at the producer. Ingress and response serialization each admit up to 64
+512 KiB. Finance Budget and Transaction reads share one permit and one deadline. If the
+transaction read fails, the gateway keeps the budget count and records the Finance dependency
+failure. Deploy the Task and Calendar services with their dashboard projections before rolling
+out the gateway REST adapter. Ingress and response serialization each admit up to 64
 concurrent bounded buffers per gateway.
 
 Before enabling gRPC, provision the three service hosts, trust roots, client certificates, and
@@ -148,9 +149,9 @@ Configure each variable below for `<SOURCE>` values `TASK`, `CALENDAR`, and `FIN
 | `LIFEOS_GATEWAY_<SOURCE>_GRPC_TRUST_CERTIFICATE_COLLECTION` | Path to the trusted server CA certificates |
 | `LIFEOS_GATEWAY_<SOURCE>_GRPC_WORKLOAD_TOKEN` | Separate workload credential supplied through secret management |
 
-Each generated v1 request includes the validated account UUID, the `personal`
-tenant, the lookback period, and correlation metadata. Its authentication uses mTLS and the
-separate workload credential. A failing gRPC source remains unavailable in that response, and the
+Each generated v1 request includes the validated account UUID as both the account key and the
+personal tenant key, plus the lookback period and correlation metadata. Its authentication uses
+mTLS and the separate workload credential. A failing gRPC source remains unavailable in that response, and the
 gateway continues to report the other sources' results.
 
 Use the `gateway.dashboard.source` observation (Prometheus `gateway_dashboard_source_seconds`)

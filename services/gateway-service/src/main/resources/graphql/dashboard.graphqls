@@ -40,5 +40,6 @@ type CalendarMetrics {
 type FinanceMetrics {
   budgetCount: Int!
   transactionCount: Int!
+  transactionStatus: String!
   status: String!
 }

@@ -73,5 +73,10 @@ public record DashboardSnapshot(
                 throw new IllegalArgumentException("finance status must be non-blank");
             }
         }
+
+        /** Finance is partial only when the REST budget read succeeded and the transaction read failed. */
+        public String transactionStatus() {
+            return "AVAILABLE".equals(status) ? "AVAILABLE" : "UNAVAILABLE";
+        }
     }
 }

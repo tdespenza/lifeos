@@ -43,6 +43,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -64,12 +65,19 @@ import org.springframework.test.web.servlet.MockMvc;
     "gateway.dashboard.grpc.enabled=true",
     "gateway.dashboard.source-timeout=2s",
     "gateway.dashboard.aggregate-timeout=800ms",
-    "management.opentelemetry.tracing.export.otlp.enabled=false"
+    "management.tracing.export.otlp.enabled=false"
 })
 @AutoConfigureMockMvc
 class DashboardGrpcGraphQlIntegrationTest {
 
-    private static final String WORKLOAD = "synthetic-workload-credential";
+    private static final Map<String, String> WORKLOADS = Map.of(
+            "tasks", "synthetic-task-workload",
+            "calendar", "synthetic-calendar-workload",
+            "finance", "synthetic-finance-workload");
+    private static final String ACCOUNT = SUBJECT.accountId().toString();
+    private static final Map<Scope, Counts> DATA = Map.of(
+            new Scope(ACCOUNT, ACCOUNT), new Counts(5, 2, 1, 4, 3, 7),
+            new Scope(OTHER_ACCOUNT, OTHER_ACCOUNT), new Counts(8, 5, 2, 9, 6, 12));
     private static final Timestamp OBSERVED = Timestamp.newBuilder().setSeconds(1_700_000_000L).build();
     private static final Context.Key<Metadata> HEADERS = Context.key("test-source-headers");
     private static final ConcurrentLinkedQueue<SourceRequest> CALLS = new ConcurrentLinkedQueue<>();
@@ -97,8 +105,9 @@ class DashboardGrpcGraphQlIntegrationTest {
             @Override
             public void getMetrics(ScopedDashboardRequest request, StreamObserver<TaskMetrics> response) {
                 capture("tasks", request);
-                int count = request.getAccountId().equals(OTHER_ACCOUNT) ? 8 : 5;
-                response.onNext(TaskMetrics.newBuilder().setTotal(count).setObservedAt(OBSERVED).build());
+                var counts = counts(request);
+                response.onNext(TaskMetrics.newBuilder().setTotal(counts.tasks()).setActive(counts.active())
+                        .setCompleted(counts.completed()).setObservedAt(OBSERVED).build());
                 response.onCompleted();
             }
         });
@@ -106,7 +115,7 @@ class DashboardGrpcGraphQlIntegrationTest {
             @Override
             public void getMetrics(ScopedDashboardRequest request, StreamObserver<CalendarMetrics> response) {
                 capture("calendar", request);
-                response.onNext(CalendarMetrics.newBuilder().setEventCount(4)
+                response.onNext(CalendarMetrics.newBuilder().setEventCount(counts(request).events())
                         .setObservedAt(OBSERVED.toBuilder().setNanos(-1)).build());
                 response.onCompleted();
             }
@@ -120,14 +129,16 @@ class DashboardGrpcGraphQlIntegrationTest {
                     ((ServerCallStreamObserver<FinanceMetrics>) response).setOnCancelHandler(cancelled::countDown);
                     return;
                 }
-                response.onNext(FinanceMetrics.newBuilder().setBudgetCount(3).setTransactionCount(7).build());
+                var counts = counts(request);
+                response.onNext(FinanceMetrics.newBuilder().setBudgetCount(counts.budgets())
+                        .setTransactionCount(counts.transactions()).build());
                 response.onCompleted();
             }
         });
         var properties = new DashboardGrpcProperties();
-        for (var service : List.of(properties.getTask(), properties.getCalendar(), properties.getFinance())) {
-            service.setWorkloadToken(WORKLOAD);
-        }
+        properties.getTask().setWorkloadToken(WORKLOADS.get("tasks"));
+        properties.getCalendar().setWorkloadToken(WORKLOADS.get("calendar"));
+        properties.getFinance().setWorkloadToken(WORKLOADS.get("finance"));
         return new DashboardGrpcClient(properties, task, calendar, finance);
     }
 
@@ -152,9 +163,8 @@ class DashboardGrpcGraphQlIntegrationTest {
         var second = dashboard(OTHER_TOKEN);
         assertThat(first.path("status").asText()).isEqualTo("COMPLETE");
         assertThat(second.path("status").asText()).isEqualTo("COMPLETE");
-        assertThat(first.path("tasks").path("total").asInt()).isEqualTo(5);
-        assertThat(second.path("tasks").path("total").asInt()).isEqualTo(8);
-        assertThat(first.at("/finance/transactionCount").asInt()).isEqualTo(7);
+        assertCounts(first, DATA.get(new Scope(ACCOUNT, ACCOUNT)));
+        assertCounts(second, DATA.get(new Scope(OTHER_ACCOUNT, OTHER_ACCOUNT)));
         assertAvailability(first);
         assertAvailability(second);
         assertThat(source(first, "tasks").path("observedAt").asText()).isEqualTo("2023-11-14T22:13:20Z");
@@ -166,12 +176,13 @@ class DashboardGrpcGraphQlIntegrationTest {
                     .extracting(SourceRequest::source).containsExactlyInAnyOrder("tasks", "calendar", "finance");
         }
         assertThat(CALLS).allSatisfy(call -> {
-            assertThat(call.request().getTenantId()).isEqualTo("personal");
+            assertThat(call.request().getTenantId()).isEqualTo(call.request().getAccountId());
             assertThat(call.request().getPeriodDays()).isEqualTo(90);
             assertThat(call.request().getMetadata().getCorrelationId()).isEqualTo(CORRELATION);
-            assertThat(call.workload()).isEqualTo(WORKLOAD);
+            assertThat(call.workload()).isEqualTo(WORKLOADS.get(call.source()));
             assertThat(call.authorization()).isNull();
             assertThat(call.traceparent()).matches("^00-[0-9a-f]{32}-[0-9a-f]{16}-0[0-3]$");
+            assertThat(call.deadlineRemaining()).isNotNull().isPositive().isLessThanOrEqualTo(Duration.ofMillis(800));
         });
     }
 
@@ -187,9 +198,8 @@ class DashboardGrpcGraphQlIntegrationTest {
             assertAvailability(partial, "finance");
             assertThat(cancellation.await(2, TimeUnit.SECONDS)).isTrue();
             assertThat(CALLS).hasSize(3);
-            assertThat(CALLS).filteredOn(call -> call.source().equals("finance")).singleElement()
-                    .satisfies(call -> assertThat(call.deadlineRemaining())
-                            .isNotNull().isPositive().isLessThanOrEqualTo(Duration.ofMillis(800)));
+            assertThat(CALLS).allSatisfy(call ->
+                    assertThat(call.deadlineRemaining()).isNotNull().isPositive().isLessThanOrEqualTo(Duration.ofMillis(800)));
         } finally {
             financeCancelled = null;
         }
@@ -201,8 +211,28 @@ class DashboardGrpcGraphQlIntegrationTest {
         var reply = initial.getRequest().isAsyncStarted() ? mvc.perform(asyncDispatch(initial)).andReturn() : initial;
         assertThat(reply.getResponse().getStatus()).isEqualTo(200);
         var body = reply.getResponse().getContentAsString();
-        assertThat(body).doesNotContain(WORKLOAD, TOKEN, OTHER_TOKEN, SUBJECT.accountId().toString(), OTHER_ACCOUNT);
+        assertThat(body).doesNotContain(WORKLOADS.values().toArray(String[]::new))
+                .doesNotContain(TOKEN, OTHER_TOKEN, ACCOUNT, OTHER_ACCOUNT);
         return json.readTree(body).path("data").path("dashboard");
+    }
+
+    private static void assertCounts(JsonNode dashboard, Counts counts) {
+        assertThat(dashboard.at("/tasks/total").asInt()).isEqualTo(counts.tasks());
+        assertThat(dashboard.at("/tasks/active").asInt()).isEqualTo(counts.active());
+        assertThat(dashboard.at("/tasks/completed").asInt()).isEqualTo(counts.completed());
+        assertThat(dashboard.at("/calendar/eventCount").asInt()).isEqualTo(counts.events());
+        assertThat(dashboard.at("/finance/budgetCount").asInt()).isEqualTo(counts.budgets());
+        assertThat(dashboard.at("/finance/transactionCount").asInt()).isEqualTo(counts.transactions());
+    }
+
+    private static Counts counts(ScopedDashboardRequest request) {
+        return DATA.getOrDefault(new Scope(request.getAccountId(), request.getTenantId()), Counts.EMPTY);
+    }
+
+    private record Scope(String account, String tenant) {}
+
+    private record Counts(int tasks, int active, int completed, int events, int budgets, int transactions) {
+        private static final Counts EMPTY = new Counts(0, 0, 0, 0, 0, 0);
     }
 
     private static ManagedChannel startSource(BindableService service) throws IOException {

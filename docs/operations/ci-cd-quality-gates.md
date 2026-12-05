@@ -15,7 +15,7 @@ pushes.
 | NFR33: contract tests | `tests` | `./gradlew contractTest` | JUnit XML and HTML reports |
 | NFR34: static analysis | `static-analysis` | `./gradlew staticAnalysis` | Checkstyle XML and HTML reports |
 | NFR35: security scan | `source-security` | `bash scripts/scan-source-security.sh` | failing scanner output |
-| NFR36: mutation testing | `mutation` | `./gradlew mutationTest` | PIT XML and HTML reports |
+| NFR36: mutation testing | `mutation-service`, `mutation` | `./gradlew mutationTest` | Per-service PIT XML and HTML reports |
 | NFR37: Docker image build | `container` | `bash scripts/build-container-images.sh` | successful image build |
 | NFR38: SBOM generation | `sbom` | `./gradlew cyclonedxBom && bash scripts/verify-sbom.sh` | CycloneDX JSON/XML artifact |
 | NFR39: container scan | `container` | `bash scripts/scan-container-images.sh` | failing scanner output |
@@ -37,7 +37,7 @@ as a pass.
 | Contract | `contractTest` | HTTP/service-boundary suites fail closed when no matching test exists. |
 | End-to-end | `endToEndTest` / `end-to-end` | After staging smoke succeeds, checks readiness plus a non-mutating Gateway-to-Identity invalid-registration path and correlation-ID propagation. `end-to-end-status` explicitly reports prerequisites when it cannot run. |
 | Performance | `performanceTest` / `performance` | A bounded k6 readiness test (1–100 VUs, 5–60 seconds) enforces error-rate and p95 thresholds and publishes its JSON summary. `performance-status` reports missing protected staging configuration. |
-| Mutation | `mutationTest` / `mutation` | PIT creates XML and HTML mutation reports; it is intentionally explicit rather than part of local `check`. |
+| Mutation | `mutationTest` / `mutation-service`, `mutation` | Every service runs its PIT task and publishes XML and HTML reports. The aggregate requires every service job to succeed. |
 | Security | `source-security`, `container` | Trivy scans source, built dependencies, secrets, configuration, and runtime images for high/critical fixable issues. |
 | Architecture | `architectureTest` / `architecture` | Verifies deployable-service structure, package ownership, prohibited direct cross-service imports, and non-root runtime-image invariants. |
 | Chaos | `chaosTest` / `chaos` | Calls an approved staging runner that injects and rolls back a dependency-isolation failure, then verifies the participating services recover. `chaos-status` reports missing rollback-capable infrastructure. |
@@ -58,10 +58,11 @@ bash scripts/scan-source-security.sh
 bash scripts/scan-container-images.sh
 ```
 
-`check` includes Checkstyle plus the named integration and contract suites, but deliberately does
-not include PIT. Mutation analysis is CPU-intensive and has its own explicit `mutationTest` task
-and required CI job, so normal local `check` remains practical while NFR36 still runs on every CI
-change.
+Run `mutationTest` to exercise PIT locally. CI gets the same task paths from
+`./gradlew --quiet listMutationTasks` and runs up to four service jobs concurrently, with a
+90-minute timeout per service. A failed service leaves the remaining jobs running so their
+reports are available. The aggregate Mutation testing check gates staging deployment and
+requires the entire matrix to succeed.
 
 The three live-environment tasks validate their inputs before making a request and fail closed
 when invoked without a configured target. They are not part of ordinary local `check`:

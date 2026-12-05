@@ -1,18 +1,19 @@
 package com.lifeos.trustledger.anchor;
 
 import com.lifeos.trustledger.access.TrustSubject;
+import io.micrometer.core.instrument.Timer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
-import io.micrometer.core.instrument.Timer;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionTimedOutException;
@@ -28,30 +29,26 @@ public class TrustDigestAnchorService {
     private final Clock clock;
     private final TransactionTemplate transaction;
     private final TrustAnchorMetrics metrics;
+    private final TrustRootAnchorOutbox rootOutbox;
+    private final JdbcClient db;
 
-    @Autowired
     public TrustDigestAnchorService(
             TrustDigestAnchorRequestRepository repository,
             TrustAnchorClient client,
             Clock clock,
             PlatformTransactionManager transactionManager,
-            TrustAnchorMetrics metrics) {
+            TrustAnchorMetrics metrics,
+            TrustRootAnchorOutbox rootOutbox,
+            JdbcClient db) {
         this.repository = repository;
         this.client = client;
         this.clock = clock;
         this.metrics = metrics;
+        this.rootOutbox = rootOutbox;
+        this.db = db;
         transaction = new TransactionTemplate(transactionManager);
         transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         transaction.setTimeout(TRANSACTION_TIMEOUT_SECONDS);
-    }
-
-    /** Compatibility constructor for isolated unit tests. */
-    TrustDigestAnchorService(
-            TrustDigestAnchorRequestRepository repository,
-            TrustAnchorClient client,
-            Clock clock,
-            PlatformTransactionManager transactionManager) {
-        this(repository, client, clock, transactionManager, new TrustAnchorMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()));
     }
 
     public TrustDigestAnchorResult anchor(
@@ -103,6 +100,68 @@ public class TrustDigestAnchorService {
         return repository.findForRead(requestId, subject.accountId(), subject.tenantId())
                 .map(TrustDigestAnchorResult::from)
                 .orElseThrow(TrustAnchorUnavailableException::new);
+    }
+
+    public TrustRootAnchorStatus requestRoot(TrustSubject subject, String root, String idempotencyKey) {
+        validateDigest(root);
+        if ("0".repeat(64).equals(root)) {
+            throw new IllegalArgumentException("root must be nonzero");
+        }
+        String keyHash = hashKey(requireKey(idempotencyKey));
+        var candidate = TrustDigestAnchorRequest.merkleRoot(subject.accountId(), subject.tenantId(),
+                root, keyHash, clock.instant());
+        try {
+            return Objects.requireNonNull(transaction.execute(status -> reserveRoot(subject, candidate)));
+        } catch (DataAccessException | TransactionTimedOutException failure) {
+            throw new TrustAnchorUnavailableException(failure);
+        }
+    }
+
+    private TrustRootAnchorStatus reserveRoot(TrustSubject subject, TrustDigestAnchorRequest candidate) {
+        // A PostgreSQL conflict waits for the winner. The next statement can read that committed
+        // row without an ORM constraint exception that might log private key-scope fields.
+        int inserted = db.sql("""
+                INSERT INTO trust_digest_anchor_request
+                    (request_id, owner_account_id, tenant_id, subject_type, subject_id, subject_version,
+                     digest_sha256, idempotency_key_hash, state, created_at, updated_at)
+                VALUES (:request, :owner, :tenant, :kind, :subject, :version, :root, :keyHash, :state, :created, :created)
+                ON CONFLICT DO NOTHING
+                """).param("request", candidate.getRequestId()).param("owner", candidate.getOwnerAccountId())
+                .param("tenant", candidate.getTenantId()).param("kind", candidate.getSubjectType())
+                .param("subject", candidate.getSubjectId()).param("version", candidate.getSubjectVersion())
+                .param("root", candidate.getDigestSha256()).param("keyHash", candidate.getIdempotencyKeyHash())
+                .param("state", candidate.getState().name())
+                .param("created", candidate.getCreatedAt().atOffset(java.time.ZoneOffset.UTC)).update();
+        if (inserted == 1) {
+            rootOutbox.enqueue(candidate.getRequestId(), TrustRootAnchorTrace.capture());
+            return new TrustRootAnchorStatus(candidate.getRequestId(), candidate.getState(), null, null, null, null, null);
+        }
+
+        var winner = repository
+                .findByOwnerAccountIdAndTenantIdAndSubjectTypeAndSubjectIdAndSubjectVersionAndIdempotencyKeyHash(
+                        candidate.getOwnerAccountId(), candidate.getTenantId(), candidate.getSubjectType(),
+                        candidate.getSubjectId(), candidate.getSubjectVersion(), candidate.getIdempotencyKeyHash())
+                .orElseThrow(TrustAnchorUnavailableException::new);
+        if (!winner.matches(candidate.getDigestSha256(), candidate.getSubjectVersion())) {
+            throw new TrustAnchorIdempotencyConflictException();
+        }
+        return rootStatus(subject, winner.getRequestId()).orElseThrow(TrustAnchorUnavailableException::new);
+    }
+
+    public Optional<TrustRootAnchorStatus> rootStatus(TrustSubject subject, UUID trackingId) {
+        return db.sql("""
+                SELECT r.request_id, r.state, r.transaction_hash, t.chain_id, r.block_number,
+                    t.receipt_block_hash, t.confirmation_depth
+                FROM trust_digest_anchor_request r LEFT JOIN trust_root_anchor_transaction t
+                    ON r.request_id = t.request_id AND r.state = 'CONFIRMED'
+                WHERE r.request_id = :request AND r.owner_account_id = :owner AND r.tenant_id = :tenant
+                    AND r.subject_type = 'MERKLE_ROOT'
+                """).param("request", trackingId).param("owner", subject.accountId())
+                .param("tenant", subject.tenantId()).query((rs, row) -> new TrustRootAnchorStatus(
+                        rs.getObject("request_id", UUID.class), TrustDigestAnchorState.valueOf(rs.getString("state")),
+                        rs.getString("transaction_hash"), rs.getObject("chain_id", Long.class),
+                        rs.getObject("block_number", Long.class), rs.getString("receipt_block_hash"),
+                        rs.getObject("confirmation_depth", Integer.class))).optional();
     }
 
     private Claim claim(

@@ -2,7 +2,7 @@ package com.lifeos.trustledger.messaging;
 
 import java.time.Duration;
 import org.apache.kafka.common.TopicPartition;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnExpression;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -15,7 +15,7 @@ import org.springframework.util.backoff.FixedBackOff;
 
 /** Fail-closed, bounded retry policy for malformed or unavailable proof commands. */
 @Configuration
-@ConditionalOnProperty(prefix = "trust-ledger.kafka", name = "enabled", havingValue = "true")
+@ConditionalOnExpression("${trust-ledger.kafka.enabled:false} or ${trust-ledger.root-anchor.enabled:false}")
 @EnableConfigurationProperties(TrustLedgerKafkaProperties.class)
 public class TrustLedgerKafkaConfiguration {
 

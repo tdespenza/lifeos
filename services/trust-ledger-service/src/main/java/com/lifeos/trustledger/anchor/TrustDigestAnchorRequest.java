@@ -25,6 +25,19 @@ import java.util.UUID;
         indexes = @Index(name = "idx_trust_digest_anchor_owner", columnList = "owner_account_id,tenant_id,created_at"))
 public class TrustDigestAnchorRequest {
 
+    static final String MERKLE_ROOT = "MERKLE_ROOT";
+    // Root requests have no external subject. The existing unique key then binds owner, tenant,
+    // kind and key to a root independently of what root was supplied.
+    static final UUID ROOT_SUBJECT = new UUID(0, 0);
+
+    static TrustDigestAnchorRequest merkleRoot(
+            UUID owner, String tenant, String root, String keyHash, Instant now) {
+        TrustDigestAnchorRequest request =
+                new TrustDigestAnchorRequest(owner, tenant, MERKLE_ROOT, ROOT_SUBJECT, 0, root, keyHash, now);
+        request.state = TrustDigestAnchorState.PENDING;
+        return request;
+    }
+
     @Id
     @Column(name = "request_id", nullable = false, updatable = false)
     private UUID requestId;

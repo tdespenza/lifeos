@@ -19,6 +19,7 @@ readonly PIPELINE_SCRIPTS=(
     provision-local-databases.sh
     test-operational-scripts.sh
     test-provision-databases-concurrency.sh
+    test-local-root-anchor.sh
 )
 
 if ! command -v node >/dev/null 2>&1; then
@@ -35,5 +36,7 @@ node --check "${REPOSITORY_ROOT}/scripts/node-runtime-check.js"
 node --check "${REPOSITORY_ROOT}/scripts/test-node-runtime-check.js"
 node "${REPOSITORY_ROOT}/scripts/test-node-runtime-check.js"
 node --check "${REPOSITORY_ROOT}/scripts/validate-cyclonedx-schema.js"
+node --check "${REPOSITORY_ROOT}/scripts/test-fixtures/root-anchor-besu.cjs"
+bash -n "${REPOSITORY_ROOT}/infrastructure/docker-compose/besu/start-local-validator.sh"
 
 printf '%s\n' "Validated ${#PIPELINE_SCRIPTS[@]} CI/CD and operational shell scripts"

@@ -25,7 +25,8 @@ public interface TrustDigestAnchorRequestRepository extends JpaRepository<TrustD
 
     @Query("""
             select request from TrustDigestAnchorRequest request
-            where request.requestId = :requestId
+            where request.subjectType <> 'MERKLE_ROOT'
+              and request.requestId = :requestId
               and request.ownerAccountId = :ownerAccountId
               and request.tenantId = :tenantId
             """)

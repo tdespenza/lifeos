@@ -37,6 +37,11 @@ tasks.test {
     val macJourney = providers.gradleProperty("lifeosMacDesktopJourney").getOrElse("false")
     systemProperty("lifeos.desktop.macJourney", macJourney)
     if (macJourney == "true") {
+        workingDir(scratchHome)
+        environment("HOME", scratchHome)
+        environment("CFFIXED_USER_HOME", scratchHome)
         systemProperty("lifeos.desktop.testClasspath", sourceSets.test.get().runtimeClasspath.asPath)
+        systemProperty("lifeos.desktop.macFixture", file("src/test/native/mac-desktop-fixture.c"))
+        inputs.file("src/test/native/mac-desktop-fixture.c")
     }
 }

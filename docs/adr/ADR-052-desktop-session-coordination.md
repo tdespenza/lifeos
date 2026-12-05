@@ -38,15 +38,24 @@ pending marker. Login and refresh make the replacement resumable only after the
 vault write and matching ready marker. Ambiguous refresh outcomes require a
 fresh sign-in. The client sends a new idempotency key for each attempted
 rotation and prevents retransmission of a POST body. It checks generation and
-ready state around protected requests, refreshes before the access deadline,
-and polls the authenticated Identity session list approximately every 30
-seconds while the workspace is active. A failed poll hides the workspace and
-invalidates the saved session.
+ready state around protected requests and refreshes when a user request needs
+a new access token. While the workspace is visible, the client polls the
+authenticated session list about every 30 seconds using the current bearer.
+Idle polls consume no refresh rotations.
+
+A rejected bearer hides the workspace and clears the saved session. A
+temporary read-only validation failure also hides it but leaves the ready
+credential available for retry. Access-token expiry hides the workspace and
+offers the same retry. Retry revalidates an unexpired bearer or asks Identity
+to rotate an expired one. Identity decides whether the saved session still
+permits a refresh. A rejected or uncertain rotation requires sign-in again.
 
 Logout immediately hides the workspace and fences running callbacks. The
 coordinator serializes durable invalidation, remote revocation, and vault
-cleanup with other session operations. The UI reports a revocation failure
-separately and directs the user to revoke the device from an authorized client.
+cleanup with other session operations. If a refresh returns during logout,
+the coordinator revokes with the successor bearer and reports Identity's
+result. The UI reports a revocation failure separately and directs the user
+to revoke the device from an authorized client.
 
 ## Consequences
 
@@ -65,13 +74,15 @@ recoverable steps without including tokens or server response payloads.
 
 ## Verification and packaging
 
-The opt-in macOS journey passed on Java 25 using real JavaFX processes and a
-disposable Keychain. It exercised restart after a process crash, second-instance
-contention, idle revocation, and logout recovery. The injected HTTPS exchange
-uses a private Unix socket and validates trust and hostnames. Request contract
-tests cover the shared request construction. The production JDK network
-exchange, Windows and Linux vaults, Windows coordination, and sudden power-loss
-durability remain unverified by this fixture.
+The opt-in macOS journey launches the normal desktop startup, credential-store
+selector, and JDK HTTPS transport. A test-only native shim redirects TCP connect
+calls to a private Unix socket and default Keychain lookup to a disposable
+Keychain. The JDK performs the TLS handshake and checks certificate trust and
+hostname identity. The journey checks for session material in ordinary profile
+files and exercises restart, expiry, temporary validation failure, revocation,
+and logout with a populated workspace. The separate ownership test covers
+second-instance contention. Windows and Linux vaults, Windows coordination,
+and sudden power-loss durability remain unverified.
 JNA's platform dispatch library, JNI, native interfaces, structure reflection,
 and dynamic proxies need per-platform GraalVM reachability verification and
 metadata as part of Story 15.4 packaging.

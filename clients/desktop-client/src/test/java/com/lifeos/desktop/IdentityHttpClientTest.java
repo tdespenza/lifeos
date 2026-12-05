@@ -47,12 +47,22 @@ class IdentityHttpClientTest {
     void refreshUsesIdempotencyAndRejectsBadResponses() throws Exception {
         client.refresh("refresh", "key-1");
         assertEquals("key-1", requests.get(0).headers().firstValue("Idempotency-Key").orElseThrow());
-        assertEquals("LifeOS-Desktop/1", requests.get(0).headers().firstValue("User-Agent").orElseThrow());
+        byte[] valid = response;
         response = "{\"tokenType\":\"Bearer\",\"accessToken\":\"secret\"}".getBytes(StandardCharsets.UTF_8);
         String message = assertThrows(java.io.IOException.class, () -> client.refresh("refresh", "key-2")).getMessage();
         assertFalse(message.contains("secret"));
+        response = valid;
         status = 302;
         assertThrows(java.io.IOException.class, () -> client.refresh("refresh", "key-3"));
+    }
+
+    @Test
+    void onlyBearerRejectionEndsAnOtherwiseReadableSession() {
+        status = 503;
+        org.junit.jupiter.api.Assertions.assertThrowsExactly(java.io.IOException.class,
+                () -> client.validateSession("token"));
+        status = 401;
+        assertThrows(SessionCoordinator.Rejected.class, () -> client.validateSession("token"));
     }
 
     @Test

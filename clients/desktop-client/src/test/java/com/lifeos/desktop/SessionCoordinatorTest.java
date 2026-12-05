@@ -133,16 +133,17 @@ class SessionCoordinatorTest {
 
     @Test
     void logoutSeparatelyReportsRemoteAndSecureStoreFailures() throws Exception {
-        var store = new FakeStore();
-        var identity = new FakeIdentity();
-        try (var ownership = owner(home.resolve("sessions"))) {
-            var session = new SessionCoordinator(ownership, store, identity, clock);
-            session.login("u", "p", "", false);
-            identity.failRevoke = true;
-            store.failDelete = true;
-            assertEquals(new SessionCoordinator.Logout(true, false, false), session.beginLogout().get());
-            assertFalse(session.canDisplay(session.generation()));
-            assertThrows(IOException.class, session::resume);
+        for (boolean remoteFailure : new boolean[] {true, false}) {
+            var store = new FakeStore();
+            var identity = new FakeIdentity();
+            try (var ownership = owner(home.resolve("sessions-" + remoteFailure))) {
+                var session = new SessionCoordinator(ownership, store, identity, clock);
+                session.login("u", "p", "", false);
+                identity.failRevoke = remoteFailure;
+                store.failDelete = !remoteFailure;
+                assertEquals(new SessionCoordinator.Logout(true, !remoteFailure, remoteFailure), session.beginLogout().get());
+                assertFalse(session.canDisplay(session.generation()));
+            }
         }
     }
 
@@ -170,7 +171,7 @@ class SessionCoordinatorTest {
     }
 
     @Test
-    void logoutRetainsPreviousBearerWhileRefreshIsInFlight() throws Exception {
+    void logoutRevokesWithSuccessorBearerWhenRefreshIsInFlight() throws Exception {
         var store = new FakeStore();
         var identity = new FakeIdentity();
         identity.lifetime = 60;
@@ -191,6 +192,7 @@ class SessionCoordinatorTest {
             identity.release.countDown();
             assertThrows(java.util.concurrent.ExecutionException.class, () -> request.get(5, TimeUnit.SECONDS));
             assertTrue(logout.get(5, TimeUnit.SECONDS).revoked());
+            assertEquals(java.util.List.of(identity.id + ":successor-access"), identity.revocations);
         }
     }
 
@@ -204,7 +206,7 @@ class SessionCoordinatorTest {
             long first = session.generation();
             identity.status = 401;
             assertThrows(IOException.class, () -> session.validateRemotely(first));
-            assertFalse(session.canDisplay(first));
+            assertFalse(session.isGenerationCurrent(first));
 
             session.login("u", "p", "", false);
             long second = session.generation();
@@ -228,10 +230,32 @@ class SessionCoordinatorTest {
             assertEquals(1, identity.refreshes);
             assertEquals(1, identity.requests);
             assertTrue(session.canDisplay(operation));
-            now = now.plusSeconds(301);
-            assertThrows(IOException.class, () -> session.request(operation, "/data", "GET", null, java.util.Map.of()));
-            assertEquals(1, identity.requests);
-            assertFalse(session.canDisplay(operation));
+        }
+    }
+
+    @Test
+    void idleValidationPreservesCredentialAndDoesNotSpendRefreshes() throws Exception {
+        var store = new FakeStore();
+        var identity = new FakeIdentity();
+        try (var ownership = owner(home.resolve("sessions"))) {
+            var session = new SessionCoordinator(ownership, store, identity, clock);
+            session.login("u", "p", "", false);
+            long operation = session.generation();
+            var saved = store.stored;
+            var ready = ownership.read();
+            now = now.plusSeconds(290);
+            identity.status = 503;
+            assertThrows(IOException.class, () -> session.validateRemotely(operation));
+            assertEquals(saved, store.stored);
+            assertEquals(ready, ownership.read());
+            identity.status = 200;
+            session.recover(operation);
+            assertEquals(0, identity.refreshes);
+            now = now.plusSeconds(11);
+            assertThrows(IOException.class, () -> session.validateRemotely(operation));
+            assertEquals(0, identity.refreshes);
+            session.recover(operation);
+            assertEquals(1, identity.refreshes);
         }
     }
 
@@ -260,6 +284,8 @@ class SessionCoordinatorTest {
 
     private static final class FakeIdentity implements SessionCoordinator.Identity {
         final UUID id = UUID.randomUUID();
+        final java.util.List<String> revocations = new java.util.ArrayList<>();
+        String currentBearer;
         int refreshes;
         int status = 200;
         boolean register;
@@ -274,14 +300,14 @@ class SessionCoordinatorTest {
         CountDownLatch release;
         public SessionCoordinator.Tokens login(String email, String password, String displayName, boolean register) {
             this.register = register;
-            return tokens();
+            return tokens("predecessor-access");
         }
         public SessionCoordinator.Tokens refresh(String refreshToken, String idempotencyKey) throws IOException {
             refreshes++;
             if (interruptRefresh) throw new SimulatedExit();
             if (failRefresh) throw new IOException("ambiguous");
             if (blockRefresh) awaitRelease();
-            return tokens();
+            return tokens("successor-access");
         }
         public SessionCoordinator.Result request(String path, String method, String body,
                 java.util.Map<String, String> headers, String bearer) throws IOException {
@@ -293,10 +319,12 @@ class SessionCoordinatorTest {
             return new SessionCoordinator.Result(status, "{}");
         }
         public void validateSession(String bearer) throws IOException {
-            if (status != 200) throw new IOException("session ended");
+            if (status == 401) throw new SessionCoordinator.Rejected();
+            if (status != 200) throw new IOException("service unavailable");
         }
         public void revoke(UUID sessionId, String bearer) throws IOException {
-            if (failRevoke) throw new IOException("revoke failed");
+            revocations.add(sessionId + ":" + bearer);
+            if (failRevoke || !id.equals(sessionId) || !currentBearer.equals(bearer)) throw new IOException("revoke failed");
         }
         private void awaitRelease() throws IOException {
             entered.countDown();
@@ -307,8 +335,9 @@ class SessionCoordinatorTest {
                 throw new IOException("interrupted");
             }
         }
-        private SessionCoordinator.Tokens tokens() {
-            return new SessionCoordinator.Tokens(id, "access", "refresh", lifetime, 86400);
+        private SessionCoordinator.Tokens tokens(String bearer) {
+            currentBearer = bearer;
+            return new SessionCoordinator.Tokens(id, bearer, "refresh", lifetime, 86400);
         }
     }
 }

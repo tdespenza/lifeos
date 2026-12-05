@@ -109,6 +109,7 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
     public void validateSession(String bearer) throws IOException {
         // Identity authenticates the bearer against durable session state before listing any devices.
         var result = request("/api/v1/auth/sessions?limit=1", "GET", null, Map.of(), bearer);
+        if (result.status() == 401) throw new SessionCoordinator.Rejected();
         requireSuccess(result.status());
         try {
             JsonNode page = json.readTree(result.body());

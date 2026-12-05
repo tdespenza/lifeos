@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.jna.Library;
 import com.sun.jna.Native;
+import com.sun.jna.NativeLibrary;
 import com.sun.jna.Pointer;
 import com.sun.jna.ptr.PointerByReference;
 import java.io.IOException;
@@ -16,6 +17,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -30,7 +35,6 @@ import javafx.scene.control.PasswordField;
 import javafx.scene.control.TextField;
 import javafx.stage.Stage;
 import javafx.stage.Window;
-import javax.net.ssl.SSLContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -41,76 +45,134 @@ import org.junit.jupiter.api.io.TempDir;
 @EnabledOnOs(OS.MAC)
 @EnabledIfSystemProperty(named = "lifeos.desktop.macJourney", matches = "true")
 class MacDesktopJourneyTest {
-    private static final ApiOrigin ORIGIN = ApiOrigin.parse("https://" + DesktopTlsFixture.HOST);
+    private static final ApiOrigin ORIGIN = origin(DesktopTlsFixture.HOST);
+    private static final String PROTECTED_RECORD = "Synthetic workspace record";
     private static final byte[] KEYCHAIN_PASSWORD = "synthetic-keychain".getBytes(StandardCharsets.US_ASCII);
     @TempDir Path scratch;
+    private Path socket;
 
     @Test
-    @Timeout(100)
+    @Timeout(120)
     void desktopResumesThroughKeychainAndHidesOnRevocationAndLogout() throws Exception {
-        Path socket = scratch.resolve("tls.sock");
+        Path socketDirectory = Files.createTempDirectory(Path.of("."), "tls-");
+        socket = socketDirectory.resolve("s");
         Path keys = scratch.resolve("tls.p12");
         Path keychainPath = scratch.resolve("fixture.keychain");
+        compileInterposer();
+        DesktopTlsFixture.createCertificate(scratch.resolve("unrelated.p12"));
         var reference = new PointerByReference();
         check(Keychains.INSTANCE.SecKeychainCreate(keychainPath.toString(), KEYCHAIN_PASSWORD.length,
                 KEYCHAIN_PASSWORD, (byte) 0, null, reference));
         Pointer keychain = reference.getValue();
         try (var fixture = new DesktopTlsFixture(socket, keys)) {
+            for (String action : new String[] {"untrusted", "wrong-host"}) {
+                int before = fixture.connections.get();
+                bootAndExit(action);
+                assertTrue(fixture.connections.get() > before, "The probe did not reach the TLS fixture");
+                assertEquals(0, fixture.requests.get(), "Rejected TLS connections carried HTTP requests");
+            }
+
             try (var first = new Run("register")) {
+                first.await("confirm-dialog");
+                try (var pause = new DesktopTlsFixture.ValidationPause()) {
+                    fixture.validationPause = pause;
+                    assertTrue(pause.entered.await(5, TimeUnit.SECONDS), "The validation did not reach the fixture");
+                    first.signal("submit-while-busy");
+                    first.await("busy-feedback");
+                    assertEquals(0, fixture.mutations.get());
+                } finally {
+                    fixture.validationPause = null;
+                }
                 first.await("rendered");
-                bootAndExit("contended");
                 assertEquals(1, fixture.logins.get());
                 assertEquals(0, fixture.refreshes.get());
                 assertEquals(1, fixture.mutations.get());
                 first.crash();
             }
             assertStored(keychain, DesktopTlsFixture.REFRESH);
-            var trust = DesktopTlsFixture.context(keys, false);
-            var wrongHost = new IdentityHttpClient(ApiOrigin.parse("https://other.test"),
-                    DesktopTlsFixture.exchange(socket, trust));
-            var untrusted = new IdentityHttpClient(ORIGIN, DesktopTlsFixture.exchange(socket, SSLContext.getDefault()));
-            for (var rejected : new IdentityHttpClient[] {wrongHost, untrusted}) {
-                assertThrows(IOException.class, () -> rejected.login("synthetic@example.test", "synthetic-password", "", false));
-            }
-            assertEquals(1, fixture.logins.get());
 
             try (var resumed = new Run("resume")) {
                 resumed.await("rendered");
                 assertEquals(1, fixture.logins.get());
                 assertEquals(1, fixture.refreshes.get());
                 assertStored(keychain, DesktopTlsFixture.ROTATED);
+                fixture.unavailable = true;
+                resumed.await("retry");
+                assertStored(keychain, DesktopTlsFixture.ROTATED);
+                assertEquals(1, fixture.refreshes.get());
+                fixture.unavailable = false;
+                resumed.signal("healthy");
+                resumed.await("restored");
                 fixture.revoked = true;
                 resumed.await("recovered");
-                assertTrue(fixture.validations.get() > 0);
                 resumed.finish();
             }
+
             bootAndExit("logout");
             assertEquals(1, fixture.revokes.get());
-            assertEquals(2, fixture.logins.get());
             assertNull(new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), keychain)).read());
             fixture.failRevoke = true;
             bootAndExit("remote-logout");
             assertEquals(1, fixture.revokes.get());
-            bootAndExit("signed-out");
-            assertEquals(1, fixture.refreshes.get());
 
-            var vault = new MacKeychain(SessionOwnership.namespace(ORIGIN), keychain);
-            check(Keychains.INSTANCE.SecKeychainLock(keychain));
-            assertThrows(IOException.class, () -> vault.write(new byte[] {1}));
+            try (var expiry = new Run("expiry")) {
+                expiry.await("retry");
+                assertStored(keychain, DesktopTlsFixture.REFRESH);
+                assertEquals(1, fixture.refreshes.get(), "Idle expiry must not rotate the credential");
+                expiry.signal("healthy");
+                expiry.await("restored");
+                assertEquals(2, fixture.refreshes.get());
+                fixture.refreshExpired = true;
+                expiry.signal("expired");
+                expiry.await("recovered");
+                expiry.finish();
+            }
+            bootAndExit("vault-failure");
         } finally {
             Keychains.INSTANCE.SecKeychainDelete(keychain);
             MacKeychain.CoreFoundation.INSTANCE.CFRelease(keychain);
+            Files.deleteIfExists(socket);
+            Files.deleteIfExists(socketDirectory);
         }
+    }
+
+    private static ApiOrigin origin(String host) {
+        return ApiOrigin.parse("https://" + host + ":" + DesktopTlsFixture.PORT);
+    }
+
+    private void compileInterposer() throws Exception {
+        Path output = scratch.resolve("compiler.log");
+        Process compiler = new ProcessBuilder("/usr/bin/clang", "-Wall", "-Wextra", "-Werror",
+                "-Wno-deprecated-declarations", "-dynamiclib", "-framework", "Security",
+                System.getProperty("lifeos.desktop.macFixture"), "-o", scratch.resolve("fixture.dylib").toString())
+                .redirectErrorStream(true).redirectOutput(output.toFile()).start();
+        if (!compiler.waitFor(15, TimeUnit.SECONDS)) {
+            compiler.destroyForcibly().waitFor();
+            throw new IOException("Fixture compilation timed out");
+        }
+        assertEquals(0, compiler.exitValue(), () -> {
+            try {
+                return Files.readString(output);
+            } catch (IOException exception) {
+                return "No compiler output";
+            }
+        });
     }
 
     private void assertStored(Pointer keychain, String expected) throws Exception {
         var store = new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), keychain));
         assertEquals(expected, store.read().refreshToken);
-        try (var files = Files.list(scratch.resolve("sessions"))) {
-            for (Path file : files.toList()) {
-                String text = Files.readString(file);
-                assertFalse(text.contains(expected));
-                assertFalse(text.contains(DesktopTlsFixture.ACCESS));
+        var sessionId = java.util.UUID.fromString(DesktopTlsFixture.SESSION);
+        byte[] binaryId = java.nio.ByteBuffer.allocate(16).putLong(sessionId.getMostSignificantBits())
+                .putLong(sessionId.getLeastSignificantBits()).array();
+        try (var files = Files.walk(scratch.resolve("profile"))) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                String content = new String(Files.readAllBytes(file), StandardCharsets.ISO_8859_1);
+                for (String secret : new String[] {DesktopTlsFixture.ACCESS, DesktopTlsFixture.REFRESH,
+                        DesktopTlsFixture.ROTATED, DesktopTlsFixture.SESSION,
+                        new String(binaryId, StandardCharsets.ISO_8859_1)}) {
+                    assertFalse(content.contains(secret), "Session material outside Keychain at " + file.getFileName());
+                }
             }
         }
     }
@@ -131,13 +193,23 @@ class MacDesktopJourneyTest {
             this.action = action;
             events = Files.createDirectory(scratch.resolve(action));
             output = events.resolve("output");
+            Path profile = scratch.resolve("profile");
+            Files.createDirectories(profile);
+            Path tmp = Files.createDirectories(profile.resolve("tmp"));
+            Path trust = scratch.resolve(action.equals("untrusted") ? "unrelated.p12" : "tls.p12");
             ProcessBuilder builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                    "--enable-native-access=ALL-UNNAMED", "-Duser.home=" + scratch, "-Djava.io.tmpdir=" + scratch,
+                    "--enable-native-access=ALL-UNNAMED", "-Duser.home=" + profile, "-Djava.io.tmpdir=" + tmp,
+                    "-Djavax.net.ssl.trustStore=" + trust, "-Djavax.net.ssl.trustStorePassword=" + DesktopTlsFixture.KEY_PASSWORD,
                     "-cp", System.getProperty("lifeos.desktop.testClasspath"), Probe.class.getName(),
-                    scratch.toString(), action).redirectErrorStream(true).redirectOutput(output.toFile());
+                    events.toString(), action).redirectErrorStream(true).redirectOutput(output.toFile());
             builder.environment().keySet().retainAll(java.util.Set.of("__CF_USER_TEXT_ENCODING", "LANG", "PATH"));
-            builder.environment().put("HOME", scratch.toString());
-            builder.environment().put("CFFIXED_USER_HOME", scratch.toString());
+            builder.environment().put("HOME", profile.toString());
+            builder.environment().put("CFFIXED_USER_HOME", profile.toString());
+            builder.environment().put("DYLD_INSERT_LIBRARIES", scratch.resolve("fixture.dylib").toString());
+            builder.environment().put("LIFEOS_FIXTURE_SOCKET", socket.toString());
+            builder.environment().put("LIFEOS_FIXTURE_KEYCHAIN", scratch.resolve("fixture.keychain").toString());
+            builder.environment().put("LIFEOS_API_BASE_URL", origin(action.equals("wrong-host") ? "127.0.0.2"
+                    : DesktopTlsFixture.HOST).uri().toString());
             process = builder.start();
         }
 
@@ -149,8 +221,12 @@ class MacDesktopJourneyTest {
             assertTrue(Files.exists(events.resolve(marker)), () -> action + " missing " + marker + "\n" + output());
         }
 
+        void signal(String marker) throws IOException {
+            Files.createFile(events.resolve(marker));
+        }
+
         void finish() throws Exception {
-            Files.createFile(events.resolve("finish"));
+            signal("finish");
             assertTrue(process.waitFor(20, TimeUnit.SECONDS), () -> action + " did not exit\n" + output());
             assertEquals(0, process.exitValue(), this::output);
             String text = output();
@@ -179,74 +255,73 @@ class MacDesktopJourneyTest {
 
     public static final class Probe {
         public static void main(String[] args) throws Exception {
-            Path scratch = Path.of(args[0]);
+            if (NativeLibrary.getProcess().getFunction("lifeos_desktop_fixture_loaded").invokeInt(new Object[0]) != 1) {
+                throw new AssertionError("The probe must use the private macOS fixture");
+            }
+            Path events = Path.of(args[0]);
             String action = args[1];
-            Path events = scratch.resolve(action);
-            var tls = DesktopTlsFixture.exchange(scratch.resolve("tls.sock"),
-                    DesktopTlsFixture.context(scratch.resolve("tls.p12"), false));
-            var app = new LifeOsDesktopApplication(Duration.ofMillis(250));
+            var instant = new AtomicReference<>(Instant.parse("2026-01-01T00:00:00Z"));
+            Clock clock = new Clock() {
+                @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+                @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant.get(), zone); }
+                @Override public Instant instant() { return instant.get(); }
+            };
+            var app = new LifeOsDesktopApplication(Duration.ofMillis(250), clock);
             Platform.startup(() -> Platform.setImplicitExit(false));
             Stage stage = fx(() -> {
                 var window = new Stage();
-                app.start(window, () -> {
-                    SessionOwnership ownership = SessionOwnership.acquire(scratch.resolve("sessions"), ORIGIN);
-                    try {
-                        var reference = new PointerByReference();
-                        check(Keychains.INSTANCE.SecKeychainOpen(scratch.resolve("fixture.keychain").toString(), reference));
-                        unlock(reference.getValue());
-                        var store = new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), reference.getValue()));
-                        return new SessionCoordinator(ownership, store, new IdentityHttpClient(ORIGIN, tls), Clock.systemUTC());
-                    } catch (IOException | RuntimeException | LinkageError exception) {
-                        ownership.close();
-                        throw exception;
-                    }
-                });
+                app.start(window);
                 return window;
             });
             try {
+                if (!action.equals("resume")) signIn(stage, action.equals("register"));
                 switch (action) {
-                    case "contended" -> await(() -> fx(() -> labelContains(stage, "Another LifeOS instance")));
-                    case "signed-out" -> await(() -> fx(() -> stage.getScene().lookup(".password-field") != null));
-                    case "register", "logout", "remote-logout" -> {
-                        await(() -> fx(() -> stage.getScene().lookup(".password-field") != null));
+                    case "untrusted", "wrong-host" -> awaitRecovery(stage, false);
+                    case "register" -> {
+                        awaitWorkspace(stage);
+                        confirmTask(stage, events);
+                        Files.createFile(events.resolve("rendered"));
+                    }
+                    case "logout", "remote-logout" -> {
+                        awaitWorkspace(stage);
                         fx(() -> {
-                            var scene = stage.getScene();
-                            scene.getRoot().lookupAll(".text-field").stream().filter(TextField.class::isInstance)
-                                    .map(TextField.class::cast).filter(field -> "Email".equals(field.getPromptText()))
-                                    .findFirst().orElseThrow().setText("synthetic@example.test");
-                            ((PasswordField) scene.lookup(".password-field")).setText("synthetic-password");
-                            if (action.equals("register")) {
-                                ((CheckBox) scene.lookup(".check-box")).fire();
-                                scene.getRoot().lookupAll(".text-field").stream().filter(TextField.class::isInstance)
-                                        .map(TextField.class::cast).filter(field -> "Display name".equals(field.getPromptText()))
-                                        .findFirst().orElseThrow().setText("Synthetic Test");
-                            }
-                            ((Button) scene.lookup(".button")).fire();
+                            button(stage, "Sign out").fire();
                             return null;
                         });
-                        awaitWorkspace(stage);
-                        if (action.equals("register")) {
-                            confirmTask(stage);
-                        } else {
-                            fx(() -> {
-                                button(stage, "Sign out").fire();
-                                if (button(stage, "Sign out") != null) throw new AssertionError("Workspace stayed visible");
-                                return null;
-                            });
-                            String expected = action.equals("logout") ? "Signed out." : "Remote logout could not be confirmed";
-                            await(() -> fx(() -> labelContains(stage, expected)));
-                        }
+                        awaitRecovery(stage, false);
                     }
-                    case "resume" -> {
+                    case "resume", "expiry" -> {
                         awaitWorkspace(stage);
                         Files.createFile(events.resolve("rendered"));
-                        await(() -> fx(() -> labelContains(stage, "Sign in again") || labelContains(stage, "sign in again")));
-                        if (fx(() -> button(stage, "Sign out") != null)) throw new AssertionError("Workspace stayed visible");
+                        if (action.equals("expiry")) instant.updateAndGet(now -> now.plusSeconds(301));
+                        awaitRecovery(stage, true);
+                        Files.createFile(events.resolve("retry"));
+                        await(() -> Files.exists(events.resolve("healthy")));
+                        retry(stage);
+                        awaitWorkspace(stage);
+                        Files.createFile(events.resolve("restored"));
+                        if (action.equals("expiry")) {
+                            await(() -> Files.exists(events.resolve("expired")));
+                            instant.updateAndGet(now -> now.plusSeconds(3601));
+                            awaitRecovery(stage, true);
+                            retry(stage);
+                        }
+                        awaitRecovery(stage, false);
                         Files.createFile(events.resolve("recovered"));
+                    }
+                    case "vault-failure" -> {
+                        awaitWorkspace(stage);
+                        var reference = new PointerByReference();
+                        check(MacKeychain.Security.INSTANCE.SecKeychainCopyDefault(reference));
+                        try {
+                            check(Keychains.INSTANCE.SecKeychainLock(reference.getValue()));
+                            awaitRecovery(stage, false);
+                        } finally {
+                            MacKeychain.CoreFoundation.INSTANCE.CFRelease(reference.getValue());
+                        }
                     }
                     default -> throw new AssertionError("Unknown journey step");
                 }
-                if (action.equals("register")) Files.createFile(events.resolve("rendered"));
                 await(() -> Files.exists(events.resolve("finish")));
             } finally {
                 fx(() -> {
@@ -258,8 +333,47 @@ class MacDesktopJourneyTest {
             }
         }
 
+        private static void signIn(Stage stage, boolean register) throws InterruptedException {
+            await(() -> fx(() -> stage.getScene().lookup("#sign-in") instanceof Button button && !button.isDisabled()));
+            fx(() -> {
+                var scene = stage.getScene();
+                field(stage, "Email").setText("synthetic@example.test");
+                ((PasswordField) scene.lookup(".password-field")).setText("synthetic-password");
+                if (register) {
+                    ((CheckBox) scene.lookup(".check-box")).fire();
+                    field(stage, "Display name").setText("Synthetic Test");
+                }
+                ((Button) scene.lookup("#sign-in")).fire();
+                return null;
+            });
+        }
+
+        private static TextField field(Stage stage, String prompt) {
+            return stage.getScene().getRoot().lookupAll(".text-field").stream().filter(TextField.class::isInstance)
+                    .map(TextField.class::cast).filter(field -> prompt.equals(field.getPromptText()))
+                    .findFirst().orElseThrow();
+        }
+
+        private static void retry(Stage stage) {
+            fx(() -> {
+                ((Button) stage.getScene().lookup("#retry-session")).fire();
+                return null;
+            });
+        }
+
+        private static void awaitRecovery(Stage stage, boolean canRetry) throws InterruptedException {
+            await(() -> fx(() -> {
+                var scene = stage.getScene();
+                return !protectedRecordVisible(stage)
+                        && scene.lookup("#authentication-status") instanceof Label status
+                        && status.isVisible() && !status.getText().isBlank()
+                        && scene.lookup("#sign-in") instanceof Button submit && !submit.isDisabled()
+                        && (scene.lookup("#retry-session") instanceof Button retry && !retry.isDisabled()) == canRetry;
+            }));
+        }
+
         @SuppressWarnings("unchecked")
-        private static void confirmTask(Stage stage) throws Exception {
+        private static void confirmTask(Stage stage, Path events) throws Exception {
             fx(() -> {
                 var navigation = (ListView<String>) stage.getScene().getRoot().lookupAll(".list-view").stream()
                         .filter(node -> "Primary navigation".equals(node.getAccessibleText()))
@@ -267,26 +381,44 @@ class MacDesktopJourneyTest {
                 navigation.getSelectionModel().select("Sessions");
                 return null;
             });
-            await(() -> fx(() -> button(stage, "Confirm action item") != null && !button(stage, "Confirm action item").isDisabled()));
-            Platform.runLater(() -> button(stage, "Confirm action item").fire());
-            fillDialog(stage, "Enter the ended session UUID", "de305d54-75b4-431b-adb2-eb6b9e546014");
-            fillDialog(stage, "Enter the post-session artifact version", "0");
+            startConfirmation(stage);
+            String statusBefore = fx(() -> ((Label) stage.getScene().lookup("#destination-status")).getText());
+            Files.createFile(events.resolve("confirm-dialog"));
+            await(() -> Files.exists(events.resolve("submit-while-busy")));
+            fillDialog(stage, "Enter the exact extracted action text", "Synthetic action");
+            await(() -> fx(() -> {
+                var status = (Label) stage.getScene().lookup("#destination-status");
+                return status.isVisible() && !status.getText().isBlank() && !statusBefore.equals(status.getText());
+            }));
+            Files.createFile(events.resolve("busy-feedback"));
+            startConfirmation(stage);
             fillDialog(stage, "Enter the exact extracted action text", "Synthetic action");
             // Successful confirmation reloads the destination.
             await(() -> fx(() -> labelContains(stage, "Source loaded")));
         }
 
+        private static void startConfirmation(Stage stage) throws Exception {
+            await(() -> fx(() -> button(stage, "Confirm action item") != null && !button(stage, "Confirm action item").isDisabled()));
+            Platform.runLater(() -> button(stage, "Confirm action item").fire());
+            fillDialog(stage, "Enter the ended session UUID", DesktopTlsFixture.SESSION);
+            fillDialog(stage, "Enter the post-session artifact version", "0");
+            await(() -> fx(() -> findDialog(stage, "Enter the exact extracted action text").isPresent()));
+        }
+
         private static void fillDialog(Stage stage, String header, String value) throws Exception {
             await(() -> fx(() -> {
-                var dialog = Window.getWindows().stream().filter(window -> window != stage && window.isShowing())
-                        .map(window -> window.getScene().lookup(".dialog-pane")).filter(DialogPane.class::isInstance)
-                        .map(DialogPane.class::cast).filter(pane -> header.equals(pane.getHeaderText()))
-                        .findFirst();
+                var dialog = findDialog(stage, header);
                 if (dialog.isEmpty()) return false;
                 ((TextField) dialog.get().lookup(".text-field")).setText(value);
                 ((Button) dialog.get().lookupButton(ButtonType.OK)).fire();
                 return true;
             }));
+        }
+
+        private static java.util.Optional<DialogPane> findDialog(Stage stage, String header) {
+            return Window.getWindows().stream().filter(window -> window != stage && window.isShowing())
+                    .map(window -> window.getScene().lookup(".dialog-pane")).filter(DialogPane.class::isInstance)
+                    .map(DialogPane.class::cast).filter(pane -> header.equals(pane.getHeaderText())).findFirst();
         }
 
         private static Button button(Stage stage, String text) {
@@ -295,8 +427,19 @@ class MacDesktopJourneyTest {
         }
 
         private static void awaitWorkspace(Stage stage) throws Exception {
-            await(() -> fx(() -> stage.getScene().getRoot().lookupAll(".list-view").stream()
-                    .map(node -> (ListView<?>) node).anyMatch(view -> view.getItems().contains("Synthetic workspace record"))));
+            await(() -> fx(() -> protectedRecordVisible(stage)));
+        }
+
+        private static boolean protectedRecordVisible(Stage stage) {
+            return stage.getScene().getRoot().lookupAll(".list-view").stream().map(node -> (ListView<?>) node)
+                    .anyMatch(view -> visible(view) && view.getItems().contains(PROTECTED_RECORD));
+        }
+
+        private static boolean visible(javafx.scene.Node node) {
+            for (var ancestor = node; ancestor != null; ancestor = ancestor.getParent()) {
+                if (!ancestor.isVisible()) return false;
+            }
+            return true;
         }
 
         private static boolean labelContains(Stage stage, String fragment) {
@@ -323,10 +466,6 @@ class MacDesktopJourneyTest {
         }
     }
 
-    private static void unlock(Pointer keychain) throws IOException {
-        check(Keychains.INSTANCE.SecKeychainUnlock(keychain, KEYCHAIN_PASSWORD.length, KEYCHAIN_PASSWORD, (byte) 1));
-    }
-
     private static void check(int result) throws IOException {
         if (result != 0) throw new IOException("Scratch Keychain operation failed with status " + result);
     }
@@ -334,8 +473,6 @@ class MacDesktopJourneyTest {
     interface Keychains extends Library {
         Keychains INSTANCE = Native.load("Security", Keychains.class);
         int SecKeychainCreate(String path, int length, byte[] password, byte prompt, Pointer access, PointerByReference keychain);
-        int SecKeychainOpen(String path, PointerByReference keychain);
-        int SecKeychainUnlock(Pointer keychain, int length, byte[] password, byte usePassword);
         int SecKeychainLock(Pointer keychain);
         int SecKeychainDelete(Pointer keychain);
     }

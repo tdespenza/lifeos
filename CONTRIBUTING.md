@@ -26,9 +26,10 @@ session, and an unlocked persistent Secret Service collection. If a second
 instance shares the configured origin, close the first and restart. See
 [ADR-052](docs/adr/ADR-052-desktop-session-coordination.md) for recovery behavior.
 
-On a macOS graphical login session, run the opt-in desktop journey with
-`./gradlew -PlifeosMacDesktopJourney=true :clients:desktop-client:test`. It uses
-a scratch Keychain and a TLS fixture bound to a private Unix-domain socket.
+In a macOS graphical login session with Xcode Command Line Tools installed,
+run `./gradlew -PlifeosMacDesktopJourney=true :clients:desktop-client:test`.
+The test uses the normal JavaFX startup, a scratch Keychain, and a TLS fixture
+bound to a private Unix-domain socket.
 
 ## Getting started
 

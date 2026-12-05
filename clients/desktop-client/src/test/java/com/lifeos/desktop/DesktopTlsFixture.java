@@ -7,8 +7,6 @@ import java.io.OutputStream;
 import java.net.Socket;
 import java.net.StandardProtocolFamily;
 import java.net.UnixDomainSocketAddress;
-import java.net.http.HttpRequest;
-import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
@@ -18,50 +16,49 @@ import java.nio.file.Path;
 import java.security.KeyStore;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.Flow;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
-import javax.net.ssl.TrustManagerFactory;
 
 /** Real JSSE and HTTP messages over a scratch Unix socket, with no TCP listener. */
 final class DesktopTlsFixture implements AutoCloseable {
-    static final String HOST = "lifeos.test";
+    static final String HOST = "127.0.0.1";
+    static final int PORT = 49193;
     static final String ACCESS = "synthetic-access";
     static final String REFRESH = "synthetic-refresh";
     static final String ROTATED = "synthetic-rotated-refresh";
-    private static final String SESSION = "de305d54-75b4-431b-adb2-eb6b9e546014";
-    private static final String KEY_PASSWORD = "synthetic-fixture";
+    static final String SESSION = "de305d54-75b4-431b-adb2-eb6b9e546014";
+    static final String KEY_PASSWORD = "synthetic-fixture";
     final AtomicInteger logins = new AtomicInteger();
     final AtomicInteger refreshes = new AtomicInteger();
     final AtomicInteger revokes = new AtomicInteger();
     final AtomicInteger validations = new AtomicInteger();
     final AtomicInteger mutations = new AtomicInteger();
+    final AtomicInteger requests = new AtomicInteger();
+    final AtomicInteger connections = new AtomicInteger();
+    volatile ValidationPause validationPause;
     volatile boolean revoked;
     volatile boolean failRevoke;
+    volatile boolean unavailable;
+    volatile boolean refreshExpired;
     private final ServerSocketChannel server;
     private final Thread listener;
 
     DesktopTlsFixture(Path socket, Path keys) throws Exception {
-        Process keytool = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
-                "-genkeypair", "-alias", "fixture", "-keyalg", "EC", "-dname", "CN=" + HOST,
-                "-ext", "SAN=dns:" + HOST, "-storetype", "PKCS12", "-keystore", keys.toString(),
-                "-storepass", KEY_PASSWORD, "-validity", "2").redirectErrorStream(true).start();
-        if (!keytool.waitFor(15, TimeUnit.SECONDS)) {
-            keytool.destroyForcibly().waitFor();
-            throw new IOException("Fixture certificate creation timed out");
-        }
-        if (keytool.exitValue() != 0) throw new IOException("Fixture certificate creation failed");
-        SSLContext context = context(keys, true);
+        createCertificate(keys);
+        SSLContext context = serverContext(keys);
         server = ServerSocketChannel.open(StandardProtocolFamily.UNIX);
         server.bind(UnixDomainSocketAddress.of(socket));
         listener = Thread.ofPlatform().daemon().start(() -> {
             while (server.isOpen()) {
-                try (SocketChannel channel = server.accept();
-                     SSLSocket tls = wrap(context, channel, HOST, false)) {
-                    serve(tls);
+                try (SocketChannel channel = server.accept()) {
+                    connections.incrementAndGet();
+                    try (SSLSocket tls = wrap(context, channel)) {
+                        serve(tls);
+                    }
                 } catch (IOException ignored) {
                     // Certificate failures and connections closed by the client are expected.
                 }
@@ -69,53 +66,38 @@ final class DesktopTlsFixture implements AutoCloseable {
         });
     }
 
-    static SSLContext context(Path keys, boolean server) throws Exception {
+    static void createCertificate(Path keys) throws Exception {
+        Process keytool = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
+                "-J-Duser.home=" + keys.getParent(), "-genkeypair", "-alias", "fixture", "-keyalg", "EC", "-dname", "CN=" + HOST,
+                "-ext", "SAN=ip:" + HOST, "-storetype", "PKCS12", "-keystore", keys.toString(),
+                "-storepass", KEY_PASSWORD, "-validity", "2").redirectErrorStream(true).start();
+        if (!keytool.waitFor(15, TimeUnit.SECONDS)) {
+            keytool.destroyForcibly().waitFor();
+            throw new IOException("Fixture certificate creation timed out");
+        }
+        if (keytool.exitValue() != 0) throw new IOException("Fixture certificate creation failed");
+    }
+
+    private static SSLContext serverContext(Path keys) throws Exception {
         KeyStore store = KeyStore.getInstance("PKCS12");
         try (var input = Files.newInputStream(keys)) {
             store.load(input, KEY_PASSWORD.toCharArray());
         }
+        var managers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        managers.init(store, KEY_PASSWORD.toCharArray());
         var context = SSLContext.getInstance("TLS");
-        if (server) {
-            var managers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-            managers.init(store, KEY_PASSWORD.toCharArray());
-            context.init(managers.getKeyManagers(), null, null);
-        } else {
-            var managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-            managers.init(store);
-            context.init(null, managers.getTrustManagers(), null);
-        }
+        context.init(managers.getKeyManagers(), null, null);
         return context;
-    }
-
-    static IdentityHttpClient.Exchange exchange(Path socket, SSLContext context) {
-        return request -> {
-            if (!"https".equals(request.uri().getScheme())) throw new IOException("Expected HTTPS");
-            try (SocketChannel channel = SocketChannel.open(UnixDomainSocketAddress.of(socket));
-                 SSLSocket tls = wrap(context, channel, request.uri().getHost(), true)) {
-                byte[] body = requestBody(request);
-                StringBuilder header = new StringBuilder(request.method()).append(' ')
-                        .append(request.uri().getRawPath()).append(" HTTP/1.1\r\nHost: ")
-                        .append(request.uri().getHost()).append("\r\n");
-                request.headers().map().forEach((name, values) -> values.forEach(value ->
-                        header.append(name).append(": ").append(value).append("\r\n")));
-                header.append("Content-Length: ").append(body.length).append("\r\n\r\n");
-                tls.getOutputStream().write(header.toString().getBytes(StandardCharsets.US_ASCII));
-                tls.getOutputStream().write(body);
-                var input = new BufferedInputStream(tls.getInputStream());
-                int status = Integer.parseInt(line(input).split(" ")[1]);
-                int length = Integer.parseInt(headers(input).get("content-length"));
-                return new IdentityHttpClient.Response(status, input.readNBytes(length));
-            }
-        };
     }
 
     private void serve(SSLSocket tls) throws IOException {
         var input = new BufferedInputStream(tls.getInputStream());
         String[] request = line(input).split(" ");
         Map<String, String> headers = headers(input);
-        String body = new String(input.readNBytes(Integer.parseInt(headers.get("content-length"))),
+        String body = new String(input.readNBytes(Integer.parseInt(headers.getOrDefault("content-length", "0"))),
                 StandardCharsets.UTF_8);
-        String path = request[1];
+        requests.incrementAndGet();
+        String path = request[1].split("[?]", 2)[0];
         String content = "";
         int status = 200;
         boolean bearer = ("Bearer " + ACCESS).equals(headers.get("authorization"));
@@ -127,7 +109,7 @@ final class DesktopTlsFixture implements AutoCloseable {
             revoked = false;
             content = tokens(REFRESH);
         } else if ("/api/v1/auth/refresh".equals(path) && body.contains(REFRESH)
-                && headers.containsKey("idempotency-key") && !revoked) {
+                && headers.containsKey("idempotency-key") && !revoked && !refreshExpired) {
             refreshes.incrementAndGet();
             content = tokens(ROTATED);
         } else if (path.endsWith("/revoke") && bearer && !revoked) {
@@ -140,7 +122,9 @@ final class DesktopTlsFixture implements AutoCloseable {
             }
         } else if ("/api/v1/auth/sessions".equals(path) && bearer) {
             validations.incrementAndGet();
-            status = revoked ? 401 : 200;
+            var pause = validationPause;
+            if (pause != null) pause.awaitRelease();
+            status = revoked ? 401 : unavailable ? 503 : 200;
             content = "{\"sessions\":[]}";
         } else if (path.equals("/api/v1/analytics/dashboard") && bearer && !revoked) {
             content = "{\"title\":\"Synthetic workspace record\"}";
@@ -156,7 +140,7 @@ final class DesktopTlsFixture implements AutoCloseable {
         }
         byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
         tls.getOutputStream().write(("HTTP/1.1 " + status + " Fixture\r\nContent-Length: " + bytes.length
-                + "\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+                + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
         tls.getOutputStream().write(bytes);
     }
 
@@ -165,8 +149,7 @@ final class DesktopTlsFixture implements AutoCloseable {
                 + refresh + "\",\"tokenType\":\"Bearer\",\"expiresIn\":300,\"refreshExpiresIn\":3600}";
     }
 
-    private static SSLSocket wrap(SSLContext context, SocketChannel channel, String host, boolean client)
-            throws IOException {
+    private static SSLSocket wrap(SSLContext context, SocketChannel channel) throws IOException {
         var socket = new Socket() {
             @Override public boolean isConnected() { return channel.isConnected(); }
             @Override public boolean isClosed() { return !channel.isOpen(); }
@@ -174,13 +157,8 @@ final class DesktopTlsFixture implements AutoCloseable {
             @Override public OutputStream getOutputStream() { return Channels.newOutputStream(channel); }
             @Override public void close() throws IOException { channel.close(); }
         };
-        var tls = (SSLSocket) context.getSocketFactory().createSocket(socket, host, 443, true);
-        tls.setUseClientMode(client);
-        if (client) {
-            var parameters = tls.getSSLParameters();
-            parameters.setEndpointIdentificationAlgorithm("HTTPS");
-            tls.setSSLParameters(parameters);
-        }
+        var tls = (SSLSocket) context.getSocketFactory().createSocket(socket, HOST, PORT, true);
+        tls.setUseClientMode(false);
         tls.startHandshake();
         return tls;
     }
@@ -203,28 +181,21 @@ final class DesktopTlsFixture implements AutoCloseable {
         return result;
     }
 
-    private static byte[] requestBody(HttpRequest request) throws IOException {
-        if (request.bodyPublisher().isEmpty()) return new byte[0];
-        var completed = new java.util.concurrent.CompletableFuture<byte[]>();
-        var output = new java.io.ByteArrayOutputStream();
-        request.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<ByteBuffer>() {
-            @Override public void onSubscribe(Flow.Subscription value) { value.request(Long.MAX_VALUE); }
-            @Override public void onNext(ByteBuffer buffer) {
-                byte[] bytes = new byte[buffer.remaining()];
-                buffer.get(bytes);
-                output.writeBytes(bytes);
+    static final class ValidationPause implements AutoCloseable {
+        final CountDownLatch entered = new CountDownLatch(1);
+        private final CountDownLatch released = new CountDownLatch(1);
+
+        void awaitRelease() throws IOException {
+            entered.countDown();
+            try {
+                if (!released.await(5, TimeUnit.SECONDS)) throw new IOException("Fixture validation pause timed out");
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Fixture validation interrupted");
             }
-            @Override public void onError(Throwable error) { completed.completeExceptionally(error); }
-            @Override public void onComplete() { completed.complete(output.toByteArray()); }
-        });
-        try {
-            return completed.get(5, TimeUnit.SECONDS);
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Fixture request interrupted");
-        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException exception) {
-            throw new IOException("Fixture request failed", exception);
         }
+
+        @Override public void close() { released.countDown(); }
     }
 
     @Override

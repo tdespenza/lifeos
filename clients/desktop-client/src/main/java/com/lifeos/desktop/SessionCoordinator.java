@@ -17,6 +17,7 @@ final class SessionCoordinator implements AutoCloseable {
     private final AtomicLong generation = new AtomicLong();
     private final Object stateGuard = new Object();
     private volatile Active active;
+    private PendingLogout logout;
 
     SessionCoordinator(SessionOwnership ownership, SecureStore store, Identity identity, Clock clock) {
         this.ownership = ownership;
@@ -60,21 +61,43 @@ final class SessionCoordinator implements AutoCloseable {
             throws IOException {
         Active current = prepareRequest(operation);
         Result result = identity.request(path, method, body, headers, current.accessToken);
-        if (result.status == 401) throw end(operation, "Session ended. Sign in again.");
+        if (result.status == 401) {
+            requireUsable(current);
+            throw end(operation, "Session ended. Sign in again.");
+        }
         checkResponse(operation, current);
         return result;
     }
 
     synchronized void validateRemotely(long operation) throws IOException {
-        try {
-            Active current = prepareRequest(operation);
-            identity.validateSession(current.accessToken);
-            checkResponse(operation, current);
-        } catch (IOException | RuntimeException exception) {
-            if (isGenerationCurrent(operation)) throw end(operation, "Session could not be verified. Sign in again.");
-            if (exception instanceof IOException failure) throw failure;
-            throw new IOException("Session validation could not be completed.");
+        Active current = requireActive(operation);
+        requireStored(current, operation);
+        validate(operation, current);
+    }
+
+    synchronized void recover(long operation) throws IOException {
+        Active current = requireActive(operation);
+        Stored stored = requireStored(current, operation);
+        if (!isUsable(current)) {
+            rotate(stored, operation);
+            current = requireActive(operation);
         }
+        validate(operation, current);
+    }
+
+    private void validate(long operation, Active current) throws IOException {
+        requireUsable(current);
+        requireGeneration(operation);
+        try {
+            identity.validateSession(current.accessToken);
+        } catch (Rejected exception) {
+            // If the bearer expired during the read, let refresh settle the saved session.
+            requireUsable(current);
+            throw end(operation, "Session ended. Sign in again.");
+        } catch (IOException exception) {
+            throw new IOException("Session could not be verified. Retry when LifeOS is available.");
+        }
+        checkResponse(operation, current);
     }
 
     private Active prepareRequest(long operation) throws IOException {
@@ -85,27 +108,37 @@ final class SessionCoordinator implements AutoCloseable {
             current = requireActive(operation);
             requireStored(current, operation);
         }
-        return requireActive(operation);
+        requireGeneration(operation);
+        requireUsable(current);
+        return current;
     }
 
     private void checkResponse(long operation, Active current) throws IOException {
-        requireActive(operation);
+        requireGeneration(operation);
         requireStored(current, operation);
-        requireActive(operation);
+        requireGeneration(operation);
+        requireUsable(current);
     }
 
     /** Fences pending callbacks before waiting for serialized logout work. */
     Supplier<Logout> beginLogout() {
         synchronized (stateGuard) {
-            Active captured = active;
-            long operation = generation.incrementAndGet();
+            long current = generation.get();
+            var pending = new PendingLogout(current, active);
+            generation.incrementAndGet();
             active = null;
-            return () -> finishLogout(captured, operation);
+            logout = pending;
+            return () -> finishLogout(pending);
         }
     }
 
-    private synchronized Logout finishLogout(Active captured, long operation) {
-        if (generation.get() != operation) return new Logout(false, false, false);
+    private synchronized Logout finishLogout(PendingLogout pending) {
+        synchronized (stateGuard) {
+            if (logout != pending || generation.get() != pending.previousOperation + 1) {
+                return new Logout(false, false, false);
+            }
+            logout = null;
+        }
         boolean invalidated = false;
         boolean revoked = false;
         boolean deleted = false;
@@ -115,7 +148,7 @@ final class SessionCoordinator implements AutoCloseable {
         } catch (IOException ignored) {
             // Still try both cleanup operations; the result must expose this failure.
         }
-        if (captured != null) revoked = revokeQuietly(captured.sessionId, captured.accessToken);
+        if (pending.bearer != null) revoked = revokeQuietly(pending.bearer.sessionId, pending.bearer.accessToken);
         try {
             ownership.requireLock();
             store.delete();
@@ -133,12 +166,15 @@ final class SessionCoordinator implements AutoCloseable {
 
     boolean canDisplay(long operation) {
         Active current = active;
-        return current != null && generation.get() == operation && clock.instant().isBefore(current.expiresAt);
+        return current != null && generation.get() == operation && isUsable(current);
     }
 
-    boolean needsRefresh(long operation) {
-        Active current = active;
-        return current != null && generation.get() == operation && !clock.instant().isBefore(current.refreshAt);
+    private boolean isUsable(Active current) {
+        return clock.instant().isBefore(current.expiresAt);
+    }
+
+    private void requireUsable(Active current) throws IOException {
+        if (!isUsable(current)) throw new IOException("Access expired. Retry to resume your saved sign-in.");
     }
 
     long generation() {
@@ -167,8 +203,18 @@ final class SessionCoordinator implements AutoCloseable {
             commit(tokens, next, operation, startedAt);
         } catch (IOException exception) {
             IOException error = end(operation, failure);
-            if (tokens != null) revokeQuietly(tokens.sessionId, tokens.accessToken);
+            if (tokens != null && !retainForLogout(operation, tokens)) {
+                revokeQuietly(tokens.sessionId, tokens.accessToken);
+            }
             throw error;
+        }
+    }
+
+    private boolean retainForLogout(long operation, Tokens tokens) {
+        synchronized (stateGuard) {
+            if (logout == null || logout.previousOperation != operation) return false;
+            logout.bearer = new Revocation(tokens.sessionId, tokens.accessToken);
+            return true;
         }
     }
 
@@ -204,7 +250,6 @@ final class SessionCoordinator implements AutoCloseable {
         requireGeneration(operation);
         Active value = active;
         if (value == null) throw new IOException("Sign in to continue.");
-        if (!clock.instant().isBefore(value.expiresAt)) throw end(operation, "Session expired. Sign in again.");
         return value;
     }
 
@@ -283,8 +328,25 @@ final class SessionCoordinator implements AutoCloseable {
     private long begin() {
         synchronized (stateGuard) {
             active = null;
+            logout = null;
             return generation.incrementAndGet();
         }
+    }
+
+    static final class Rejected extends IOException { }
+
+    private static final class PendingLogout {
+        private final long previousOperation;
+        private Revocation bearer;
+
+        PendingLogout(long previousOperation, Active previous) {
+            this.previousOperation = previousOperation;
+            this.bearer = previous == null ? null : new Revocation(previous.sessionId, previous.accessToken);
+        }
+    }
+
+    private record Revocation(UUID sessionId, String accessToken) {
+        @Override public String toString() { return "Revocation[redacted]"; }
     }
 
     interface SecureStore {

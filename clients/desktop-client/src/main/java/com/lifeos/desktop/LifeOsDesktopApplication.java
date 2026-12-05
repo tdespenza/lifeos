@@ -46,14 +46,16 @@ public final class LifeOsDesktopApplication extends Application {
     private boolean signingOut;
     private boolean stopped;
     private final long pollNanos;
+    private final Clock clock;
     private TextInputDialog workspaceDialog;
 
     public LifeOsDesktopApplication() {
-        this(java.time.Duration.ofSeconds(30));
+        this(java.time.Duration.ofSeconds(30), Clock.systemUTC());
     }
 
-    LifeOsDesktopApplication(java.time.Duration pollInterval) {
+    LifeOsDesktopApplication(java.time.Duration pollInterval, Clock clock) {
         pollNanos = pollInterval.toNanos();
+        this.clock = clock;
     }
 
     @Override
@@ -69,7 +71,7 @@ public final class LifeOsDesktopApplication extends Application {
             SessionOwnership acquired = SessionOwnership.acquire(directory, origin);
             try {
                 return new SessionCoordinator(acquired, NativeSessionStore.open(origin),
-                        new IdentityHttpClient(origin), Clock.systemUTC());
+                        new IdentityHttpClient(origin), clock);
             } catch (IOException | RuntimeException | LinkageError exception) {
                 acquired.close();
                 throw exception;
@@ -77,7 +79,7 @@ public final class LifeOsDesktopApplication extends Application {
         });
     }
 
-    void start(Stage primaryStage, SessionWork<SessionCoordinator> open) {
+    private void start(Stage primaryStage, SessionWork<SessionCoordinator> open) {
         stage = primaryStage;
         stage.setTitle("LifeOS");
         stage.setOnCloseRequest(event -> {
@@ -130,6 +132,10 @@ public final class LifeOsDesktopApplication extends Application {
     }
 
     private void showAuthentication(String message) {
+        showAuthentication(message, null);
+    }
+
+    private void showAuthentication(String message, Long retryOperation) {
         maintenance.stop();
         workspace = null;
         if (workspaceDialog != null) workspaceDialog.close();
@@ -151,13 +157,16 @@ public final class LifeOsDesktopApplication extends Application {
         Label privacy = new Label("LifeOS keeps access tokens in memory and saves your sign-in in your system credential store.");
         privacy.setWrapText(true);
         Label status = new Label(message == null ? "" : message);
+        status.setId("authentication-status");
         status.setWrapText(true);
         status.setFocusTraversable(true);
         Button submit = new Button("Sign in");
         submit.setDefaultButton(true);
         submit.setAccessibleText("Submit authentication request");
-        submit.setDisable(session == null || signingOut);
-        register.setDisable(session == null || signingOut);
+        submit.setId("sign-in");
+        var busy = new javafx.beans.property.SimpleBooleanProperty(session == null || signingOut);
+        submit.disableProperty().bind(busy);
+        register.disableProperty().bind(busy);
 
         register.selectedProperty().addListener((observable, oldValue, selected) -> {
             title.setText(selected ? "Create your LifeOS account" : "Sign in to LifeOS");
@@ -176,8 +185,7 @@ public final class LifeOsDesktopApplication extends Application {
                 return;
             }
             password.clear();
-            submit.setDisable(true);
-            register.setDisable(true);
+            busy.set(true);
             status.setText("Contacting LifeOS…");
             run(() -> {
                 session.login(emailValue, passwordValue, displayNameValue, registering);
@@ -185,16 +193,37 @@ public final class LifeOsDesktopApplication extends Application {
             }, (operation, failure) -> {
                 if (failure == null && session.canDisplay(operation)) {
                     showWorkspace(operation);
+                } else if (retryOperation != null) {
+                    showAuthentication(failure);
                 } else {
-                    status.setText(failure == null ? "Session expired. Sign in again." : failure);
-                    submit.setDisable(false);
-                    register.setDisable(false);
+                    status.setText(failure == null ? "Access expired. Sign in again." : failure);
+                    busy.set(false);
                     status.requestFocus();
                 }
             });
         });
 
         VBox card = new VBox(12, title, privacy, email, displayName, password, register, status, submit);
+        if (retryOperation != null) {
+            Button retry = new Button("Retry saved sign-in");
+            retry.setId("retry-session");
+            retry.disableProperty().bind(busy);
+            retry.setOnAction(event -> {
+                busy.set(true);
+                status.setText("Checking your saved sign-in…");
+                run(() -> {
+                    session.recover(retryOperation);
+                    return retryOperation;
+                }, (operation, failure) -> {
+                    if (failure == null && session.canDisplay(operation)) {
+                        showWorkspace(operation);
+                    } else {
+                        showRecovery(retryOperation, failure);
+                    }
+                });
+            });
+            card.getChildren().add(retry);
+        }
         card.setPadding(new Insets(32));
         card.setMaxWidth(460);
         VBox centered = new VBox(card);
@@ -217,7 +246,7 @@ public final class LifeOsDesktopApplication extends Application {
         Label sessionStatus = new Label("Signed in");
         Button signOut = new Button("Sign out");
         signOut.setAccessibleText("Sign out and revoke this desktop session");
-        signOut.setOnAction(event -> signOut(false));
+        signOut.setOnAction(event -> signOut());
         HBox top = new HBox(12, sessionStatus, signOut);
         HBox.setHgrow(sessionStatus, Priority.ALWAYS);
         top.setAlignment(Pos.CENTER_RIGHT);
@@ -232,14 +261,15 @@ public final class LifeOsDesktopApplication extends Application {
         });
         BorderPane.setMargin(navigation, new Insets(16, 0, 16, 16));
         root.setPadding(new Insets(8, 24, 24, 8));
-        stage.setScene(new Scene(root, 760, 480));
+        current.scene = new Scene(root, 760, 480);
+        stage.setScene(current.scene);
         maintenance.playFromStart();
     }
 
-    private void signOut(boolean expired) {
+    private void signOut() {
         var logout = session.beginLogout();
         signingOut = true;
-        showAuthentication(expired ? "Session expired. Clearing your saved sign-in…" : "Signing out…");
+        showAuthentication("Signing out…");
         run(logout::get, (result, failure) -> {
             signingOut = false;
             if (failure != null || !result.invalidated()) {
@@ -250,7 +280,7 @@ public final class LifeOsDesktopApplication extends Application {
             } else if (!result.deleted()) {
                 showAuthentication("Signed out. Unlock your system credential store before signing in again.");
             } else {
-                showAuthentication(expired ? "Session expired. Sign in again." : "Signed out.");
+                showAuthentication("Signed out.");
             }
         });
     }
@@ -259,17 +289,16 @@ public final class LifeOsDesktopApplication extends Application {
         Workspace current = workspace;
         if (current == null) return;
         if (!session.canDisplay(current.generation)) {
-            if (session.isGenerationCurrent(current.generation)) {
-                signOut(true);
-            } else {
+            if (current.busy.get()) {
                 maintenance.stop();
                 if (workspaceDialog != null) workspaceDialog.close();
-                showWaiting("Session ended. Checking local session cleanup…");
+                showWaiting("Checking your saved sign-in…");
+            } else {
+                showRecovery(current.generation, null);
             }
             return;
         }
-        if (current.busy.get() || (System.nanoTime() - current.nextCheck < 0
-                && !session.needsRefresh(current.generation))) return;
+        if (current.busy.get() || System.nanoTime() - current.nextCheck < 0) return;
         current.busy.set(true);
         run(() -> {
             session.validateRemotely(current.generation);
@@ -277,12 +306,20 @@ public final class LifeOsDesktopApplication extends Application {
         }, (ignored, failure) -> {
             current.busy.set(false);
             if (workspace != current) return;
-            if (failure != null) {
-                showAuthentication(failure);
+            if (failure != null || !session.canDisplay(current.generation)) {
+                showRecovery(current.generation, failure);
             } else {
                 current.nextCheck = pollDeadline();
             }
         });
+    }
+
+    private void showRecovery(long operation, String failure) {
+        if (session.isGenerationCurrent(operation)) {
+            showAuthentication(failure == null ? "Access expired. Retry to resume your saved sign-in." : failure, operation);
+        } else {
+            showAuthentication(failure == null ? "Session ended. Sign in again." : failure);
+        }
     }
 
     private long pollDeadline() {
@@ -295,6 +332,7 @@ public final class LifeOsDesktopApplication extends Application {
         Label description = new Label(descriptionText);
         description.setWrapText(true);
         Label status = new Label("Loading bounded owner-scoped data…");
+        status.setId("destination-status");
         status.setWrapText(true);
         status.setFocusTraversable(true);
         ListView<String> records = new ListView<>();
@@ -362,6 +400,11 @@ public final class LifeOsDesktopApplication extends Application {
         if (version.isEmpty() || !version.get().matches("\\d+")) return;
         var action = ask("Enter the exact extracted action text", "Action item:", "");
         if (action.isEmpty() || action.get().isBlank() || workspace != current) return;
+        if (current.busy.get()) {
+            status.setText("A session check is in progress. Confirm the action item again when it finishes.");
+            status.requestFocus();
+            return;
+        }
         String body = JSON.createObjectNode().put("actionItem", action.get().strip())
                 .put("priority", 3).putNull("dueAt").toString();
         status.setText("Confirming action item…");
@@ -397,16 +440,19 @@ public final class LifeOsDesktopApplication extends Application {
             maintainSession();
             return;
         }
-        if (current.busy.get()) return;
         current.busy.set(true);
         run(() -> session.request(current.generation, path, method, body, headers), (result, failure) -> {
             current.busy.set(false);
             if (workspace != current) return;
-            if (!session.isGenerationCurrent(current.generation)) {
-                showAuthentication(failure);
+            if (!session.canDisplay(current.generation)) {
+                showRecovery(current.generation, failure);
                 return;
             }
-            if (session.canDisplay(current.generation)) complete.accept(result, failure);
+            if (stage.getScene() != current.scene) {
+                stage.setScene(current.scene);
+                maintenance.playFromStart();
+            }
+            complete.accept(result, failure);
             maintainSession();
         });
     }
@@ -441,6 +487,7 @@ public final class LifeOsDesktopApplication extends Application {
         private final long generation;
         private final javafx.beans.property.BooleanProperty busy = new javafx.beans.property.SimpleBooleanProperty();
         private long nextCheck = pollDeadline();
+        private Scene scene;
 
         private Workspace(long generation) {
             this.generation = generation;

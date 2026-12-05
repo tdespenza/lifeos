@@ -14,11 +14,14 @@ class DocumentSearchTokenHasherTest {
         String encoded = DocumentSearchTokenHasher.encode(secret, raw);
 
         assertThat(encoded).doesNotContain(raw, "ledger");
-        assertThat(DocumentSearchTokenHasher.containsAny(secret, encoded, "ledger"))
+        assertThat(DocumentSearchTokenHasher.containsAny(
+                encoded, DocumentSearchTokenHasher.queryDigests(secret, "ledger")))
                 .isTrue();
-        assertThat(DocumentSearchTokenHasher.containsAny(secret, encoded, "missing"))
+        assertThat(DocumentSearchTokenHasher.containsAny(
+                encoded, DocumentSearchTokenHasher.queryDigests(secret, "missing")))
                 .isFalse();
-        assertThat(DocumentSearchTokenHasher.containsAny("wrong-secret", encoded, "ledger"))
+        assertThat(DocumentSearchTokenHasher.containsAny(
+                encoded, DocumentSearchTokenHasher.queryDigests("wrong-secret", "ledger")))
                 .isFalse();
     }
 

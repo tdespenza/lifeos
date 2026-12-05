@@ -155,7 +155,8 @@ owner catalog window using the `(owner_account_id, tenant_id, updated_at DESC, i
 catalog. There is no total count or unbounded fallback.
 
 When enabled, Qdrant is queried with owner and tenant filters and a fixed candidate limit (default
-100, maximum 256; `QDRANT_MAX_SEARCH_CANDIDATES`). One owner/tenant-scoped database lookup verifies
+100, maximum 256; `QDRANT_MAX_SEARCH_CANDIDATES`). Vault caps the response at 1 KiB per requested
+candidate plus 1 KiB for the envelope. One owner/tenant-scoped database lookup verifies
 candidate IDs and current document versions; missing or stale points are discarded and chunks are
 deduplicated by their highest score. Results include document `source`, `matchSources` (METADATA,
 CONTENT_TOKEN, VECTOR), `relevance`, and nullable `vectorScore`. Relevance is exact title 100,
@@ -166,10 +167,9 @@ time and O(W+C) memory, for catalog bound W and candidate bound C.
 `vectorStatus` is AVAILABLE, DISABLED, or UNAVAILABLE; on disabled, saturated, malformed, timed-out,
 or failed vector searches the bounded lexical results remain available. `vectorCandidatesTruncated`
 means the candidate cap was reached, not that more matches definitely exist. `indexFreshness` is
-always UNKNOWN. VECTOR means a returned point matched the current row version; it does not establish
-index completeness. Upload projections may be missed, metadata changes advance row versions without
-reindexing, and old points can consume the candidate budget. Absence proves neither absence nor
-freshness, and the deterministic embedding does not establish semantic recall.
+always UNKNOWN. VECTOR means a returned point matched the current row version. A missed projection
+can omit a match, and old points can consume the candidate budget. The deterministic embedding has
+unverified semantic recall.
 
 Ordering is repeatable for unchanged catalog and index results. Mutations, ANN changes, or dependency
 availability changes can shift offset pages; clients should restart from page zero after changes.
@@ -180,8 +180,7 @@ When `DOCUMENT_VAULT_QDRANT_ENABLED=true`, a successful upload projects at most 
 chunks (1,600 characters each by default) to the configured Qdrant collection. Each point carries
 the document UUID, immutable version, owner UUID, tenant value, chunk UUID, and bounded snippet;
 the PostgreSQL row and object store remain authoritative. Projection is best effort and a Qdrant
-failure does not fail an upload. The write runs within the upload command, before database commit.
-A matching upload retry retries the projection, allowing
+failure does not fail an upload. A matching upload retry can refresh the projection, allowing
 an operator to repair an unavailable index without duplicating the document. The AI service filters
 every query by owner UUID and reports `503 GROUNDED_ANSWER_UNAVAILABLE` when Qdrant is unavailable.
 The deterministic embedding is a bounded foundation, not a claim of production semantic quality;

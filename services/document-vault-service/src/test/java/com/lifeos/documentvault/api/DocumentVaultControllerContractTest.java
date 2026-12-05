@@ -103,18 +103,6 @@ class DocumentVaultControllerContractTest {
     }
 
     @Test
-    void searchReportsLimitationsEvenForEmptyResults() throws Exception {
-        mockMvc.perform(get("/api/v1/documents/search").param("q", "needle")
-                        .header(HttpHeaders.AUTHORIZATION, BEARER))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.results").isEmpty())
-                .andExpect(jsonPath("$.vectorStatus").value("DISABLED"))
-                .andExpect(jsonPath("$.indexFreshness").value("UNKNOWN"))
-                .andExpect(jsonPath("$.catalogTruncated").value(false))
-                .andExpect(jsonPath("$.vectorCandidatesTruncated").value(false));
-    }
-
-    @Test
     void matchingMultipartRetryReturnsOriginalSnapshotAfterLaterMetadataUpdate() throws Exception {
         MvcResult first = upload("receipt-upload-key", "Travel receipt", "UPLOAD")
                 .andExpect(status().isCreated())
@@ -222,6 +210,18 @@ class DocumentVaultControllerContractTest {
                         .header(HttpHeaders.AUTHORIZATION, BEARER)
                         .param("q", "x"))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void searchReportsLimitationsEvenForEmptyResults() throws Exception {
+        mockMvc.perform(get("/api/v1/documents/search").param("q", "needle")
+                        .header(HttpHeaders.AUTHORIZATION, BEARER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.results").isEmpty())
+                .andExpect(jsonPath("$.vectorStatus").value("DISABLED"))
+                .andExpect(jsonPath("$.indexFreshness").value("UNKNOWN"))
+                .andExpect(jsonPath("$.catalogTruncated").value(false))
+                .andExpect(jsonPath("$.vectorCandidatesTruncated").value(false));
     }
 
     @Test

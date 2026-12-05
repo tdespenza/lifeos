@@ -10,8 +10,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.Semaphore;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -21,6 +21,7 @@ import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 /** Optional, best-effort vector projection; the Postgres document row remains authoritative. */
 @Component
@@ -29,8 +30,8 @@ public class QdrantDocumentIndex {
     private final RestClient restClient;
     private final QdrantDocumentProperties properties;
     private final DocumentVaultMetrics metrics;
-    private final Semaphore searchPermits = new Semaphore(32);
     private final AtomicBoolean collectionReady = new AtomicBoolean();
+    private final Semaphore searchPermits = new Semaphore(32);
 
     @Autowired
     public QdrantDocumentIndex(
@@ -118,7 +119,7 @@ public class QdrantDocumentIndex {
                             .getBytes(StandardCharsets.UTF_8));
             points.add(Map.of(
                     "id", chunkId,
-                    "vector", DocumentEmbedding.embed(snippet, properties.getVectorSize()),
+                    "vector", embed(snippet),
                     "payload", Map.of(
                             "document_id", document.getId(),
                             "chunk_id", chunkId,
@@ -130,18 +131,28 @@ public class QdrantDocumentIndex {
         return List.copyOf(points);
     }
 
+    private float[] embed(String text) {
+        return DocumentEmbedding.embed(text, properties.getVectorSize());
+    }
+
+    private void addApiKey(HttpHeaders headers) {
+        if (StringUtils.hasText(properties.getApiKey())) {
+            headers.set("api-key", properties.getApiKey());
+        }
+    }
+
     public enum Status {
         AVAILABLE, DISABLED, UNAVAILABLE
     }
 
-    public record Candidate(UUID documentId, long version, double score) {
+    public record Candidate(java.util.UUID documentId, long version, double score) {
     }
 
     public record SearchResult(Status status, List<Candidate> candidates, boolean truncated) {
     }
 
-    /** Performs a bounded, nonblocking search; any malformed or cross-scope result fails closed. */
-    public SearchResult search(UUID owner, String tenant, String query) {
+    /** Admits searches without waiting for a permit and rejects malformed or cross-scope results. */
+    public SearchResult search(java.util.UUID owner, String tenant, String query) {
         long started = System.nanoTime();
         Status status = Status.UNAVAILABLE;
         boolean acquired = false;
@@ -160,18 +171,31 @@ public class QdrantDocumentIndex {
                     .contentType(MediaType.APPLICATION_JSON)
                     .headers(this::addApiKey)
                     .body(Map.of(
-                            "vector", DocumentEmbedding.embed(query, properties.getVectorSize()),
+                            "vector", embed(query),
                             "limit", limit,
                             "with_payload", List.of("document_id", "document_version", "owner_account_id", "tenant_id"),
+                            "with_vector", false,
                             "filter", Map.of("must", List.of(
                                     Map.of("key", "owner_account_id", "match", Map.of("value", owner.toString())),
                                     Map.of("key", "tenant_id", "match", Map.of("value", tenant))))))
-                    .retrieve().body(JsonNode.class);
-            if (response == null || !response.path("result").isArray() || response.path("result").size() > limit) {
+                    .exchange((request, upstream) -> {
+                        if (!upstream.getStatusCode().is2xxSuccessful()) {
+                            throw new IllegalArgumentException("vector request failed");
+                        }
+                        // Only point coordinates, scope and scores are expected in this response.
+                        int maxResponseBytes = 1024 * (limit + 1);
+                        byte[] body = upstream.getBody().readNBytes(maxResponseBytes + 1);
+                        if (body.length > maxResponseBytes) {
+                            throw new IllegalArgumentException("vector response exceeded its byte limit");
+                        }
+                        return JsonMapper.shared().readTree(body);
+                    });
+            JsonNode points = response.path("result");
+            if (!points.isArray() || points.size() > limit) {
                 throw new IllegalArgumentException("invalid vector response");
             }
-            List<Candidate> candidates = new ArrayList<>();
-            for (JsonNode point : response.path("result")) {
+            List<Candidate> candidates = new ArrayList<>(points.size());
+            for (JsonNode point : points) {
                 JsonNode payload = point.path("payload");
                 JsonNode score = point.path("score");
                 JsonNode version = payload.path("document_version");
@@ -182,7 +206,7 @@ public class QdrantDocumentIndex {
                     throw new IllegalArgumentException("invalid vector point");
                 }
                 String id = payload.path("document_id").asText(null);
-                UUID documentId = UUID.fromString(id);
+                var documentId = java.util.UUID.fromString(id);
                 if (!documentId.toString().equals(id)) {
                     throw new IllegalArgumentException("invalid document ID");
                 }
@@ -197,12 +221,6 @@ public class QdrantDocumentIndex {
                 searchPermits.release();
             }
             metrics.recordVectorSearch(status.name().toLowerCase(java.util.Locale.ROOT), System.nanoTime() - started);
-        }
-    }
-
-    private void addApiKey(HttpHeaders headers) {
-        if (StringUtils.hasText(properties.getApiKey())) {
-            headers.set("api-key", properties.getApiKey());
         }
     }
 }

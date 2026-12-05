@@ -1,6 +1,5 @@
 package com.lifeos.assistant.retrieval;
 
-import com.lifeos.contracts.documentembedding.DocumentEmbedding;
 import java.net.http.HttpClient;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -15,6 +14,7 @@ import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
+import com.lifeos.contracts.documentembedding.DocumentEmbedding;
 
 /** Bounded Qdrant REST adapter with owner filtering and no unbounded fallback scan. */
 @Component

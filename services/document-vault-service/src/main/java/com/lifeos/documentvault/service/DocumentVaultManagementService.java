@@ -31,13 +31,13 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.List;
-import java.util.Map;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
-import java.util.Set;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.data.domain.PageRequest;
@@ -212,19 +212,18 @@ public class DocumentVaultManagementService {
                 subject.accountId(), subject.tenantId(), PageRequest.of(0, catalogLimit + 1));
         boolean catalogTruncated = catalog.size() > catalogLimit;
         Map<UUID, VaultDocument> documents = new HashMap<>();
-        for (int i = 0; i < Math.min(catalog.size(), catalogLimit); i++) {
-            VaultDocument document = catalog.get(i);
-            if (matchesSearch(document, query.value())) {
-                documents.put(document.getId(), document);
-            }
+        for (VaultDocument document : catalog.subList(0, Math.min(catalog.size(), catalogLimit))) {
+            documents.put(document.getId(), document);
         }
-        QdrantDocumentIndex.SearchResult vector = qdrantDocumentIndex.search(subject.accountId(), subject.tenantId(), query.value());
+        QdrantDocumentIndex.SearchResult vector =
+                qdrantDocumentIndex.search(subject.accountId(), subject.tenantId(), query.value());
         Map<UUID, Double> scores = new HashMap<>();
         if (!vector.candidates().isEmpty()) {
-            Set<UUID> ids = new java.util.HashSet<>();
+            Set<UUID> ids = new HashSet<>();
             vector.candidates().forEach(candidate -> ids.add(candidate.documentId()));
             Map<UUID, VaultDocument> authoritative = new HashMap<>();
-            documentRepository.findByIdInAndOwnerAccountIdAndTenantId(ids, subject.accountId(), subject.tenantId())
+            documentRepository.findByIdInAndOwnerAccountIdAndTenantIdOrderById(
+                            ids, subject.accountId(), subject.tenantId())
                     .forEach(document -> authoritative.put(document.getId(), document));
             for (QdrantDocumentIndex.Candidate candidate : vector.candidates()) {
                 VaultDocument document = authoritative.get(candidate.documentId());
@@ -234,36 +233,43 @@ public class DocumentVaultManagementService {
                 }
             }
         }
-        List<VaultDocument> matches = new ArrayList<>(documents.values());
-        matches.sort(Comparator.comparingInt((VaultDocument document) -> relevance(document, query.value())).reversed()
-                .thenComparing(document -> scores.get(document.getId()), Comparator.nullsLast(Comparator.reverseOrder()))
-                .thenComparing(VaultDocument::getUpdatedAt, Comparator.reverseOrder())
-                .thenComparing(VaultDocument::getId));
+        List<String> queryDigests = DocumentSearchTokenHasher.queryDigests(
+                properties.getIdempotencySecret(), query.value());
+        List<RankedDocument> matches = new ArrayList<>();
+        for (VaultDocument document : documents.values()) {
+            int metadataRelevance = metadataRelevance(document, query.value());
+            boolean contentMatch = DocumentSearchTokenHasher.containsAny(
+                    document.getContentSearchTokenDigests(), queryDigests);
+            Double score = scores.get(document.getId());
+            if (metadataRelevance == 0 && !contentMatch && score == null) {
+                continue;
+            }
+            List<String> sources = new ArrayList<>(3);
+            if (metadataRelevance > 0) {
+                sources.add("METADATA");
+            }
+            if (contentMatch) {
+                sources.add("CONTENT_TOKEN");
+            }
+            if (score != null) {
+                sources.add("VECTOR");
+            }
+            int relevance = metadataRelevance > 0 ? metadataRelevance : contentMatch ? 30 : 20;
+            matches.add(new RankedDocument(document.getUpdatedAt(), new DocumentSearchResult(
+                    document.getId(), document.getTitle(), document.getSource(), document.getDocumentTimestamp(),
+                    document.getVersion(), relevance, List.copyOf(sources), score)));
+        }
+        matches.sort(Comparator.comparingInt((RankedDocument match) -> match.result().relevance()).reversed()
+                .thenComparing(match -> match.result().vectorScore(), Comparator.nullsLast(Comparator.reverseOrder()))
+                .thenComparing(RankedDocument::updatedAt, Comparator.reverseOrder())
+                .thenComparing(match -> match.result().id()));
         long requestedOffset = (long) query.page() * query.size();
         int start = requestedOffset >= matches.size() ? matches.size() : (int) requestedOffset;
         int end = Math.min(start + query.size(), matches.size());
-        List<DocumentSearchResult> results = new ArrayList<>(end - start);
-        for (int index = start; index < end; index++) {
-            VaultDocument document = matches.get(index);
-            Set<String> sources = new LinkedHashSet<>();
-            if (document.getTitle().toLowerCase(Locale.ROOT).contains(query.value())
-                    || document.getTags().stream().anyMatch(tag -> tag.contains(query.value()))) {
-                sources.add("METADATA");
-            }
-            if (DocumentSearchTokenHasher.containsAny(properties.getIdempotencySecret(),
-                    document.getContentSearchTokenDigests(), query.value())) {
-                sources.add("CONTENT_TOKEN");
-            }
-            if (scores.containsKey(document.getId())) {
-                sources.add("VECTOR");
-            }
-            results.add(new DocumentSearchResult(document.getId(), document.getTitle(), document.getSource(),
-                    document.getDocumentTimestamp(), document.getVersion(), relevance(document, query.value()),
-                    List.copyOf(sources), scores.get(document.getId())));
-        }
+        List<DocumentSearchResult> results = matches.subList(start, end).stream().map(RankedDocument::result).toList();
         auditService.record(DocumentVaultAuditEventType.DOCUMENT_SEARCHED, subject.accountId(), "SEARCHED");
         metrics.record("search", "success");
-        return new DocumentSearchPage(List.copyOf(results), query.page(), query.size(), end < matches.size(),
+        return new DocumentSearchPage(results, query.page(), query.size(), end < matches.size(),
                 catalogTruncated, vector.status(), vector.truncated(), "UNKNOWN");
     }
 
@@ -364,7 +370,10 @@ public class DocumentVaultManagementService {
                 && document.getClassification() == metadata.classification();
     }
 
-    private int relevance(VaultDocument document, String query) {
+    private record RankedDocument(Instant updatedAt, DocumentSearchResult result) {
+    }
+
+    private static int metadataRelevance(VaultDocument document, String query) {
         String title = document.getTitle().toLowerCase(Locale.ROOT);
         if (title.equals(query)) {
             return 100;
@@ -378,17 +387,7 @@ public class DocumentVaultManagementService {
         if (document.getTags().stream().anyMatch(tag -> tag.contains(query))) {
             return 40;
         }
-        return DocumentSearchTokenHasher.containsAny(
-                        properties.getIdempotencySecret(), document.getContentSearchTokenDigests(), query)
-                ? 30
-                : 20;
-    }
-
-    private boolean matchesSearch(VaultDocument document, String query) {
-        return document.getTitle().toLowerCase(Locale.ROOT).contains(query)
-                || document.getTags().stream().anyMatch(tag -> tag.contains(query))
-                || DocumentSearchTokenHasher.containsAny(
-                        properties.getIdempotencySecret(), document.getContentSearchTokenDigests(), query);
+        return 0;
     }
 
     private void authorize(

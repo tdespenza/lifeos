@@ -105,9 +105,10 @@ class QdrantDocumentIndexTest {
     }
 
     @Test
-    void timeoutAndMalformedResponsesAreUnavailable() {
+    void timeoutMalformedAndOversizedResponsesAreUnavailable() {
         QdrantDocumentProperties properties = new QdrantDocumentProperties();
         properties.setEnabled(true);
+        properties.setMaxSearchCandidates(1);
         RestClient.Builder builder = RestClient.builder().baseUrl("https://qdrant.test");
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
         QdrantDocumentIndex index = new QdrantDocumentIndex(builder.build(), properties, mock(DocumentVaultMetrics.class));
@@ -116,6 +117,10 @@ class QdrantDocumentIndexTest {
                 .andRespond(withException(new SocketTimeoutException("timeout")));
         server.expect(requestTo("https://qdrant.test/collections/lifeos_documents_v1/points/search"))
                 .andRespond(withSuccess("{\"result\":{}}", MediaType.APPLICATION_JSON));
+        server.expect(requestTo("https://qdrant.test/collections/lifeos_documents_v1/points/search"))
+                .andRespond(withSuccess(" ".repeat(2048) + "{\"result\":[]}", MediaType.APPLICATION_JSON));
+        assertThat(index.search(document.getOwnerAccountId(), document.getTenantId(), "evidence").status())
+                .isEqualTo(QdrantDocumentIndex.Status.UNAVAILABLE);
         assertThat(index.search(document.getOwnerAccountId(), document.getTenantId(), "evidence").status())
                 .isEqualTo(QdrantDocumentIndex.Status.UNAVAILABLE);
         assertThat(index.search(document.getOwnerAccountId(), document.getTenantId(), "evidence").status())

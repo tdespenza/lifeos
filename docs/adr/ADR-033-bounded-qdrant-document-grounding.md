@@ -14,9 +14,9 @@ credentials can be assumed in source control.
 
 ## Decision
 
-Document Vault optionally projects at most 64 chunks of at most 1,600 characters during the upload
-command, before its database commit. Each point contains only an opaque document/chunk UUID,
-owner/tenant scope, immutable document version, and bounded snippet. The relational document row remains authoritative and a
+Document Vault optionally projects at most 64 chunks of at most 1,600 characters after a committed
+upload. Each point contains only an opaque document/chunk UUID, owner/tenant scope, immutable
+document version, and bounded snippet. The relational document row remains authoritative and a
 Qdrant outage never rolls back a committed upload; a matching idempotent retry retries projection.
 
 AI Assistant exposes `POST /api/v1/assistant/grounded-questions`. Every request requires active
@@ -43,9 +43,9 @@ those remain explicit follow-up work before marking FR41/FR54 complete.
 
 ## Document Vault search extension
 
-Vault search uses the same deterministic embedding with owner and tenant payload filters, a fixed
-candidate cap, timeout and nonblocking concurrency limit. PostgreSQL verifies current ownership and
-version in one bounded batch before results are merged with the fixed lexical window. Disabled or
-unavailable vector retrieval degrades to lexical results, with explicit status, truncation and UNKNOWN
-freshness. This does not repair missed projections, stale metadata versions, or semantic recall, and
-offset pages are stable only while both sources and their availability remain unchanged.
+Vault search uses the same deterministic embedding with owner and tenant payload filters, explicit
+candidate and response-byte caps, a timeout, and a nonblocking concurrency limit. PostgreSQL verifies
+current ownership and version in one bounded batch before Vault merges the results with the fixed
+lexical window. Disabled or unavailable vector retrieval degrades to lexical results, with explicit
+availability, truncation, and UNKNOWN freshness. Missed projections and stale points can reduce
+recall, and offset pages are stable only while both sources and their availability remain unchanged.

@@ -3,6 +3,7 @@ package com.lifeos.documentvault.service;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import javax.crypto.Mac;
@@ -36,16 +37,15 @@ final class DocumentSearchTokenHasher {
         return encoded.toString();
     }
 
-    static boolean containsAny(String secret, String encoded, String query) {
+    static List<String> queryDigests(String secret, String query) {
+        return tokenize(query).stream().map(token -> ';' + digest(secret, token) + ';').toList();
+    }
+
+    static boolean containsAny(String encoded, List<String> queryDigests) {
         if (encoded == null || encoded.isBlank()) {
             return false;
         }
-        for (String token : tokenize(query)) {
-            if (encoded.contains(';' + digest(secret, token) + ';')) {
-                return true;
-            }
-        }
-        return false;
+        return queryDigests.stream().anyMatch(encoded::contains);
     }
 
     private static String digest(String secret, String token) {

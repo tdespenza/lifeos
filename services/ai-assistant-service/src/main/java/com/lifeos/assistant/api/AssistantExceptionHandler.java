@@ -29,8 +29,7 @@ import com.lifeos.assistant.recommendation.AssistantRecommendationDeniedExceptio
 import com.lifeos.assistant.recommendation.AssistantRecommendationUnavailableException;
 import com.lifeos.assistant.retrieval.GroundedAnswerUnavailableException;
 import com.lifeos.assistant.retrieval.GroundedDocumentDeniedException;
-import com.lifeos.assistant.tool.AssistantTaskToolDeniedException;
-import com.lifeos.assistant.tool.AssistantTaskToolUnavailableException;
+import com.lifeos.assistant.tool.AssistantTaskToolException;
 import com.lifeos.assistant.tool.AssistantToolConfirmationConflictException;
 import com.lifeos.assistant.tool.AssistantToolConfirmationRequiredException;
 import com.lifeos.assistant.tool.AssistantToolConfirmationUnavailableException;
@@ -128,20 +127,18 @@ public class AssistantExceptionHandler {
         return unavailable("TOOL_CONFIRMATION_UNAVAILABLE", "Tool confirmation is temporarily unavailable", request);
     }
 
-    @ExceptionHandler(AssistantTaskToolDeniedException.class)
-    public ResponseEntity<AssistantDtos.ErrorResponse> toolDenied(
-            AssistantTaskToolDeniedException exception, HttpServletRequest request) {
-        return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                .body(error("TOOL_NOT_AUTHORIZED", "The requested tool action is not authorized", false, request));
-    }
-
-    @ExceptionHandler(AssistantTaskToolUnavailableException.class)
-    public ResponseEntity<AssistantDtos.ErrorResponse> toolUnavailable(
-            AssistantTaskToolUnavailableException exception, HttpServletRequest request) {
-        if (exception.mayHaveDispatched()) {
-            return unavailable("TOOL_OUTCOME_INDETERMINATE", TOOL_REPLAY, request);
-        }
-        return unavailable("TOOL_UNAVAILABLE", "The task tool is temporarily unavailable", request);
+    @ExceptionHandler(AssistantTaskToolException.class)
+    public ResponseEntity<AssistantDtos.ErrorResponse> toolFailure(
+            AssistantTaskToolException exception, HttpServletRequest request) {
+        return switch (exception.disposition()) {
+            case REJECTED -> ResponseEntity.badRequest()
+                    .body(error("TOOL_REJECTED", "Task/Goal rejected the request", false, request));
+            case DENIED -> ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .body(error("TOOL_REJECTED", "The requested tool action is not authorized", false, request));
+            case NOT_DISPATCHED -> unavailable("TOOL_UNAVAILABLE", "The task tool is temporarily unavailable", request);
+            case INDETERMINATE -> unavailable("TOOL_OUTCOME_INDETERMINATE", TOOL_REPLAY, request);
+            default -> throw new IllegalStateException("Invalid tool failure disposition");
+        };
     }
 
     @ExceptionHandler(AssistantProviderNotConfiguredException.class)

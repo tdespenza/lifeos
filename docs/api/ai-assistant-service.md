@@ -296,8 +296,10 @@ the database query to incident responders with read access to this audit table.
 
 An audit write failure before the tool adapter yields `503 ASSISTANT_AUDIT_UNAVAILABLE`.
 `NOT_DISPATCHED` indicates the local adapter blocked the call, such as when all permits were in
-use. `INDETERMINATE` indicates that the write might have happened. If terminal audit persistence
-also fails after a possible dispatch, the response is `503 TOOL_AUDIT_INDETERMINATE` and the original
+use. `REJECTED` identifies a downstream request validation failure, and `DENIED` identifies an
+authorization failure. `INDETERMINATE` indicates that the write might have happened. If terminal
+audit persistence also fails after a possible dispatch, the response is
+`503 TOOL_AUDIT_INDETERMINATE` and the original
 correlation can show only `ATTEMPTED`. Use the associated diagnostic and the bounded
 `assistant.audit.blocked` phase metric to distinguish audit persistence failures.
 
@@ -330,9 +332,11 @@ reconciliation rows.
 ## Confirmed task tool execution
 
 `POST /api/v1/assistant/conversations/{conversationId}/tool-executions` executes the currently
-enabled side-effecting tools, `DRAFT_TASK` and `DRAFT_GOAL`. The caller must be the authenticated conversation owner,
-must send exactly one visible-ASCII `Idempotency-Key` (1–128 characters), and must set
-`confirmed: true` in the request body:
+enabled side-effecting tools, `DRAFT_TASK` and `DRAFT_GOAL`. The caller must be the authenticated
+conversation owner, send exactly one `Idempotency-Key`, and set `confirmed: true` in the request body.
+The key must contain 1–128 characters. It starts with an ASCII letter or digit and may then contain
+ASCII letters, digits, periods, underscores, tildes, and hyphens. The assistant checks the same
+format as Task/Goal before reserving confirmation.
 
 ```json
 {
@@ -351,16 +355,19 @@ separate workload credential to Task/Goal; it never forwards the user's bearer t
 performs its own `task:create` Identity decision and ownership checks before writing.
 
 Unconfirmed requests return `409 TOOL_CONFIRMATION_REQUIRED`. Unsupported operations return
-`422 TOOL_OPERATION_NOT_ALLOWED`, and downstream authorization denial returns `403 TOOL_NOT_AUTHORIZED`.
-A local dispatch rejection returns `503 TOOL_UNAVAILABLE` with `Retry-After: 1`. If the downstream
-action may already have happened, the assistant returns `503 TOOL_OUTCOME_INDETERMINATE` or, when
-the terminal audit cannot commit, `503 TOOL_AUDIT_INDETERMINATE`. Replay the identical confirmed
+`422 TOOL_OPERATION_NOT_ALLOWED`. A malformed key returns `400 INVALID_REQUEST`. Downstream
+validation rejection returns `400 TOOL_REJECTED`, and downstream authorization denial returns
+`403 TOOL_REJECTED`. Both downstream rejections have `retryable: false`. A local dispatch rejection
+returns `503 TOOL_UNAVAILABLE` with `Retry-After: 1`. If the downstream action may already have
+happened, the assistant returns `503 TOOL_OUTCOME_INDETERMINATE` or, when the terminal audit cannot
+commit, `503 TOOL_AUDIT_INDETERMINATE`. Replay the identical confirmed
 request with its original `Idempotency-Key`. The workload token is supplied through `TASK_GOAL_AI_ASSISTANT_WORKLOAD_TOKEN` and is blank/fail-closed by default.
 `DRAFT_GOAL` uses the same explicit confirmation, workload-authenticated Task/Goal authorization,
 durable idempotency, and versioned snapshot semantics as `DRAFT_TASK`; its response `Location` points
-to `/api/v1/goals/{id}`. `DRAFT_FINANCIAL_NOTE` is a confirmed, non-mutating proposal: it records
-the confirmation reservation and an audit classification, returns `202 Accepted` with `status: PROPOSED`, and
-performs no Finance write until a destination resource and authorization descriptor are approved.
+to `/api/v1/goals/{id}`. The confirmed `DRAFT_FINANCIAL_NOTE` proposal accepts a visible-ASCII key
+of 1–128 characters. It records the confirmation reservation and audit classification and returns
+`202 Accepted` with `status: PROPOSED`. A Finance write requires an approved destination resource
+and authorization descriptor.
 
 For confirmed task/goal calls, the assistant also records a confirmation-ledger row containing only
 the conversation/owner, operation, a SHA-256 idempotency-key hash, and a SHA-256 request fingerprint.

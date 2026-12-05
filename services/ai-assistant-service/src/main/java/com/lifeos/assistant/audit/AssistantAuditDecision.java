@@ -29,8 +29,7 @@ import com.lifeos.assistant.recommendation.AssistantRecommendationUnavailableExc
 import com.lifeos.assistant.retrieval.GroundedAnswerUnavailableException;
 import com.lifeos.assistant.retrieval.GroundedDocumentDeniedException;
 import com.lifeos.assistant.safety.AssistantPromptSafetyAssessment;
-import com.lifeos.assistant.tool.AssistantTaskToolDeniedException;
-import com.lifeos.assistant.tool.AssistantTaskToolUnavailableException;
+import com.lifeos.assistant.tool.AssistantTaskToolException;
 import com.lifeos.assistant.tool.AssistantToolConfirmationConflictException;
 import com.lifeos.assistant.tool.AssistantToolConfirmationRequiredException;
 import com.lifeos.assistant.tool.AssistantToolConfirmationUnavailableException;
@@ -86,21 +85,18 @@ public final class AssistantAuditDecision {
         } catch (AssistantAuditUnavailableException exception) {
             throw exception;
         } catch (RuntimeException exception) {
-            recordFailure(exception);
-            throw exception;
+            RuntimeException terminal = toolState == ToolState.ATTEMPTED && !(exception instanceof AssistantTaskToolException)
+                    ? AssistantTaskToolException.indeterminate(exception) : exception;
+            recordFailure(terminal);
+            throw terminal;
         }
         append(outcome);
         return value;
     }
 
     public void recordFailure(RuntimeException exception) {
-        if (toolState == ToolState.ATTEMPTED) {
-            toolState = switch (exception) {
-                case AssistantTaskToolDeniedException ignored -> ToolState.DENIED;
-                case AssistantTaskToolUnavailableException unavailable when !unavailable.mayHaveDispatched() ->
-                        ToolState.NOT_DISPATCHED;
-                default -> ToolState.INDETERMINATE;
-            };
+        if (toolState == ToolState.ATTEMPTED && exception instanceof AssistantTaskToolException toolFailure) {
+            toolState = toolFailure.disposition();
         }
         append(failure == null ? classify(exception) : failure);
     }
@@ -213,8 +209,10 @@ public final class AssistantAuditDecision {
             case AssistantToolConfirmationRequiredException ignored -> AssistantAuditOutcome.CONFIRMATION_REQUIRED;
             case AssistantToolConfirmationConflictException ignored -> AssistantAuditOutcome.CONFIRMATION_CONFLICT;
             case AssistantToolConfirmationUnavailableException ignored -> AssistantAuditOutcome.CONFIRMATION_UNAVAILABLE;
-            case AssistantTaskToolDeniedException ignored -> AssistantAuditOutcome.TOOL_REJECTED;
-            case AssistantTaskToolUnavailableException ignored -> AssistantAuditOutcome.TOOL_FAILED;
+            case AssistantTaskToolException toolFailure -> switch (toolFailure.disposition()) {
+                case REJECTED, DENIED -> AssistantAuditOutcome.TOOL_REJECTED;
+                default -> AssistantAuditOutcome.TOOL_FAILED;
+            };
             default -> classifyDependency(exception);
         };
     }

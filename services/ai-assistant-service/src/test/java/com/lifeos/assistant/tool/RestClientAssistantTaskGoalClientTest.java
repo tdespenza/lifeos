@@ -8,13 +8,14 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 
+import com.lifeos.assistant.audit.AssistantAuditRecord.ToolState;
 import com.lifeos.assistant.authorization.AssistantSubject;
 import com.lifeos.assistant.config.AssistantTaskGoalToolProperties;
-import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -56,18 +57,25 @@ class RestClientAssistantTaskGoalClientTest {
         server.verify();
     }
 
-    @Test
-    void mapsIdentityDenialToAStableToolException() {
+    @ParameterizedTest
+    @CsvSource({
+        "false, 400, REJECTED",
+        "true, 400, REJECTED",
+        "false, 403, DENIED",
+        "true, 503, INDETERMINATE"
+    })
+    void classifiesDownstreamMutationResponses(boolean goal, int status, ToolState expected) {
         RestClient.Builder builder = RestClient.builder().baseUrl("http://task-goal.test");
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
-        RestClientAssistantTaskGoalClient client = new RestClientAssistantTaskGoalClient(
-                builder.build(), properties(), new Semaphore(1));
-        server.expect(requestTo("http://task-goal.test/api/v1/internal/assistant/tasks"))
-                .andRespond(withStatus(HttpStatus.FORBIDDEN));
+        var client = new RestClientAssistantTaskGoalClient(builder.build(), properties(), new Semaphore(1));
+        server.expect(requestTo("http://task-goal.test/api/v1/internal/assistant/" + (goal ? "goals" : "tasks")))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("Idempotency-Key", "task-key"))
+                .andRespond(withStatus(HttpStatus.valueOf(status)));
 
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> client.createTask(
-                        SUBJECT, "Write plan", null, Instant.now(), "task-key"))
-                .isInstanceOf(AssistantTaskToolDeniedException.class);
+        assertThatThrownBy(() -> create(client, goal))
+                .isInstanceOfSatisfying(AssistantTaskToolException.class,
+                        failure -> assertThat(failure.disposition()).isEqualTo(expected));
         server.verify();
     }
 
@@ -78,14 +86,9 @@ class RestClientAssistantTaskGoalClientTest {
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
         RestClientAssistantTaskGoalClient client = new RestClientAssistantTaskGoalClient(
                 builder.build(), properties(), new Semaphore(0));
-        assertThatThrownBy(() -> {
-            if (goal) {
-                client.createGoal(SUBJECT, "Write plan", 3, null, "task-key");
-            } else {
-                client.createTask(SUBJECT, "Write plan", 3, null, "task-key");
-            }
-        }).isInstanceOfSatisfying(AssistantTaskToolUnavailableException.class,
-                failure -> assertThat(failure.mayHaveDispatched()).isFalse());
+        assertThatThrownBy(() -> create(client, goal))
+                .isInstanceOfSatisfying(AssistantTaskToolException.class,
+                        failure -> assertThat(failure.disposition()).isEqualTo(ToolState.NOT_DISPATCHED));
         server.verify();
     }
 
@@ -112,6 +115,14 @@ class RestClientAssistantTaskGoalClientTest {
         assertThat(snapshot.facts()).hasSize(1);
         assertThat(snapshot.facts().getFirst().resourceId()).isEqualTo(taskId);
         server.verify();
+    }
+
+    private static void create(RestClientAssistantTaskGoalClient client, boolean goal) {
+        if (goal) {
+            client.createGoal(SUBJECT, "Write plan", 3, null, "task-key");
+        } else {
+            client.createTask(SUBJECT, "Write plan", 3, null, "task-key");
+        }
     }
 
     private static AssistantTaskGoalToolProperties properties() {

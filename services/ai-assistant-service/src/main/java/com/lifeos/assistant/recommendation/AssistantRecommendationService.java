@@ -6,12 +6,12 @@ import com.lifeos.assistant.audit.AssistantAuditRecord.ContextId;
 import com.lifeos.assistant.audit.AssistantAuditRecord.ContextState;
 import com.lifeos.assistant.audit.AssistantAuditRecord.Output;
 import com.lifeos.assistant.audit.AssistantAuditRecord.Template;
+import com.lifeos.assistant.audit.AssistantAuditRecord.ToolState;
 import com.lifeos.assistant.audit.AssistantAuditRequestKind;
 import com.lifeos.assistant.audit.AssistantAuditService;
 import com.lifeos.assistant.authorization.AssistantSubject;
 import com.lifeos.assistant.tool.AssistantTaskGoalClient;
-import com.lifeos.assistant.tool.AssistantTaskToolDeniedException;
-import com.lifeos.assistant.tool.AssistantTaskToolUnavailableException;
+import com.lifeos.assistant.tool.AssistantTaskToolException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
@@ -49,9 +49,10 @@ public class AssistantRecommendationService {
             AssistantTaskGoalClient.PlanningSnapshot snapshot;
             try {
                 snapshot = taskGoalClient.planningSnapshot(subject, MAX_RESULTS);
-            } catch (AssistantTaskToolDeniedException exception) {
-                throw new AssistantRecommendationDeniedException();
-            } catch (AssistantTaskToolUnavailableException exception) {
+            } catch (AssistantTaskToolException exception) {
+                if (exception.disposition() == ToolState.DENIED) {
+                    throw new AssistantRecommendationDeniedException();
+                }
                 throw new AssistantRecommendationUnavailableException(exception);
             }
             if (snapshot == null || snapshot.facts() == null || snapshot.facts().size() > MAX_RESULTS) {

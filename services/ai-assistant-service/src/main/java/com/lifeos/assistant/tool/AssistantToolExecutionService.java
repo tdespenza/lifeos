@@ -47,7 +47,7 @@ public class AssistantToolExecutionService {
         decision.tool(operation);
         return decision.run(() -> {
             conversationService.requireOwnedConversation(subject, conversationId);
-            String idempotencyKey = AssistantToolIdempotencyKey.requireSingle(idempotencyKeys);
+            String idempotencyKey = AssistantToolIdempotencyKey.requireSingle(idempotencyKeys, operation);
             if (operation != AssistantToolOperation.DRAFT_TASK
                     && operation != AssistantToolOperation.DRAFT_GOAL
                     && operation != AssistantToolOperation.DRAFT_FINANCIAL_NOTE) {
@@ -69,7 +69,7 @@ public class AssistantToolExecutionService {
                     ? taskGoalClient.createTask(subject, title, priority, dueAt, idempotencyKey)
                     : taskGoalClient.createGoal(subject, title, priority, dueAt, idempotencyKey);
             if (result == null || result.id() == null || result.status() == null || result.version() < 0) {
-                throw new AssistantTaskToolUnavailableException();
+                throw AssistantTaskToolException.indeterminate(null);
             }
             decision.toolOutcome(ToolState.COMPLETED, Output.TOOL_RESULT, result.id());
             return result;

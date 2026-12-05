@@ -39,11 +39,13 @@ local dead-letter storage. The default deployment keeps the relay disabled.
 Decision coverage uses one terminal write with a classified outcome and the metadata of reached
 phases. The generation audit commits before publishing encrypted history. A later retention
 failure creates a separate correlated fact. Recommendations record considered IDs and the returned
-subset, and summaries reference the retained messages that contributed to their transcript. A confirmed Task/Goal mutation needs a durable attempt first and a committed result before
-the assistant can claim completion. The same downstream idempotency key lets the caller retry an
-indeterminate attempt. Successful reconciliation records share the original confirmation UUID
-and identify the returned Task or Goal. Operators use bounded, owner-checked correlation and
-confirmation queries. [Assistant API investigation procedure](../api/ai-assistant-service.md#investigate-a-decision)
+subset, and summaries reference the retained messages that contributed to their transcript. A
+confirmed Task/Goal mutation needs a durable attempt first and a committed result before the
+assistant can claim completion. The same downstream idempotency key lets the caller retry an
+indeterminate attempt. The Task/Goal adapter supplies one failure disposition used by both the
+terminal audit and the API response. Successful reconciliation records share the original
+confirmation UUID and identify the returned Task or Goal. Operators use bounded, owner-checked
+correlation and confirmation queries. [Assistant API investigation procedure](../api/ai-assistant-service.md#investigate-a-decision)
 
 ## Consequences
 
@@ -61,6 +63,8 @@ confirmation queries. [Assistant API investigation procedure](../api/ai-assistan
 commitment and a correlation ID in the outbox envelope and excludes the prompt and completion.
 `AssistantAuditCanonicalizationTest` verifies stable context and flag order and decimal scale.
 `AssistantControllerContractTest` reads response-linked audit rows and injects transaction failures
-before history publication and before and after a tool call. Relay configuration is opt-in and
+before history publication and before and after a tool call.
+`AssistantPostgresAuditMigrationTest` applies production Flyway migrations and verifies that
+the audit writer persists all eight document/chunk pairs. Relay configuration is opt-in and
 bounded by lease, retry, batch, concurrency, and publish-timeout properties under
 `ai-assistant.audit-outbox`.

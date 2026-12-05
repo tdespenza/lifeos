@@ -9,7 +9,7 @@ import static org.mockito.Mockito.when;
 import com.lifeos.assistant.audit.AssistantAuditService;
 import com.lifeos.assistant.authorization.AssistantSubject;
 import com.lifeos.assistant.tool.AssistantTaskGoalClient;
-import com.lifeos.assistant.tool.AssistantTaskToolUnavailableException;
+import com.lifeos.assistant.tool.AssistantTaskToolException;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -53,7 +53,7 @@ class AssistantRecommendationServiceTest {
     @Test
     void failsClosedWhenThePlanningProjectionIsUnavailable() {
         when(taskGoalClient.planningSnapshot(SUBJECT, 8))
-                .thenThrow(new AssistantTaskToolUnavailableException());
+                .thenThrow(AssistantTaskToolException.indeterminate(null));
 
         assertThatThrownBy(() -> new AssistantRecommendationService(taskGoalClient, auditService)
                 .recommend(SUBJECT, 5))

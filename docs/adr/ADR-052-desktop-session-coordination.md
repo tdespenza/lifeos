@@ -64,8 +64,9 @@ coordinator serializes durable invalidation, remote revocation, and vault
 cleanup with other session operations. If a refresh returns during logout,
 the coordinator revokes with the successor bearer and reports Identity's
 result. The UI reports a revocation failure separately and directs the user
-to contact the LifeOS administrator for help revoking the session through the
-[Identity session API](../api/identity-service.md).
+to contact the LifeOS administrator. The administrator can guide the account
+holder through [remote logout recovery](../clients.md#remote-logout-recovery)
+using the account holder's authenticated session.
 
 ## Consequences
 

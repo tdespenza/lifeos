@@ -23,10 +23,65 @@ remain follow-up work.
 
 ## Local HTTPS gateway
 
-For local desktop development, start your development stack with the API gateway
-listening on `127.0.0.1:8080`. Use [Caddy](https://caddyserver.com/docs/quick-starts/reverse-proxy)
-to provide HTTPS at a loopback address. Run these commands from the repository
-root in one terminal:
+Follow [Getting started](../CONTRIBUTING.md#getting-started) to configure local
+PostgreSQL credentials. From the repository root, start the backing services
+and create independent development secrets in a private, ignored file:
+
+```bash
+docker compose --env-file infrastructure/docker-compose/.env \
+    -f infrastructure/docker-compose/docker-compose.yml up -d --wait postgres redis
+desktop_tls="$PWD/.gradle/desktop-tls"
+mkdir -p "$desktop_tls"
+chmod 700 "$desktop_tls"
+if [ ! -e "$desktop_tls/auth.env" ]; then
+    (umask 077
+     for setting in IDENTITY_GATEWAY_WORKLOAD_TOKEN IDENTITY_JWT_SIGNING_SECRET \
+         IDENTITY_REGISTRATION_IDEMPOTENCY_SECRET IDENTITY_RATE_LIMIT_KEY_SECRET \
+         IDENTITY_AUDIT_CLIENT_FINGERPRINT_SECRET IDENTITY_REFRESH_REPLAY_ENCRYPTION_SECRET \
+         IDENTITY_PASSKEY_RECOVERY_SECRET LIFEOS_GATEWAY_RATE_LIMIT_KEY_SECRET; do
+         secret=$(openssl rand -hex 32) || exit 1
+         printf '%s=%s\n' "$setting" "$secret"
+     done > "$desktop_tls/auth.env")
+fi
+```
+
+Start Identity and the gateway from the repository root in separate terminals.
+In **both** service terminals, export the same settings so the gateway and
+Identity share the local gateway workload token:
+
+```bash
+set -a
+source infrastructure/docker-compose/.env
+source .gradle/desktop-tls/auth.env
+set +a
+export SPRING_DATA_REDIS_HOST=127.0.0.1
+```
+
+In the Identity terminal:
+
+```bash
+IDENTITY_RECOVERY_NOTIFICATION_RELAY_ENABLED=false \
+    ./gradlew :services:identity-service:bootRun --args='--server.address=127.0.0.1'
+```
+
+In the gateway terminal:
+
+```bash
+LIFEOS_GATEWAY_IDENTITY_UPSTREAM=http://127.0.0.1:8081 \
+    LIFEOS_GATEWAY_IDENTITY_BASE_URL=http://127.0.0.1:8081 \
+    ./gradlew :services:gateway-service:bootRun --args='--server.address=127.0.0.1'
+```
+
+Before starting Caddy, check that both readiness endpoints return HTTP 200
+with status `UP`:
+
+```bash
+curl --fail --silent --show-error http://127.0.0.1:9081/actuator/health/readiness
+curl --fail --silent --show-error http://127.0.0.1:9080/actuator/health/readiness
+```
+
+In another terminal, use [Caddy](https://caddyserver.com/docs/quick-starts/reverse-proxy)
+to provide HTTPS at a loopback address:
 
 ```bash
 desktop_tls="$PWD/.gradle/desktop-tls"
@@ -62,4 +117,29 @@ JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=\"$desktop_tls/cacerts\" -Djavax.n
 ```
 
 Use the same hostname or IP address in the origin and gateway certificate.
-Close the desktop window and stop Caddy in its terminal when finished.
+Close the desktop window and stop the local services in their terminals when
+finished. Identity and the gateway are sufficient for sign-in and session
+recovery. The destination views need their corresponding backend services.
+
+## Remote logout recovery
+
+If desktop sign-out reports that remote revocation could not be confirmed,
+contact your LifeOS administrator or support contact. Share the approximate
+sign-in and sign-out times and the desktop OS to help identify the session.
+Keep your password and tokens in your own trusted client.
+
+Support can guide you through the following steps using the documented
+[Identity session API](api/identity-service.md). Sign in to the same LifeOS
+account through a trusted HTTPS API client and use your own access token:
+
+1. Call `GET /api/v1/auth/sessions`, following the cursor if needed. Match the
+   desktop session by device details and timestamps. Leave the entry marked
+   `current` alone. If you cannot identify one session and want to sign out
+   every other device, use `POST /api/v1/auth/sessions/revoke-others`.
+2. For a confirmed match, call `POST /api/v1/auth/sessions/{sessionId}/revoke`
+   with that session ID. The API only revokes sessions for the account that
+   authenticated. A support agent's own token cannot revoke your session.
+3. List the sessions again and confirm the matched entry reports `revoked: true`
+   or is absent after checking all pages. After bulk revocation, confirm that
+   the current session is the only active entry. A standalone HTTP 204 response
+   gives no confirmation about a particular session.

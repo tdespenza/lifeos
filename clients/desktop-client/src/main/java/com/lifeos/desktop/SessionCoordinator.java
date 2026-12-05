@@ -343,7 +343,7 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     private static String message(boolean invalidated, String fallback) {
-        return invalidated ? fallback : "Local session cleanup could not be confirmed. Ask your LifeOS administrator to revoke this desktop session.";
+        return invalidated ? fallback : "Local session cleanup could not be confirmed. Contact your LifeOS administrator for help revoking this desktop session.";
     }
 
     private long begin() {

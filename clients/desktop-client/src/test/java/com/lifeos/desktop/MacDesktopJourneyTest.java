@@ -129,6 +129,13 @@ class MacDesktopJourneyTest {
                 assertEquals(requests, fixture.requests.get());
                 assertStored(keychain, DesktopTlsFixture.REFRESH);
                 fixture.closeBeforeTls = false;
+                fixture.rateLimitRefresh = true;
+                expiry.signal("rate-limit");
+                expiry.await("rate-limited");
+                assertEquals(1, fixture.rateLimitedRefreshes.get());
+                assertEquals(1, fixture.refreshes.get());
+                assertStored(keychain, DesktopTlsFixture.REFRESH);
+                fixture.rateLimitRefresh = false;
                 expiry.signal("healthy");
                 expiry.await("restored");
                 assertEquals(2, fixture.refreshes.get());
@@ -293,7 +300,13 @@ class MacDesktopJourneyTest {
             try {
                 if (!action.equals("resume")) signIn(stage, action.equals("register"), "synthetic-password");
                 switch (action) {
-                    case "untrusted", "wrong-host" -> awaitRecovery(stage, false);
+                    case "untrusted", "wrong-host" -> {
+                        awaitRecovery(stage, false);
+                        if (!fx(() -> ((Label) stage.getScene().lookup("#authentication-status")).getText()
+                                .contains("Java certificate trust"))) {
+                            throw new AssertionError("TLS failure did not explain how to fix certificate trust");
+                        }
+                    }
                     case "register" -> {
                         awaitWorkspace(stage);
                         confirmTask(stage, events);
@@ -325,6 +338,10 @@ class MacDesktopJourneyTest {
                             retry(stage);
                             awaitRecovery(stage, true);
                             Files.createFile(events.resolve("offline-retry"));
+                            await(() -> Files.exists(events.resolve("rate-limit")));
+                            retry(stage);
+                            awaitRecovery(stage, true);
+                            Files.createFile(events.resolve("rate-limited"));
                         } else {
                             signIn(stage, false, "synthetic-bad-password");
                             awaitRecovery(stage, true);

@@ -35,6 +35,7 @@ final class DesktopTlsFixture implements AutoCloseable {
     final AtomicInteger logins = new AtomicInteger();
     final AtomicInteger refreshes = new AtomicInteger();
     final AtomicInteger expiredRefreshRejections = new AtomicInteger();
+    final AtomicInteger rateLimitedRefreshes = new AtomicInteger();
     final AtomicInteger rejectedLogins = new AtomicInteger();
     final AtomicInteger revokes = new AtomicInteger();
     final AtomicInteger validations = new AtomicInteger();
@@ -46,6 +47,7 @@ final class DesktopTlsFixture implements AutoCloseable {
     volatile boolean failRevoke;
     volatile boolean unavailable;
     volatile boolean refreshExpired;
+    volatile boolean rateLimitRefresh;
     volatile boolean closeBeforeTls;
     private String currentRefresh;
     private final ServerSocketChannel server;
@@ -99,6 +101,12 @@ final class DesktopTlsFixture implements AutoCloseable {
         var input = new BufferedInputStream(tls.getInputStream());
         String[] request = line(input).split(" ");
         Map<String, String> headers = headers(input);
+        if (rateLimitRefresh && "/api/v1/auth/refresh".equals(request[1])) {
+            rateLimitedRefreshes.incrementAndGet();
+            tls.getOutputStream().write(("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\n"
+                    + "Content-Length: 0\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            return;
+        }
         if ("100-Continue".equalsIgnoreCase(headers.get("expect"))) {
             tls.getOutputStream().write("HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
         }

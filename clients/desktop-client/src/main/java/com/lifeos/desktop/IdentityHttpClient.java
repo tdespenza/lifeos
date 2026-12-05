@@ -22,6 +22,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLParameters;
 
 /** Bounded HTTPS transport for the existing identity and protected API contracts. */
@@ -52,7 +53,7 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
                 throw new IOException("Request interrupted");
             } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException exception) {
                 pending.cancel(true);
-                throw new IOException("LifeOS service unavailable");
+                throw new IOException("LifeOS service unavailable", exception.getCause());
             }
         };
     }
@@ -144,11 +145,20 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
             response = exchange.send(builder.POST(payload).build());
         } catch (IOException failure) {
             if (payload.disarm()) {
+                if (failure.getCause() instanceof SSLException) {
+                    throw new SessionCoordinator.Unchanged("Could not establish a secure connection. "
+                            + "Check the gateway hostname and Java certificate trust, or contact your LifeOS administrator.");
+                }
                 throw notSent();
             }
             throw failure;
         }
-        if (response.status >= 500 && payload.disarm()) throw notSent();
+        if ((response.status == 429 || response.status >= 500) && payload.disarm()) {
+            if (response.status == 429) {
+                throw new SessionCoordinator.Unchanged("LifeOS is limiting authentication requests. Wait and retry.");
+            }
+            throw notSent();
+        }
         if (response.body.length > MAX_BODY) throw new IOException("Response too large");
         return response;
     }

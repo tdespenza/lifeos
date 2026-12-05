@@ -15,9 +15,15 @@ The desktop shell requires `LIFEOS_API_BASE_URL` to be an HTTPS origin, such as
 `https://api.example.com`, with a certificate trusted by the Java runtime. It does
 not fall back to the local HTTP gateway. Configure a TLS gateway before using
 desktop authentication; paths, credentials, queries, and fragments are not
-valid in this setting. Run the JVM desktop client with
-`./gradlew :clients:desktop-client:run`. Access tokens stay in memory and saved
-sign-ins use the OS credential vault.
+valid in this setting. For the local stack, follow the [local HTTPS gateway setup](docs/clients.md#local-https-gateway).
+For a gateway already trusted by your JDK, set the origin when launching:
+
+```bash
+LIFEOS_API_BASE_URL=https://api.example.com ./gradlew :clients:desktop-client:run
+```
+
+Replace the example origin with your gateway. Access tokens stay in memory and
+saved sign-ins use the OS credential vault.
 
 Desktop startup requires a user-owned home on a local filesystem. The default
 Keychain must be available on macOS. Windows requires Credential Manager and a

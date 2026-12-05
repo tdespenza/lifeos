@@ -278,10 +278,10 @@ public final class LifeOsDesktopApplication extends Application {
         run(logout::get, (result, failure) -> {
             signingOut = false;
             if (failure != null || !result.invalidated()) {
-                showAuthentication("Local logout could not be confirmed. Revoke this device from another client.");
+                showAuthentication("Local logout could not be confirmed. Ask your LifeOS administrator to revoke this desktop session.");
             } else if (!result.revoked()) {
                 showAuthentication("Signed out on this desktop. Remote logout could not be confirmed. "
-                        + "Revoke this device from another authorized client.")
+                        + "Ask your LifeOS administrator to revoke this desktop session.")
                         .getStyleClass().add("remote-revocation-failure");
             } else if (!result.deleted()) {
                 showAuthentication("Signed out. Unlock your system credential store before signing in again.");

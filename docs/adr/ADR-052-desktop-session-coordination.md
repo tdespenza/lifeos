@@ -52,8 +52,9 @@ permits a refresh. A rejected or uncertain rotation requires sign-in again.
 
 Authentication POSTs use HTTP 100 Continue, which adds an acknowledgement
 before the JDK publishes the credential body. If the transport fails before
-publication, the client atomically disables that body from being sent and
-restores the previous ready marker. Definitive password login rejections
+publication, or the gateway sends 429 or a server error before accepting the
+body, the client atomically disables publication and restores the previous
+ready marker. Definitive password login rejections
 (HTTP 400, 401, 409, or 429) also restore the previous marker. Once a refresh body may have been sent, the
 marker stays pending on failure. Retry at startup or after access expiry
 preserves a known-unused credential without replaying an uncertain rotation.
@@ -63,7 +64,8 @@ coordinator serializes durable invalidation, remote revocation, and vault
 cleanup with other session operations. If a refresh returns during logout,
 the coordinator revokes with the successor bearer and reports Identity's
 result. The UI reports a revocation failure separately and directs the user
-to revoke the device from an authorized client.
+to contact the LifeOS administrator for help revoking the session through the
+[Identity session API](../api/identity-service.md).
 
 ## Consequences
 

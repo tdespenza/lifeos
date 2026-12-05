@@ -28,7 +28,7 @@ class QdrantDocumentIndexTest {
         QdrantDocumentIndex index = new QdrantDocumentIndex(
                 RestClient.builder().build(), properties, mock(DocumentVaultMetrics.class));
 
-        index.index(document(), "private evidence");
+        index.index(document(), () -> "private evidence");
     }
 
     @Test
@@ -51,7 +51,7 @@ class QdrantDocumentIndexTest {
                 .andExpect(jsonPath("$.points[0].payload.snippet").value("private evidence"))
                 .andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
 
-        index.index(document(), "private evidence");
+        index.index(document(), () -> "private evidence");
 
         server.verify();
     }

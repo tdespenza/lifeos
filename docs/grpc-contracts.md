@@ -18,11 +18,13 @@ bounded counts with an observation timestamp. Enable each host only with its ser
 `*_GRPC_ENABLED=true`, `*_GRPC_TLS_ENABLED=true`, certificate/key/trust paths, and
 `*_GRPC_WORKLOAD_TOKEN` settings; the default is disabled so local REST development is unchanged.
 
-This remains a contract foundation, not a claim that all current REST adapters have already
-migrated. Until each producer and consumer implements a generated server/stub pair with mTLS,
-explicit deadlines, bounded fan-out, and tests, its existing bounded internal REST boundary remains
-authoritative. The next consumers are Calendar optimization, Finance aggregation/forecasting,
-document retrieval for RAG, and the GraphQL dashboard resolver.
+Document Vault serves `DocumentRetrievalService.ResolveCandidates` on an opt-in internal mTLS
+port. The assistant supplies its workload token and the end-user bearer in transport metadata.
+The request carries up to 32 document/version/chunk coordinates, with a presence-checked numeric
+version. Vault returns a bounded ordered subset after checking the private source and read policy.
+See [the grounded retrieval runbook](operations/grounded-document-retrieval.md).
+
+Other generated contracts can be adopted as their service and client implementations are ready.
 
 Generated code is deterministic build output. Run:
 

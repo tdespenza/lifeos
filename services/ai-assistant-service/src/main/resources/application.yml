@@ -76,6 +76,14 @@ ai-assistant:
     max-response-bytes: ${AI_ASSISTANT_PROVIDER_MAX_RESPONSE_BYTES:262144}
 
 assistant:
+  document-evidence-grpc:
+    enabled: ${AI_ASSISTANT_DOCUMENT_EVIDENCE_GRPC_ENABLED:false}
+    port: ${AI_ASSISTANT_DOCUMENT_EVIDENCE_GRPC_PORT:10087}
+    host: ${AI_ASSISTANT_DOCUMENT_EVIDENCE_GRPC_HOST:}
+    certificate-chain: ${AI_ASSISTANT_DOCUMENT_EVIDENCE_GRPC_CERTIFICATE_CHAIN:}
+    private-key: ${AI_ASSISTANT_DOCUMENT_EVIDENCE_GRPC_PRIVATE_KEY:}
+    trust-certificate-collection: ${AI_ASSISTANT_DOCUMENT_EVIDENCE_GRPC_TRUST_CERTIFICATE_COLLECTION:}
+    workload-token: ${AI_ASSISTANT_DOCUMENT_EVIDENCE_GRPC_WORKLOAD_TOKEN:}
   task-goal-tool:
     base-url: ${AI_ASSISTANT_TASK_GOAL_BASE_URL:http://localhost:8082}
     workload-identity: ${AI_ASSISTANT_TASK_GOAL_WORKLOAD_IDENTITY:ai-assistant-service}

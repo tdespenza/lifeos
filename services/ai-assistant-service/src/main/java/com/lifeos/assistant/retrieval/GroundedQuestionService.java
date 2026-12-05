@@ -20,16 +20,32 @@ import com.lifeos.assistant.provider.AssistantProviderTimeoutException;
 import com.lifeos.assistant.safety.AssistantPromptDisposition;
 import com.lifeos.assistant.safety.AssistantPromptSafetyAssessment;
 import com.lifeos.assistant.safety.AssistantPromptSafetyService;
+import java.text.Normalizer;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
 
-/** Retrieves only owner-filtered chunks and asks the configured provider to cite that evidence. */
+/** Answers grounded questions from verified Vault excerpts and handles the separate summary flow. */
 @Service
 public class GroundedQuestionService {
 
+    private static final String INSUFFICIENT =
+            "I could not find enough indexed evidence in your documents to answer that safely.";
+    private static final String EXCERPT_LIMITATION =
+            "Verified excerpts from your documents follow. There may be insufficient evidence to answer the entire question.";
+    private static final Pattern TERM = Pattern.compile("[\\p{L}\\p{M}\\p{N}]+");
+    private static final Set<String> QUERY_FILLER = Set.of(
+            "a", "an", "the", "what", "which", "who", "when", "where", "why", "how", "is", "was", "are", "were",
+            "do", "does", "did", "can", "could", "would", "you", "please", "tell", "me", "my", "about", "of",
+            "in", "to", "for", "and");
+
     private final QdrantVectorStore vectorStore;
+    private final AssistantVaultEvidenceClient vault;
     private final AssistantPromptSafetyService safetyService;
     private final AssistantGenerationService generationService;
     private final AssistantAuditService auditService;
@@ -42,8 +58,10 @@ public class GroundedQuestionService {
             AssistantGenerationService generationService,
             AssistantAuditService auditService,
             AiAssistantProperties properties,
-            AssistantJournalClient profileClient) {
+            AssistantJournalClient profileClient,
+            AssistantVaultEvidenceClient vault) {
         this.vectorStore = vectorStore;
+        this.vault = vault;
         this.safetyService = safetyService;
         this.generationService = generationService;
         this.auditService = auditService;
@@ -51,56 +69,56 @@ public class GroundedQuestionService {
         this.profileClient = profileClient;
     }
 
-    public GroundedAnswer answer(AssistantSubject subject, String query, Integer requestedOutputTokens, int limit) {
+    public GroundedAnswer answer(
+            AssistantSubject subject, String bearer, String query, Integer requestedOutputTokens, int limit) {
         long started = System.nanoTime();
         requireDocumentConsent(subject);
         AssistantPromptSafetyAssessment safety = safetyService.assess(query);
         if (safety.disposition() != AssistantPromptDisposition.SAFE) {
             throw new GroundedAnswerUnavailableException();
         }
-        QdrantVectorStore.SearchResult search = vectorStore.search(subject.accountId(), query, limit);
-        if (!search.available()) {
-            audit(subject, query, safety, List.of(), AssistantAuditOutcome.PROVIDER_FAILED, "NOT_GENERATED", 0, started);
-            throw new GroundedAnswerUnavailableException();
-        }
-        if (search.chunks().isEmpty()) {
-            audit(subject, query, safety, List.of(), AssistantAuditOutcome.ALLOWED, "INSUFFICIENT_EVIDENCE", 0, started);
-            return new GroundedAnswer(
-                    "I could not find enough indexed evidence in your documents to answer that safely.",
-                    List.of(), false, true, "NONE", "NONE", null);
-        }
         int outputTokens = requestedOutputTokens == null ? properties.getMaxOutputTokens() : requestedOutputTokens;
         if (outputTokens < 1 || outputTokens > properties.getMaxOutputTokens()) {
             throw new GroundedAnswerUnavailableException();
         }
-        String context = search.chunks().stream()
-                .map(chunk -> "[source=" + chunk.documentId() + ",chunk=" + chunk.chunkId() + "] " + chunk.snippet())
-                .collect(Collectors.joining("\n"));
-        AssistantProviderResponse response;
+
+        Set<String> substantiveTerms = terms(query);
+        substantiveTerms.removeAll(QUERY_FILLER);
+        var sources = new LinkedHashSet<UUID>();
+        var content = new StringBuilder(EXCERPT_LIMITATION);
         try {
-            response = generationService.generate(new AssistantProviderRequest(
-                    "assistant-grounded-document-answer-v1",
-                    com.lifeos.assistant.conversation.AssistantConversationPurpose.GENERAL,
-                    "Answer only from the evidence below. If it is insufficient, say so. Include source UUIDs.\n"
-                            + "Question: " + safety.providerPrompt() + "\nEvidence:\n" + context,
-                    outputTokens));
-        } catch (AssistantProviderNotConfiguredException exception) {
-            audit(subject, query, safety, sourceIds(search), AssistantAuditOutcome.PROVIDER_NOT_CONFIGURED,
-                    "NOT_GENERATED", 0, started, null);
-            throw exception;
-        } catch (AssistantProviderTimeoutException | AssistantProviderBusyException exception) {
-            audit(subject, query, safety, sourceIds(search), AssistantAuditOutcome.PROVIDER_TIMEOUT,
-                    "NOT_GENERATED", 0, started, null);
-            throw exception;
-        } catch (AssistantProviderFailureException exception) {
-            audit(subject, query, safety, sourceIds(search), AssistantAuditOutcome.PROVIDER_FAILED,
-                    "NOT_GENERATED", 0, started, null);
+            var candidates = vectorStore.search(subject.accountId(), query, limit);
+            for (var excerpt : vault.resolve(bearer, candidates)) {
+                if (substantiveTerms.isEmpty() || !terms(excerpt.getText()).containsAll(substantiveTerms)) {
+                    continue;
+                }
+                UUID documentId = UUID.fromString(excerpt.getSource().getDocumentId());
+                String labeled = "\n\n[Source " + documentId + "]\n" + excerpt.getText();
+                if (content.length() + labeled.length() <= outputTokens * 4) {
+                    content.append(labeled);
+                    sources.add(documentId);
+                }
+            }
+        } catch (GroundedAnswerUnavailableException exception) {
+            audit(subject, query, safety, List.of(), AssistantAuditOutcome.PROVIDER_FAILED,
+                    "NOT_GENERATED", 0, started);
             throw exception;
         }
-        List<UUID> sourceIds = search.chunks().stream().map(QdrantVectorStore.RetrievedChunk::documentId).distinct().toList();
-        audit(subject, query, safety, sourceIds, AssistantAuditOutcome.ALLOWED, "GROUNDED_ANSWER", response.text().length(), started, response.text());
-        return new GroundedAnswer(
-                response.text(), sourceIds, true, false, response.providerId(), response.modelName(), response.confidenceScore());
+        List<UUID> sourceIds = List.copyOf(sources);
+        if (sourceIds.isEmpty()) {
+            audit(subject, query, safety, List.of(), AssistantAuditOutcome.ALLOWED, "INSUFFICIENT_EVIDENCE", 0, started);
+            return new GroundedAnswer(INSUFFICIENT, List.of(), false, true, "NONE", "NONE", null);
+        }
+        String answer = content.toString();
+        audit(subject, query, safety, sourceIds, AssistantAuditOutcome.ALLOWED,
+                "VERIFIED_EXCERPTS", answer.length(), started, answer);
+        return new GroundedAnswer(answer, sourceIds, false, false, "NONE", "NONE", null);
+    }
+
+    private static Set<String> terms(String text) {
+        String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
+        return TERM.matcher(normalized).results().map(result -> result.group())
+                .collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
     public DocumentSummary summarize(AssistantSubject subject, UUID documentId, Integer requestedOutputTokens) {
@@ -214,8 +232,8 @@ public class GroundedQuestionService {
                 properties.getMaxOutputTokens(),
                 contextIds(sourceIds),
                 safety.flags().isEmpty() ? "NONE" : safety.flags().stream().map(Enum::name).sorted().collect(Collectors.joining(",")),
-                summary.equals("GROUNDED_ANSWER") ? generationService.providerId() : "not-invoked",
-                summary.equals("GROUNDED_ANSWER") ? generationService.modelName() : "not-invoked",
+                "not-invoked",
+                "not-invoked",
                 summary,
                 outputForFingerprintOnly,
                 outputCharacters,
@@ -224,10 +242,6 @@ public class GroundedQuestionService {
                 "NOT_REQUESTED",
                 Math.max(0L, (System.nanoTime() - started) / 1_000_000L),
                 correlationId));
-    }
-
-    private static List<UUID> sourceIds(QdrantVectorStore.SearchResult search) {
-        return search.chunks().stream().map(QdrantVectorStore.RetrievedChunk::documentId).distinct().toList();
     }
 
     private static String contextIds(List<UUID> sourceIds) {

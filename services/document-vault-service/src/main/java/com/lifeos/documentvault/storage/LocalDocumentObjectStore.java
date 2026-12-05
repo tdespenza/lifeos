@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.UUID;
+import java.util.concurrent.Semaphore;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -38,6 +39,7 @@ public class LocalDocumentObjectStore implements DocumentObjectStore {
     private static final int PREFIX_SIZE = 16;
     private static final int MAX_SEARCHABLE_BYTES = 65_536;
 
+    private final Semaphore reads = new Semaphore(8);
     private final Clock clock;
     private final DocumentOcrExtractor ocrExtractor;
     private final Path stagingRoot;
@@ -154,6 +156,75 @@ public class LocalDocumentObjectStore implements DocumentObjectStore {
     }
 
     @Override
+    public String readSearchableText(
+            String objectReference, DocumentContentType contentType,
+            long expectedBytes, String expectedSha256, Duration timeout) {
+        if (expectedBytes < 1 || expectedBytes > 50L * 1024 * 1024
+                || timeout.isZero() || timeout.isNegative() || !reads.tryAcquire()) {
+            throw new DocumentObjectStorageException();
+        }
+        Path snapshot = null;
+        long started = System.nanoTime();
+        try {
+            Path source = objectPath(ObjectReference.parse(objectReference));
+            if (!source.equals(source.toRealPath()) || !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS)
+                    || Files.size(source) != expectedBytes) {
+                throw new DocumentObjectStorageException();
+            }
+            ByteArrayOutputStream prefix = contentType.isTextLike() ? new ByteArrayOutputStream() : null;
+            if (prefix == null) {
+                snapshot = Files.createTempFile(stagingRoot, "evidence-", ".part");
+            }
+            verifyAndCopy(source, snapshot, prefix, expectedBytes, expectedSha256, started, timeout);
+            String text = prefix == null
+                    ? DocumentTextExtractor.extractStrict(snapshot, contentType, ocrExtractor)
+                    : sanitizeSearchable(prefix.toByteArray());
+            checkReadTime(started, timeout);
+            return text;
+        } catch (DocumentObjectStorageException exception) {
+            throw exception;
+        } catch (IOException | NoSuchAlgorithmException | RuntimeException exception) {
+            throw new DocumentObjectStorageException(exception);
+        } finally {
+            if (snapshot != null) {
+                deletePathQuietly(snapshot);
+            }
+            reads.release();
+        }
+    }
+
+    private static void verifyAndCopy(
+            Path source, Path snapshot, ByteArrayOutputStream prefix, long expectedBytes, String expectedSha256,
+            long started, Duration timeout) throws IOException, NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (InputStream input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
+                OutputStream out = snapshot == null ? OutputStream.nullOutputStream() : Files.newOutputStream(snapshot)) {
+            byte[] buffer = new byte[BUFFER_SIZE];
+            long remaining = expectedBytes;
+            while (remaining > 0) {
+                checkReadTime(started, timeout);
+                int count = input.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                if (count < 0) {
+                    throw new DocumentObjectStorageException();
+                }
+                remaining -= count;
+                digest.update(buffer, 0, count);
+                appendSearchable(prefix, buffer, count);
+                out.write(buffer, 0, count);
+            }
+            if (input.read() != -1 || !HexFormat.of().formatHex(digest.digest()).equals(expectedSha256)) {
+                throw new DocumentObjectStorageException();
+            }
+        }
+    }
+
+    private static void checkReadTime(long started, Duration timeout) {
+        if (Thread.currentThread().isInterrupted() || System.nanoTime() - started >= timeout.toNanos()) {
+            throw new DocumentObjectStorageException();
+        }
+    }
+
+    @Override
     public void discard(StagedDocumentObject staged) {
         if (staged != null) {
             deletePath(stagingPath(staged.stagingId()));
@@ -255,7 +326,7 @@ public class LocalDocumentObjectStore implements DocumentObjectStore {
             if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
                 throw new DocumentObjectStorageException();
             }
-            return path.toRealPath(LinkOption.NOFOLLOW_LINKS);
+            return path.toRealPath();
         } catch (IOException exception) {
             throw new DocumentObjectStorageException(exception);
         }

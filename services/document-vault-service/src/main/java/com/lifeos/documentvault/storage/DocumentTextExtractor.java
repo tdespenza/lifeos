@@ -50,19 +50,27 @@ final class DocumentTextExtractor {
             return "";
         }
         try {
-            return switch (contentType) {
-                case PDF -> extractPdf(objectPath);
-                case DOCX, PPTX, XLSX -> extractOfficeXml(objectPath, contentType);
-                case PNG, JPEG -> mergeImageFacts(
-                        extractImageMetadata(objectPath, contentType),
-                        ocrExtractor == null ? "" : ocrExtractor.extract(objectPath, contentType));
-                default -> "";
-            };
+            return extractStrict(objectPath, contentType, (path, type) -> {
+                try {
+                    return ocrExtractor == null ? "" : ocrExtractor.extract(path, type);
+                } catch (DocumentObjectStorageException ignored) {
+                    return "";
+                }
+            });
         } catch (IOException | RuntimeException ignored) {
-            // Some PDFs/Office packages require a password or contain malformed objects. Search
-            // remains optional and must never turn a verified upload into a service failure.
+            // Search remains optional on upload.
             return "";
         }
+    }
+
+    static String extractStrict(Path path, DocumentContentType type, DocumentOcrExtractor ocrExtractor)
+            throws IOException {
+        return switch (type) {
+            case PDF -> extractPdf(path);
+            case DOCX, PPTX, XLSX -> extractOfficeXml(path, type);
+            case PNG, JPEG -> mergeImageFacts(extractImageMetadata(path, type), ocrExtractor.extract(path, type));
+            default -> "";
+        };
     }
 
     private static String mergeImageFacts(String metadata, String ocrText) {
@@ -87,13 +95,30 @@ final class DocumentTextExtractor {
             PDFTextStripper stripper = new PDFTextStripper();
             stripper.setStartPage(1);
             stripper.setEndPage(pageCount);
-            return sanitize(stripper.getText(document));
+            StringBuilder text = new StringBuilder();
+            stripper.writeText(document, new java.io.Writer() {
+                @Override
+                public void write(char[] chars, int offset, int length) throws IOException {
+                    if (length > 4 * MAX_TEXT_CHARS - text.length()) {
+                        throw new IOException("PDF text exceeds extraction limit");
+                    }
+                    text.append(chars, offset, length);
+                }
+
+                @Override
+                public void flush() {}
+
+                @Override
+                public void close() {}
+            });
+            return sanitize(text.toString());
         }
     }
 
     /** Returns bounded, non-sensitive image facts without decoding the raster. */
     private static String extractImageMetadata(Path objectPath, DocumentContentType contentType) throws IOException {
-        try (ImageInputStream input = ImageIO.createImageInputStream(Files.newInputStream(objectPath))) {
+        try (InputStream source = Files.newInputStream(objectPath);
+                ImageInputStream input = ImageIO.createImageInputStream(source)) {
             if (input == null) {
                 return "";
             }
@@ -127,18 +152,18 @@ final class DocumentTextExtractor {
             while (entries.hasMoreElements()) {
                 ZipEntry entry = entries.nextElement();
                 if (++entryCount > MAX_OFFICE_ENTRIES) {
-                    return "";
+                    throw new IOException("Office entry count exceeds extraction limit");
                 }
                 if (entry.isDirectory() || !isSafeEntryName(entry.getName())
                         || !isSearchableEntry(entry.getName(), contentType)) {
                     continue;
                 }
                 if (entry.getSize() > MAX_OFFICE_XML_BYTES || entry.getSize() < -1) {
-                    return "";
+                    throw new IOException("Office entry exceeds extraction limit");
                 }
                 byte[] xml = readEntry(zip, entry, MAX_OFFICE_XML_BYTES - bytesRead);
                 if (xml == null) {
-                    return "";
+                    throw new IOException("Office text exceeds extraction limit");
                 }
                 bytesRead += xml.length;
                 appendXmlText(text, xml);

@@ -81,8 +81,8 @@ cover:
   aggregate-only deterministic Finance insights, a consent-gated deterministic Profile journal
   digest, confirmed DRAFT_TASK/DRAFT_GOAL execution through a privacy-minimized confirmation ledger,
   and confirmed non-mutating DRAFT_FINANCIAL_NOTE proposals
-  and the workload-authenticated Task/Goal idempotency boundary, immutable redacted audit facts, and an opt-in owner-filtered Qdrant grounded-question
-  endpoint. OpenAI-compatible generation and Qdrant remain disabled by default until reviewed
+  and the workload-authenticated Task/Goal idempotency boundary, immutable redacted audit facts, and an opt-in grounded-question
+  endpoint with owner/tenant vector filters and Vault-verified extracts. OpenAI-compatible generation and Qdrant remain disabled by default until reviewed
   deployments are configured; encrypted bounded MongoDB conversation history is available only with
   explicit opt-in. New audit rows include a deterministic SHA-256 commitment over redacted metadata
   (migration V3) and a transactional hash-only outbox (V4/V5), with an opt-in leased Kafka relay
@@ -139,9 +139,9 @@ observability stack is a reference path, not an assertion of production monitori
   [ADR-032](../adr/ADR-032-trust-ledger-proof-request-projection.md), and
   [ADR-045](../adr/ADR-045-ai-audit-trust-ledger-projection.md).
 - **Vector grounding:** Document Vault can project bounded extracted chunks to an opt-in Qdrant
-  collection and AI Assistant can query it with owner filtering and explicit insufficient-evidence
-  refusal. The Compose `vector` profile is local-only; durable outbox reconciliation, production
-  embeddings, tenant context propagation, and provider/consent rollout remain open.
+  collection. AI Assistant filters candidates by owner and personal tenant and calls Vault over mTLS.
+  Vault releases current policy-checked excerpts from private storage. Durable reconciliation,
+  production embeddings, and deployed credentials remain open.
 
 `infrastructure/docker-compose/docker-compose.yml` initializes local PostgreSQL databases and
 Redis by default. Its optional `eventing` profile adds Kafka, its optional `vector` profile adds
@@ -159,8 +159,8 @@ production deployment topology.
   until an explicit household tenant selector is authorized; production certificate rollout and
   broader service-mesh migration remain pending.
 - **No complete gRPC service mesh or production mTLS rollout** exists. Task/Goal, Calendar, Finance,
-  and Analytics hosts are opt-in bounded slices; Document retrieval and deployment certificate
-  rotation are still required.
+  Analytics, and Document Vault hosts are opt-in bounded slices. Production certificate
+  provisioning and rotation remain pending.
 - **No production Kafka/notification provider deployment** is claimed. Calendar-to-Notification
   behavior has module/contract coverage; staging broker/provider replay is still required.
 - **No production blockchain network is claimed.** Trust Ledger now has a digest-only, durable
@@ -175,10 +175,9 @@ production deployment topology.
   deployed signaling provider.
 - **No live hosted AI generation or production RAG workflow** is claimed. The assistant exposes a
   bounded audited interaction surface, deterministic recommendations/Finance/journal foundations,
-  opt-in owner-filtered Qdrant retrieval, encrypted MongoDB history, confirmed DRAFT_TASK/DRAFT_GOAL
-  execution, and non-mutating DRAFT_FINANCIAL_NOTE proposals
-  mutation path. It returns safe unavailable/insufficient-evidence results until reviewed provider,
-  embedding, consent, managed history, and vector operations are configured; additional actions and
+  opt-in Vault-verified document retrieval, encrypted MongoDB history, confirmed DRAFT_TASK/DRAFT_GOAL
+  execution, and non-mutating DRAFT_FINANCIAL_NOTE proposals. Grounded questions return verified
+  excerpts or safe insufficient-evidence and unavailable responses. Deployment, embeddings, and
   model-backed quality remain partial.
 - **No complete Angular, JavaFX, or Flutter product workflow** is implemented. All three shells now
   have a bounded password registration/login boundary; Flutter stores its bearer in platform secure

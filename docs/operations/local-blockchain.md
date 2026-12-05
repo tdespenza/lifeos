@@ -78,7 +78,8 @@ parameter logging and exclude signed payloads from diagnostics.
   the signer stays reserved for investigation. An exhausted or requeued request keeps its
   original transaction hash. Do not reset a signed request to `PENDING` or replace its signature
   to advance the queue. Canonical inclusion at the configured depth also releases the signer
-  and scrubs the signed bytes.
+  and scrubs the signed bytes. For a fee-cap rejection, compare the worker's gas price with
+  the Besu RPC transaction fee cap before resuming traffic.
 
 Production operation requires private multi-validator infrastructure, authenticated TLS RPC,
 controlled contract deployment, managed signer custody, backups and staging evidence.

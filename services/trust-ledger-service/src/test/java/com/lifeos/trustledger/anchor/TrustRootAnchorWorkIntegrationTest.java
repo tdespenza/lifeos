@@ -31,7 +31,9 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -45,6 +47,7 @@ import org.web3j.protocol.core.methods.response.EthChainId;
 import org.web3j.protocol.core.methods.response.EthGetCode;
 import org.web3j.protocol.core.methods.response.EthGetTransactionCount;
 import org.web3j.protocol.core.methods.response.EthSendTransaction;
+import org.web3j.utils.Numeric;
 
 @SpringBootTest(properties = "spring.datasource.url="
         + "jdbc:h2:mem:root_anchor_work;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE")
@@ -129,16 +132,16 @@ class TrustRootAnchorWorkIntegrationTest {
         assertThat(work.claim(SIGNER)).isEmpty();
     }
 
-    @Test
-    void definitiveBesuRejectionPersistsFailedForTheOwnerAndTheNextRequestClaimsTheNonce() throws IOException {
+    @ParameterizedTest
+    @CsvSource({"-32003, Intrinsic gas exceeds gas limit", "-32000, Transaction fee cap exceeded"})
+    void definitiveBesuRejectionPersistsFailedForTheOwnerAndTheNextRequestClaimsTheNonce(int code, String message)
+            throws IOException {
         var owner = owner();
         UUID rejected = anchors.requestRoot(owner, ROOT, "rejected").trackingId();
         UUID next = anchors.requestRoot(owner, ROOT, "next").trackingId();
         var rpc = mock(Web3j.class);
         var client = client(rpc, 3);
-        var response = new EthSendTransaction();
-        response.setError(new Response.Error(-32003, "Intrinsic gas exceeds gas limit"));
-        doReturn(reply(response)).when(rpc).ethSendRawTransaction(any());
+        reject(rpc, code, message);
 
         due(rejected);
         poller(client).scan();
@@ -158,6 +161,40 @@ class TrustRootAnchorWorkIntegrationTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"2, 3, 1337", "3, 2, 1337", "2, 2, 1338"})
+    void definitiveRejectionWithUnresolvedNonceRetainsSignerAndSignedBytes(
+            long latestAfterSend, long pendingAfterSend, long chainAfterSend) throws IOException {
+        var owner = owner();
+        UUID rejected = anchors.requestRoot(owner, ROOT, "rejected").trackingId();
+        UUID next = anchors.requestRoot(owner, ROOT, "next").trackingId();
+        var rpc = mock(Web3j.class);
+        var client = client(rpc, 3);
+        reject(rpc, -32000, "Transaction fee cap exceeded");
+        doReturn(reply(nonce(NONCE)), reply(nonce(latestAfterSend)))
+                .when(rpc).ethGetTransactionCount(client.account().address(), DefaultBlockParameterName.LATEST);
+        doReturn(reply(nonce(NONCE)), reply(nonce(pendingAfterSend)))
+                .when(rpc).ethGetTransactionCount(client.account().address(), DefaultBlockParameterName.PENDING);
+        doReturn(reply(chainId(1337)), reply(chainId(chainAfterSend))).when(rpc).ethChainId();
+
+        due(rejected);
+        poller(client).scan();
+
+        var submitted = ArgumentCaptor.forClass(String.class);
+        verify(rpc).ethSendRawTransaction(submitted.capture());
+        var failed = anchors.rootStatus(owner, rejected).orElseThrow();
+        assertThat(failed.state()).isEqualTo(FAILED);
+        assertThat(failed.transactionHash()).isEqualTo(Hash.sha3(submitted.getValue()));
+        assertTerminal(rejected, "TRANSACTION_REJECTED");
+        due(next);
+        assertThat(work.claim(client.account())).isEmpty();
+
+        var retained = db.sql("SELECT signed_bytes FROM trust_root_anchor_transaction WHERE request_id = :id")
+                .param("id", rejected).query((row, number) -> row.getBytes(1)).optional();
+        assertThat(retained).hasValueSatisfying(bytes ->
+                assertThat(bytes).containsExactly(Numeric.hexStringToByteArray(submitted.getValue())));
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void shallowCanonicalReceiptsHaveAnIndependentBoundedConfirmationWindow(boolean expire) throws IOException {
         int depth = 128;
@@ -166,25 +203,11 @@ class TrustRootAnchorWorkIntegrationTest {
         var rpc = mock(Web3j.class);
         var client = client(rpc, depth);
         var worker = poller(client);
-        doAnswer(invocation -> {
-            var response = new EthSendTransaction();
-            response.setResult(Hash.sha3(invocation.getArgument(0, String.class)));
-            return reply(response);
-        }).when(rpc).ethSendRawTransaction(any());
-        due(id);
-        worker.scan();
-
-        var status = anchors.rootStatus(owner, id).orElseThrow();
-        var tx = new Prepared(client.account(), CONTRACT, BigInteger.valueOf(NONCE), null,
-                status.transactionHash(), depth, null);
+        var tx = submit(rpc, client, worker, owner, id, depth);
         var canonical = new Evidence(10, "0x" + "c".repeat(64));
         includedReceipt(rpc, tx, ROOT, canonical, "0x1", canonical.blockHash());
-        var head = new EthBlockNumber();
-        head.setResult("0xa");
-        doReturn(reply(head)).when(rpc).ethBlockNumber();
-        var anchored = new EthCall();
-        anchored.setResult("0x" + "0".repeat(63) + "1");
-        doReturn(reply(anchored)).when(rpc).ethCall(any(), any());
+        var head = tip(rpc, canonical.block());
+        rootAlreadyAnchored(rpc);
 
         db.sql("UPDATE trust_digest_anchor_request SET root_attempts = :attempts WHERE request_id = :id")
                 .param("attempts", MAX_FAILURE_ATTEMPTS - 1).param("id", id).update();
@@ -198,25 +221,57 @@ class TrustRootAnchorWorkIntegrationTest {
         assertThat(db.sql("SELECT root_attempts FROM trust_digest_anchor_request WHERE request_id = :id")
                 .param("id", id).query(Integer.class).single()).isEqualTo(MAX_FAILURE_ATTEMPTS - 1);
 
-        if (expire) {
-            db.sql("""
-                    UPDATE trust_root_anchor_transaction
-                    SET receipt_observed_at = CURRENT_TIMESTAMP - INTERVAL '2' HOUR WHERE request_id = :id
-                    """).param("id", id).update();
-        } else {
-            head.setResult("0x" + Long.toHexString(canonical.block() + depth - 1L));
-        }
+        db.sql("""
+                UPDATE trust_root_anchor_transaction
+                SET receipt_observed_at = CURRENT_TIMESTAMP - CAST(:minutes AS INTEGER) * INTERVAL '1' MINUTE
+                WHERE request_id = :id
+                """).param("minutes", expire ? 61 : 21).param("id", id).update();
+        long confirmationBlock = canonical.block() + depth - 1L;
+        head.setResult(quantity(confirmationBlock - 1));
         due(id);
         worker.scan();
-        var resolved = anchors.rootStatus(owner, id).orElseThrow();
         if (expire) {
-            assertThat(resolved.state()).isEqualTo(INDETERMINATE);
+            assertThat(anchors.rootStatus(owner, id).orElseThrow().state()).isEqualTo(INDETERMINATE);
             assertTerminal(id, "CONFIRMATION_WAIT_EXHAUSTED");
         } else {
-            assertThat(resolved.state()).isEqualTo(CONFIRMED);
-            assertThat(resolved.confirmationDepth()).isEqualTo(depth);
-            assertThat(resolved.blockHash()).isEqualTo(canonical.blockHash());
+            assertThat(anchors.rootStatus(owner, id).orElseThrow().state()).isEqualTo(SUBMITTED);
+            head.setResult(quantity(confirmationBlock));
+            due(id);
+            worker.scan();
+            var confirmed = anchors.rootStatus(owner, id).orElseThrow();
+            assertThat(confirmed.state()).isEqualTo(CONFIRMED);
+            assertThat(confirmed.confirmationDepth()).isEqualTo(depth);
+            assertThat(confirmed.blockHash()).isEqualTo(canonical.blockHash());
         }
+        verify(rpc).ethSendRawTransaction(any());
+    }
+
+    @Test
+    void aMovedReceiptStaysIndeterminateAcrossWorkerScans() throws IOException {
+        int depth = 3;
+        var owner = owner();
+        UUID id = anchors.requestRoot(owner, ROOT, "moved").trackingId();
+        var rpc = mock(Web3j.class);
+        var client = client(rpc, depth);
+        var worker = poller(client);
+        var tx = submit(rpc, client, worker, owner, id, depth);
+        var original = new Evidence(10, "0x" + "c".repeat(64));
+        includedReceipt(rpc, tx, ROOT, original, "0x1", original.blockHash());
+        var head = tip(rpc, original.block());
+        due(id);
+        worker.scan();
+        assertThat(anchors.rootStatus(owner, id).orElseThrow().state()).isEqualTo(SUBMITTED);
+
+        var moved = new Evidence(11, "0x" + "e".repeat(64));
+        includedReceipt(rpc, tx, ROOT, moved, "0x1", moved.blockHash());
+        head.setResult(quantity(moved.block() + depth - 1L));
+        rootAlreadyAnchored(rpc);
+        due(id);
+        worker.scan();
+
+        var status = anchors.rootStatus(owner, id).orElseThrow();
+        assertThat(status.state()).isEqualTo(INDETERMINATE);
+        assertThat(status.transactionHash()).isEqualTo(tx.hash());
         verify(rpc).ethSendRawTransaction(any());
     }
 
@@ -253,13 +308,59 @@ class TrustRootAnchorWorkIntegrationTest {
         return worker.new ChainPoller(client);
     }
 
+    private Prepared submit(Web3j rpc, RootTransactions client, TrustRootAnchorWorker.ChainPoller worker,
+                            TrustSubject owner, UUID id, int depth) throws IOException {
+        doAnswer(invocation -> {
+            var response = new EthSendTransaction();
+            response.setResult(Hash.sha3(invocation.getArgument(0, String.class)));
+            return reply(response);
+        }).when(rpc).ethSendRawTransaction(any());
+        due(id);
+        worker.scan();
+        var status = anchors.rootStatus(owner, id).orElseThrow();
+        assertThat(status.state()).isEqualTo(SUBMITTED);
+        return new Prepared(client.account(), CONTRACT, BigInteger.valueOf(NONCE), null,
+                status.transactionHash(), depth, null);
+    }
+
+    private static void reject(Web3j rpc, int code, String message) throws IOException {
+        var response = new EthSendTransaction();
+        response.setError(new Response.Error(code, message));
+        doReturn(reply(response)).when(rpc).ethSendRawTransaction(any());
+    }
+
+    private static EthBlockNumber tip(Web3j rpc, long block) throws IOException {
+        var head = new EthBlockNumber();
+        head.setResult(quantity(block));
+        doReturn(reply(head)).when(rpc).ethBlockNumber();
+        return head;
+    }
+
+    private static void rootAlreadyAnchored(Web3j rpc) throws IOException {
+        var anchored = new EthCall();
+        anchored.setResult("0x" + "0".repeat(63) + "1");
+        doReturn(reply(anchored)).when(rpc).ethCall(any(), any());
+    }
+
+    private static EthChainId chainId(long value) {
+        var response = new EthChainId();
+        response.setResult(quantity(value));
+        return response;
+    }
+
+    private static EthGetTransactionCount nonce(long value) {
+        var response = new EthGetTransactionCount();
+        response.setResult(quantity(value));
+        return response;
+    }
+
+    private static String quantity(long value) {
+        return Numeric.encodeQuantity(BigInteger.valueOf(value));
+    }
+
     private static RootTransactions client(Web3j rpc, int depth) throws IOException {
-        var chain = new EthChainId();
-        chain.setResult("0x539");
-        doReturn(reply(chain)).when(rpc).ethChainId();
-        var nonce = new EthGetTransactionCount();
-        nonce.setResult("0x" + Long.toHexString(NONCE));
-        doReturn(reply(nonce)).when(rpc).ethGetTransactionCount(any(), any());
+        doReturn(reply(chainId(1337))).when(rpc).ethChainId();
+        doReturn(reply(nonce(NONCE))).when(rpc).ethGetTransactionCount(any(), any());
         var code = new EthGetCode();
         code.setResult("0x60");
         doReturn(reply(code)).when(rpc).ethGetCode(CONTRACT, DefaultBlockParameterName.LATEST);

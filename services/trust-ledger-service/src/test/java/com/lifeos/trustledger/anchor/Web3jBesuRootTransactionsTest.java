@@ -108,6 +108,19 @@ class Web3jBesuRootTransactionsTest {
     }
 
     @Test
+    void disabledBesuTransactionPoolStaysEligibleForReconciliation() throws IOException {
+        var response = new EthSendTransaction();
+        response.setError(new Response.Error(-32002,
+                "Transaction pool not enabled. (Either txpool explicitly disabled, or node not yet in sync)."));
+        doReturn(reply(response)).when(rpc).ethSendRawTransaction("0x010203");
+
+        var result = client.broadcast(tx, true);
+        assertIndeterminate(result, "BROADCAST_UNCERTAIN");
+        assertThat(result.terminal()).isFalse();
+        assertThat(result.nonceDisposition()).isEqualTo(UNRESOLVED);
+    }
+
+    @Test
     void revertedReceiptWaitsForDepthThenFailsAndReleasesTheConsumedNonce() throws IOException {
         includedReceipt(rpc, tx, ROOT, EVIDENCE, "0x0", BLOCK_HASH);
         var tip = new EthBlockNumber();

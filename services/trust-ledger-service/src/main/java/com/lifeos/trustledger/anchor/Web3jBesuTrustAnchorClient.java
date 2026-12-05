@@ -223,8 +223,8 @@ public class Web3jBesuTrustAnchorClient implements TrustAnchorClient, AutoClosea
                 case -32007 -> "Sender account not authorized to send transactions".equals(message);
                 case -32009 -> "Gas price below configured minimum gas price".equals(message)
                         || "Gas price below current base fee".equals(message);
-                case -32000 -> "Wrong chainId".equals(message) || "intrinsic gas too low".equalsIgnoreCase(message)
-                        || "invalid sender".equalsIgnoreCase(message);
+                case -32000 -> "Transaction fee cap exceeded".equals(message) || "Wrong chainId".equals(message)
+                        || "intrinsic gas too low".equalsIgnoreCase(message) || "invalid sender".equalsIgnoreCase(message);
                 default -> false;
             };
         }

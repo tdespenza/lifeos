@@ -88,6 +88,7 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -399,6 +400,13 @@ class GroundedDocumentAnswerIntegrationTest {
                 Arguments.of("When is the Atlas renewal?", "The Atlas renewal is scheduled. The date is Jun 15, 2027.",
                         "The Atlas renewal is scheduled. The date is Jun 15, 2027.", 256),
                 Arguments.of(dateQuestion, "Renewal date: Jun 15, 2027.", "Renewal date: Jun 15, 2027.", 256),
+                Arguments.of("When is the Atlas contract renewal date?",
+                        "The Atlas contract renewal date is confirmed. The new term starts on May 6, 2027.",
+                        "The Atlas contract renewal date is confirmed. The new term starts on May 6, 2027.", 256),
+                Arguments.of("Where is the signed contract?", "Signed contract location: filing cabinet.",
+                        "Signed contract location: filing cabinet.", 256),
+                Arguments.of("What is the contract reference?", "Contract reference: CN-1048.",
+                        "Contract reference: CN-1048.", 256),
                 Arguments.of("Where is the signed contract?", "The signed contract needs review. "
                         + "The signed contract is in the filing cabinet.", "The signed contract is in the filing cabinet.",
                         256),
@@ -408,13 +416,15 @@ class GroundedDocumentAnswerIntegrationTest {
 
     @ParameterizedTest
     @MethodSource("topicMentions")
-    void topicMentionsAreInsufficientEvenWithATinyBudget(String query, String text) throws Exception {
+    void topicMentionsAreInsufficientAtEitherBudget(String query, String text) throws Exception {
         upload(owner, text);
-        search(projected.getFirst());
-        question(query, 8, 8).andExpect(status().isOk())
-                .andExpect(jsonPath("$.sourceDocumentIds").isEmpty())
-                .andExpect(jsonPath("$.evidenceSufficient").value(false))
-                .andExpect(jsonPath("$.degraded").value(true));
+        for (int tokens : List.of(8, 256)) {
+            search(projected.getFirst());
+            question(query, 8, tokens).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.sourceDocumentIds").isEmpty())
+                    .andExpect(jsonPath("$.evidenceSufficient").value(false))
+                    .andExpect(jsonPath("$.degraded").value(true));
+        }
     }
 
     private static Stream<Arguments> topicMentions() {
@@ -473,11 +483,119 @@ class GroundedDocumentAnswerIntegrationTest {
                         .isLessThanOrEqualTo(tokens * 4));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "The Atlas budget is 500 credits below the approved cap for the expansion"
+                    + " after accounting for the estimates that the finance committee approved last quarter.",
+            "The Atlas budget is $500 or $750 depending on headcount across the affected teams"
+                    + " according to the staffing figures that the finance committee approved last quarter."
+    })
+    void neverShortensAQualifiedAmountToItsFirstNumber(String fact) throws Exception {
+        var document = upload(owner, fact);
+        search(projected.getFirst());
+        question(QUESTION, 8, 64).andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.code").value("GROUNDED_ANSWER_BUDGET_TOO_SMALL"))
+                .andExpect(content().string(not(containsString(document.id().toString()))));
+
+        search(projected.getFirst());
+        question(QUESTION, 8, 256).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString("[Source " + document.id() + "]\n" + fact)));
+    }
+
+    @Test
+    void acceptsAnAmountAtActualEofButDiscardsTheSameTextAtAnExtractionCutoff() throws Exception {
+        String fact = "The Atlas budget is $500";
+        String prefix = "X".repeat(65_536 - fact.length() - 2) + ". " + fact;
+        var complete = upload(owner, prefix);
+        var completeChunk = projected.getLast();
+        assertThat(completeChunk.getDocumentId()).isEqualTo(complete.id().toString());
+        var truncated = upload(owner, prefix + "0.");
+        var truncatedChunk = projected.getLast();
+        assertThat(truncatedChunk.getDocumentId()).isEqualTo(truncated.id().toString());
+
+        search(truncatedChunk);
+        question(QUESTION).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds").isEmpty())
+                .andExpect(jsonPath("$.degraded").value(true));
+
+        search(completeChunk);
+        question(QUESTION).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(complete.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString(fact)));
+    }
+
+    @Test
+    void keepsTheReferringSentenceWithItsTopicAcrossAdjacentCoordinates() throws Exception {
+        String anchor = "The Atlas renewal is scheduled.";
+        String continuation = "The date is Jun 15, 2027.";
+        String prefix = "X".repeat(1600 - anchor.length() - 3) + ". " + anchor + " ";
+        var document = upload(owner, prefix + continuation);
+        assertThat(projected).hasSize(2);
+        search(projected.getFirst(), projected.getLast());
+
+        question("When is the Atlas renewal?").andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString(anchor + " " + continuation)));
+    }
+
+    @Test
+    void keepsAQualifierBeforeTheOnlyRequestedChunk() throws Exception {
+        String qualifier = "Do not assume ";
+        upload(owner, "X".repeat(1600 - qualifier.length() - 2) + ". " + qualifier + "the Atlas budget is $500.");
+        assertThat(projected).hasSize(2);
+        search(1, projected.getLast());
+
+        question(QUESTION, 1).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds").isEmpty())
+                .andExpect(jsonPath("$.evidenceSufficient").value(false))
+                .andExpect(jsonPath("$.degraded").value(true));
+    }
+
+    @Test
+    void deduplicatesTheSamePassageBeforeChargingTheResponseBudget() throws Exception {
+        String fact = "The Atlas budget is 500 credits.";
+        String prefix = "X".repeat(1600 - "The Atlas budget is 5".length() - 2) + ". ";
+        var first = upload(owner, prefix + fact);
+        var firstChunk = projected.getFirst();
+        var overlappingChunk = projected.getLast();
+        assertThat(projected).hasSize(2);
+        String ledger = "Atlas ledger budget: 500 credits.";
+        var second = upload(owner, ledger);
+        search(firstChunk, overlappingChunk, projected.getLast());
+
+        question(QUESTION, 8, 80).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds.length()").value(2))
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(first.id().toString()))
+                .andExpect(jsonPath("$.sourceDocumentIds[1]").value(second.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString(ledger)))
+                .andExpect(result -> {
+                    String answer = JsonMapper.builder().build().readTree(result.getResponse().getContentAsString())
+                            .path("content").asText();
+                    assertThat(answer.indexOf(fact)).isEqualTo(answer.lastIndexOf(fact));
+                    assertThat(answer).hasSizeLessThanOrEqualTo(80 * 4);
+                });
+    }
+
+    @Test
+    void retainsDistinctPassagesFromTheSameSource() throws Exception {
+        String ledger = "Atlas ledger budget: 500 credits.";
+        var document = upload(owner, TEXT + " " + "X".repeat(1600) + ". " + ledger);
+        search(projected.getFirst(), projected.getLast());
+
+        question(QUESTION, 8, 256).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds.length()").value(1))
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString(TEXT)))
+                .andExpect(jsonPath("$.content").value(containsString(ledger)));
+    }
+
     @Test
     void returnsRankedEvidenceThatFitsTheSourceReadBudget() throws Exception {
         byte[] healthy = new byte[9 * 1024 * 1024];
         Arrays.fill(healthy, (byte) ' ');
-        byte[] fact = TEXT.getBytes(StandardCharsets.UTF_8);
+        // The next sentence verifies the fact's boundary inside the bounded text projection.
+        byte[] fact = (TEXT + " Attachment follows.").getBytes(StandardCharsets.UTF_8);
         System.arraycopy(fact, 0, healthy, 0, fact.length);
         UUID[] expected = new UUID[7];
         for (int i = 0; i < 8; i++) {

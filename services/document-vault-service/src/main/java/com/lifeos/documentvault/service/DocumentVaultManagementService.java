@@ -196,7 +196,7 @@ public class DocumentVaultManagementService {
             throw exception;
         }
         refreshProjection(subject, documentId,
-                document -> sourceText.read(document, Duration.ofSeconds(5)));
+                document -> sourceText.read(document, Duration.ofSeconds(5)).text());
         auditService.record(
                 DocumentVaultAuditEventType.DOCUMENT_METADATA_UPDATED,
                 subject.accountId(),

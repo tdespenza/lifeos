@@ -57,48 +57,46 @@ final class DocumentTextExtractor {
                 } catch (DocumentObjectStorageException ignored) {
                     return "";
                 }
-            });
+            }).text();
         } catch (IOException | RuntimeException ignored) {
             // Search remains optional on upload.
             return "";
         }
     }
 
-    static String extractStrict(Path path, DocumentContentType type, DocumentOcrExtractor ocrExtractor)
+    static SearchableDocumentText extractStrict(Path path, DocumentContentType type, DocumentOcrExtractor ocrExtractor)
             throws IOException {
         return switch (type) {
             case PDF -> extractPdf(path);
             case DOCX, PPTX, XLSX -> extractOfficeXml(path, type);
             case PNG, JPEG -> mergeImageFacts(extractImageMetadata(path, type), ocrExtractor.extract(path, type));
-            default -> "";
+            default -> new SearchableDocumentText("", false);
         };
     }
 
-    private static String mergeImageFacts(String metadata, String ocrText) {
+    private static SearchableDocumentText mergeImageFacts(String metadata, String ocrText) {
         if (metadata == null || metadata.isBlank()) {
-            return sanitize(ocrText);
+            return sanitize(ocrText, false);
         }
         if (ocrText == null || ocrText.isBlank()) {
-            return metadata;
+            return new SearchableDocumentText(metadata, false);
         }
-        return sanitize(metadata + " " + ocrText);
+        return sanitize(metadata + " " + ocrText, false);
     }
 
-    private static String extractPdf(Path objectPath) throws IOException {
+    private static SearchableDocumentText extractPdf(Path objectPath) throws IOException {
         try (PDDocument document = Loader.loadPDF(objectPath.toFile())) {
-            if (document.isEncrypted()) {
-                return "";
+            if (document.isEncrypted() || document.getNumberOfPages() == 0) {
+                return new SearchableDocumentText("", false);
             }
             int pageCount = Math.min(document.getNumberOfPages(), MAX_PDF_PAGES);
-            if (pageCount == 0) {
-                return "";
-            }
             PDFTextStripper stripper = new PDFTextStripper();
             stripper.setStartPage(1);
             stripper.setEndPage(pageCount);
             var prefix = new NormalizedPdfPrefix();
             stripper.writeText(document, prefix);
-            return prefix.text.toString().stripTrailing();
+            return new SearchableDocumentText(prefix.text.toString().stripTrailing(),
+                    prefix.truncated || pageCount < document.getNumberOfPages());
         }
     }
 
@@ -107,10 +105,11 @@ final class DocumentTextExtractor {
 
         private final StringBuilder text = new StringBuilder();
         private boolean pendingSpace;
+        private boolean truncated;
 
         @Override
         public void write(char[] chars, int offset, int length) {
-            for (int index = offset; index < offset + length && text.length() < MAX_TEXT_CHARS; index++) {
+            for (int index = offset; index < offset + length && !truncated; index++) {
                 char character = chars[index];
                 if (character <= ' ' || character == 0x7f) {
                     pendingSpace = !text.isEmpty();
@@ -119,11 +118,13 @@ final class DocumentTextExtractor {
                 if (text.isEmpty() && Character.isWhitespace(character)) {
                     continue;
                 }
-                if (pendingSpace) {
+                if (pendingSpace && text.length() < MAX_TEXT_CHARS) {
                     text.append(' ');
                     pendingSpace = false;
                 }
-                if (text.length() < MAX_TEXT_CHARS) {
+                if (text.length() == MAX_TEXT_CHARS) {
+                    truncated = true;
+                } else {
                     text.append(character);
                 }
             }
@@ -164,8 +165,9 @@ final class DocumentTextExtractor {
         }
     }
 
-    private static String extractOfficeXml(Path objectPath, DocumentContentType contentType) throws IOException {
+    private static SearchableDocumentText extractOfficeXml(Path objectPath, DocumentContentType contentType) throws IOException {
         StringBuilder text = new StringBuilder();
+        boolean truncated = false;
         try (ZipFile zip = new ZipFile(objectPath.toFile())) {
             Enumeration<? extends ZipEntry> entries = zip.entries();
             int entryCount = 0;
@@ -187,13 +189,14 @@ final class DocumentTextExtractor {
                     throw new IOException("Office text exceeds extraction limit");
                 }
                 bytesRead += xml.length;
-                appendXmlText(text, xml);
-                if (text.length() >= MAX_TEXT_CHARS) {
+                truncated = appendXmlText(text, xml);
+                if (truncated || text.length() >= MAX_TEXT_CHARS) {
+                    truncated |= entries.hasMoreElements();
                     break;
                 }
             }
         }
-        return sanitize(text.toString());
+        return sanitize(text.toString(), truncated);
     }
 
     private static boolean isSearchableEntry(String name, DocumentContentType contentType) {
@@ -239,11 +242,12 @@ final class DocumentTextExtractor {
         }
     }
 
-    private static void appendXmlText(StringBuilder target, byte[] xml) throws IOException {
+    private static boolean appendXmlText(StringBuilder target, byte[] xml) throws IOException {
         XMLInputFactory factory = XMLInputFactory.newFactory();
         factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
         factory.setProperty("javax.xml.stream.isSupportingExternalEntities", false);
         XMLStreamReader reader = null;
+        boolean truncated = false;
         try {
             reader = factory.createXMLStreamReader(new ByteArrayInputStream(xml), StandardCharsets.UTF_8.name());
             while (reader.hasNext()) {
@@ -252,9 +256,12 @@ final class DocumentTextExtractor {
                         || event == XMLStreamConstants.SPACE) {
                     if (target.length() < MAX_TEXT_CHARS) {
                         target.append(reader.getText()).append(' ');
+                    } else {
+                        truncated = true;
                     }
                 }
             }
+            return truncated;
         } catch (XMLStreamException exception) {
             throw new IOException("Office XML is malformed", exception);
         } finally {
@@ -268,16 +275,17 @@ final class DocumentTextExtractor {
         }
     }
 
-    private static String sanitize(String text) {
+    private static SearchableDocumentText sanitize(String text, boolean truncated) {
         if (text == null || text.isBlank()) {
-            return "";
+            return new SearchableDocumentText("", truncated);
         }
         String normalized = text
                 .replaceAll("[\\p{Cntrl}&&[^\\r\\n\\t]]", " ")
                 .replaceAll("\\s+", " ")
                 .strip();
-        return normalized.length() <= MAX_TEXT_CHARS
-                ? normalized
-                : normalized.substring(0, MAX_TEXT_CHARS).strip();
+        if (normalized.length() > MAX_TEXT_CHARS) {
+            return new SearchableDocumentText(normalized.substring(0, MAX_TEXT_CHARS).strip(), true);
+        }
+        return new SearchableDocumentText(normalized, truncated);
     }
 }

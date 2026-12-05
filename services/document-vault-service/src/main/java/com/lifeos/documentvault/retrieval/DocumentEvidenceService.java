@@ -83,7 +83,7 @@ public class DocumentEvidenceService {
                 continue;
             }
             remainingBytes -= document.getContentLength();
-            String text = sourceText.read(document, checkTime(deadline));
+            var text = sourceText.read(document, checkTime(deadline));
             Map<String, String> reconstructed = new HashMap<>();
             var requestedChunks = new HashSet<UUID>();
             for (var candidate : entry.getValue()) {

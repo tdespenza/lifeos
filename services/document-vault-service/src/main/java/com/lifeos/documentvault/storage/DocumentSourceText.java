@@ -17,11 +17,11 @@ public class DocumentSourceText {
         this.observations = observations;
     }
 
-    public String read(VaultDocument document, Duration timeout) {
+    public SearchableDocumentText read(VaultDocument document, Duration timeout) {
         var observation = Observation.start("lifeos.document_vault.source_storage", observations);
         String outcome = "unavailable";
         try (var scope = observation.openScope()) {
-            String text = objects.readSearchableText(
+            var text = objects.readSearchableText(
                     document.getObjectReference(), DocumentContentType.requireAllowed(document.getContentType()),
                     document.getContentLength(), document.getChecksumSha256(), timeout);
             outcome = "success";

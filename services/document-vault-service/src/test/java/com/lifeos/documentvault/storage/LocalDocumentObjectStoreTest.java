@@ -102,7 +102,7 @@ class LocalDocumentObjectStoreTest {
 
     private static String read(LocalDocumentObjectStore store, StoredDocumentObject stored, StagedDocumentObject staged) {
         return store.readSearchableText(stored.objectReference(), staged.contentType(),
-                staged.contentLength(), staged.checksumSha256(), Duration.ofSeconds(2));
+                staged.contentLength(), staged.checksumSha256(), Duration.ofSeconds(2)).text();
     }
 
     @Test
@@ -177,8 +177,10 @@ class LocalDocumentObjectStoreTest {
 
         assertThat(staged.searchableText()).hasSize(DocumentTextExtractor.MAX_TEXT_CHARS)
                 .startsWith("The renewal date is June 15, 2027. abcdefghij");
-        assertThat(store.readSearchableText(stored.objectReference(), staged.contentType(),
-                staged.contentLength(), staged.checksumSha256(), Duration.ofSeconds(5))).isEqualTo(staged.searchableText());
+        var projection = store.readSearchableText(stored.objectReference(), staged.contentType(),
+                staged.contentLength(), staged.checksumSha256(), Duration.ofSeconds(5));
+        assertThat(projection.text()).isEqualTo(staged.searchableText());
+        assertThat(projection.truncated()).isTrue();
     }
 
     @Test

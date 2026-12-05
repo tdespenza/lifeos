@@ -20,8 +20,10 @@ import com.lifeos.assistant.provider.AssistantProviderTimeoutException;
 import com.lifeos.assistant.safety.AssistantPromptDisposition;
 import com.lifeos.assistant.safety.AssistantPromptSafetyAssessment;
 import com.lifeos.assistant.safety.AssistantPromptSafetyService;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
@@ -74,7 +76,7 @@ public class GroundedQuestionService {
         }
 
         var question = new GroundedExcerptSelection(query);
-        var sources = new LinkedHashSet<UUID>();
+        var cited = new LinkedHashMap<UUID, Set<String>>();
         var content = new StringBuilder(EXCERPT_LIMITATION);
         boolean supported = false;
         try {
@@ -82,11 +84,12 @@ public class GroundedQuestionService {
             for (var excerpt : vault.resolve(bearer, candidates)) {
                 UUID documentId = UUID.fromString(excerpt.getSource().getDocumentId());
                 String label = "\n\n[Source " + documentId + "]\n";
-                var selection = question.select(excerpt.getText(), outputTokens * 4 - content.length() - label.length());
+                var selection = question.select(excerpt.getText(), outputTokens * 4 - content.length() - label.length(),
+                        cited.getOrDefault(documentId, Set.of()));
                 supported |= selection.supported();
                 if (selection.passage() != null) {
                     content.append(label).append(selection.passage());
-                    sources.add(documentId);
+                    cited.computeIfAbsent(documentId, ignored -> new HashSet<>()).add(selection.original());
                 }
             }
         } catch (GroundedAnswerUnavailableException exception) {
@@ -94,7 +97,7 @@ public class GroundedQuestionService {
                     "NOT_GENERATED", 0, started);
             throw exception;
         }
-        List<UUID> sourceIds = List.copyOf(sources);
+        List<UUID> sourceIds = List.copyOf(cited.keySet());
         if (sourceIds.isEmpty()) {
             if (supported) {
                 audit(subject, query, safety, List.of(), AssistantAuditOutcome.OUTPUT_LIMIT_REJECTED,

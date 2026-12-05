@@ -342,7 +342,6 @@ export class DashboardComponent {
   workspaceData?: WorkspaceData;
   workspaceLoading = false;
   workspaceError?: string;
-  actionBusy = false;
   actionMessage?: string;
   taskTitle = '';
   eventTitle = '';
@@ -352,6 +351,7 @@ export class DashboardComponent {
   transactionCategory = '';
   assistantQuestion = '';
   private assistantBudgetRetryQuery?: string;
+  private pendingAction?: object;
   sessionId = '';
   artifactVersion = 0;
   actionItem = '';
@@ -362,6 +362,10 @@ export class DashboardComponent {
 
   get authenticated(): boolean {
     return this.session !== undefined;
+  }
+
+  get actionBusy(): boolean {
+    return this.pendingAction !== undefined;
   }
 
   get canRetryAssistantWithDefaultBudget(): boolean {
@@ -514,7 +518,7 @@ export class DashboardComponent {
     this.workspaceData = undefined;
     this.workspaceError = undefined;
     this.workspaceLoading = false;
-    this.actionBusy = false;
+    this.pendingAction = undefined;
     this.actionMessage = undefined;
     this.taskTitle = '';
     this.eventTitle = '';
@@ -626,8 +630,7 @@ export class DashboardComponent {
       title: this.taskTitle.trim(),
       priority: 3,
       dueAt: null,
-    }, 'Task created.');
-    this.taskTitle = '';
+    }, 'Task created.', () => { this.taskTitle = ''; });
   }
 
   async createCalendarEvent(): Promise<void> {
@@ -640,10 +643,11 @@ export class DashboardComponent {
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
       recurrence: null,
       reminders: [],
-    }, 'Calendar event created.');
-    this.eventTitle = '';
-    this.eventStart = '';
-    this.eventEnd = '';
+    }, 'Calendar event created.', () => {
+      this.eventTitle = '';
+      this.eventStart = '';
+      this.eventEnd = '';
+    });
   }
 
   async createTransaction(): Promise<void> {
@@ -655,78 +659,93 @@ export class DashboardComponent {
       occurredOn: new Date().toISOString().slice(0, 10),
       merchant: null,
       category: this.transactionCategory.trim(),
-    }, 'Expense recorded.');
-    this.transactionAmount = undefined;
-    this.transactionCategory = '';
+    }, 'Expense recorded.', () => {
+      this.transactionAmount = undefined;
+      this.transactionCategory = '';
+    });
   }
 
   async askAssistant(useServiceBudget = false): Promise<void> {
-    const session = this.session;
     const query = this.assistantQuestion.trim();
-    if (!session || !query || this.actionBusy) return;
-    this.actionBusy = true;
-    this.actionMessage = undefined;
-    this.assistantBudgetRetryQuery = undefined;
-    try {
-      const result = await this.postJson('/api/v1/assistant/grounded-questions', {
-        query,
-        maxSources: 4,
-        ...(useServiceBudget ? {} : { maxOutputTokens: 256 }),
-      });
-      if (this.session !== session) return;
-      const answer = this.isRecord(result) && typeof result['content'] === 'string'
-        ? result['content']
-        : 'The assistant returned a bounded response.';
-      this.actionMessage = answer;
-    } catch (error) {
-      if (this.session !== session) return;
-      if (error instanceof ActionRequestError && error.status === 422 && error.code === 'GROUNDED_ANSWER_BUDGET_TOO_SMALL') {
-        this.actionMessage = error.message;
-        if (!useServiceBudget) this.assistantBudgetRetryQuery = query;
-      } else {
-        this.actionMessage = 'The assistant is temporarily unavailable. Try again.';
+    if (!query || (useServiceBudget && !this.canRetryAssistantWithDefaultBudget)) return;
+    await this.runAction(async (isCurrent) => {
+      this.assistantBudgetRetryQuery = undefined;
+      try {
+        const result = await this.postJson('/api/v1/assistant/grounded-questions', {
+          query,
+          maxSources: 4,
+          ...(useServiceBudget ? {} : { maxOutputTokens: 256 }),
+        });
+        if (!isCurrent()) return;
+        this.actionMessage = this.isRecord(result) && typeof result['content'] === 'string'
+          ? result['content']
+          : 'The assistant returned a bounded response.';
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (error instanceof ActionRequestError && error.status === 422 && error.code === 'GROUNDED_ANSWER_BUDGET_TOO_SMALL') {
+          this.actionMessage = error.message;
+          if (!useServiceBudget) this.assistantBudgetRetryQuery = query;
+        } else {
+          this.actionMessage = 'The assistant is temporarily unavailable. Try again.';
+        }
       }
-    } finally {
-      if (this.session === session) this.actionBusy = false;
-    }
+    });
   }
 
   async confirmSessionAction(): Promise<void> {
     const sessionId = this.sessionId.trim();
     const actionItem = this.actionItem.trim();
     if (!sessionId || !actionItem || !Number.isInteger(this.artifactVersion) || this.artifactVersion < 0) return;
-    this.actionBusy = true;
-    this.actionMessage = undefined;
-    try {
-      await this.postJson(`/api/v1/media/sessions/${encodeURIComponent(sessionId)}/post-session/tasks`, {
-        actionItem,
-        priority: 3,
-        dueAt: null,
-      }, {
-        'Idempotency-Key': crypto.randomUUID(),
-        'If-Match': `"${this.artifactVersion}"`,
-      });
-      this.actionMessage = 'Follow-up task created.';
-      this.actionItem = '';
-      await this.loadWorkspaceData();
-    } catch {
-      this.actionMessage = 'The action item could not be confirmed. Check the session and artifact version, then try again.';
-    } finally {
-      this.actionBusy = false;
-    }
+    await this.runAction(async (isCurrent) => {
+      try {
+        await this.postJson(`/api/v1/media/sessions/${encodeURIComponent(sessionId)}/post-session/tasks`, {
+          actionItem,
+          priority: 3,
+          dueAt: null,
+        }, {
+          'Idempotency-Key': crypto.randomUUID(),
+          'If-Match': `"${this.artifactVersion}"`,
+        });
+        if (!isCurrent()) return;
+        this.actionMessage = 'Follow-up task created.';
+        this.actionItem = '';
+        await this.loadWorkspaceData();
+      } catch {
+        if (isCurrent()) {
+          this.actionMessage = 'The action item could not be confirmed. Check the session and artifact version, then try again.';
+        }
+      }
+    });
   }
 
-  private async performAction(path: string, body: Record<string, unknown>, successMessage: string): Promise<void> {
-    this.actionBusy = true;
+  private async performAction(
+    path: string, body: Record<string, unknown>, successMessage: string, clearForm: () => void,
+  ): Promise<void> {
+    await this.runAction(async (isCurrent) => {
+      try {
+        await this.postJson(path, body, { 'Idempotency-Key': crypto.randomUUID() });
+        if (!isCurrent()) return;
+        this.actionMessage = successMessage;
+        await this.loadWorkspaceData();
+      } catch {
+        if (isCurrent()) this.actionMessage = 'That action could not be completed. No partial private state was shown.';
+      } finally {
+        if (isCurrent()) clearForm();
+      }
+    });
+  }
+
+  private async runAction(perform: (isCurrent: () => boolean) => Promise<void>): Promise<void> {
+    const session = this.session;
+    if (!session || this.pendingAction) return;
+    const action = {};
+    const isCurrent = () => this.session === session && this.pendingAction === action;
+    this.pendingAction = action;
     this.actionMessage = undefined;
     try {
-      await this.postJson(path, body, { 'Idempotency-Key': crypto.randomUUID() });
-      this.actionMessage = successMessage;
-      await this.loadWorkspaceData();
-    } catch {
-      this.actionMessage = 'That action could not be completed. No partial private state was shown.';
+      await perform(isCurrent);
     } finally {
-      this.actionBusy = false;
+      if (isCurrent()) this.pendingAction = undefined;
     }
   }
 

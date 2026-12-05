@@ -156,7 +156,7 @@ public class LocalDocumentObjectStore implements DocumentObjectStore {
     }
 
     @Override
-    public String readSearchableText(
+    public SearchableDocumentText readSearchableText(
             String objectReference, DocumentContentType contentType,
             long expectedBytes, String expectedSha256, Duration timeout) {
         if (expectedBytes < 1 || expectedBytes > 50L * 1024 * 1024
@@ -176,9 +176,9 @@ public class LocalDocumentObjectStore implements DocumentObjectStore {
                 snapshot = Files.createTempFile(stagingRoot, "evidence-", ".part");
             }
             verifyAndCopy(source, snapshot, prefix, expectedBytes, expectedSha256, started, timeout);
-            String text = prefix == null
+            var text = prefix == null
                     ? DocumentTextExtractor.extractStrict(snapshot, contentType, ocrExtractor)
-                    : sanitizeSearchable(prefix.toByteArray());
+                    : new SearchableDocumentText(sanitizeSearchable(prefix.toByteArray()), expectedBytes > prefix.size());
             checkReadTime(started, timeout);
             return text;
         } catch (DocumentObjectStorageException exception) {

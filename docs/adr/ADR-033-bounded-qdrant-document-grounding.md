@@ -33,10 +33,12 @@ workload token, and the original end-user bearer in transport metadata. Request 
 correlation only. Vault revalidates the bearer through Identity, loads candidates in an owner/tenant
 scope, and applies Identity's `document:read` policy. It verifies the length and digest of the
 private object before using the same text extraction and chunking logic used by the projection.
-Vault can extend a requested chunk to sentence boundaries in the same verified source so a split
-word or amount stays intact. If that would exceed 4,096 UTF-16 code units, Vault keeps only
-complete sentences inside that chunk. Unknown chunks, stale versions, missing rows, and denied
-documents produce no excerpt.
+Vault can extend a requested chunk to sentence boundaries and carry one preceding sentence within
+the 4,096 UTF-16-code-unit limit. If the reconstructed sentences exceed the limit, Vault keeps
+complete sentences inside the chunk. The extractor reports a cutoff separately from source
+completion. Vault discards the last sentence of a truncated projection because its full scope
+cannot be verified. Unknown chunks, stale versions, missing rows, and denied documents produce no
+excerpt.
 
 Vault rechecks policy on contributing documents and performs a final fresh owner/tenant/version
 lookup before it builds the response. That is the evidence release check. The policy decision and
@@ -48,10 +50,11 @@ eligibility change at the authority before reporting success, even if physical c
 The assistant labels each excerpt with its source document ID. A bounded English matcher checks
 for an explicit value attached to the question's normalized topics. It recognizes direct dates,
 locations, amounts with units, and labeled fields. A date in the next sentence can qualify when
-that sentence refers to the topic statement. The same match determines where a quote can end if
-the full passage is too long. A quote retains the complete matched value and uses an ellipsis
-where trailing text was omitted. The request-wide budget includes every source label and the
-limitation notice. The matcher and deterministic hash embedding can miss relevant evidence.
+that sentence refers to the topic statement. Quotes keep complete supporting passages, including
+comparisons or alternatives. A detached reference note after a date can be omitted with an
+ellipsis. Identical passages from the same document count once. The request-wide budget includes
+every source label and the limitation notice. The matcher and deterministic hash embedding can
+miss relevant evidence.
 The assistant leaves `evidenceSufficient=false`. Missing evidence returns an insufficient-evidence
 `200`. Verified passages that cannot fit with their attribution and limitation notice produce a
 budget-specific `422`. Unavailable vector search, Identity, Vault, or source storage returns the

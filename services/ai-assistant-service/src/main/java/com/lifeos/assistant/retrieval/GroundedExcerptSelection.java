@@ -33,7 +33,10 @@ final class GroundedExcerptSelection {
     private static final String SUBJECT = "^[^:,.!?;]+?";
     private static final Pattern DATE_ANCHOR = pattern(
             "(?:\\bis\\s+(?:set|confirmed|scheduled|recorded|documented|fixed)(?:[.!])?$)");
-    private static final Pattern DATE_CONTINUATION = pattern("^(?:it|the date)\\s+is\\s+" + DATE_VALUE);
+    private static final Pattern DATE_CONTINUATION = pattern("^(?:it is|the date is|"
+            + "(?<renewal>the (?:new|renewal|renewed) term (?:starts|begins) on))\\s+" + DATE_VALUE);
+    private static final Pattern DATE_REFERENCE_NOTE = pattern(
+            "^\\h+(?:see|refer to|archived correspondence|archived records)\\b");
     private static final Pattern CLAUSE_JOIN = pattern("\\b(?:and|but|or|while|although)\\b");
     private static final Pattern QUALIFIER = pattern(
             "\\b(?:not|never|unconfirmed|unknown|tentative|proposed|estimated|subject to change|"
@@ -42,7 +45,7 @@ final class GroundedExcerptSelection {
     private enum Fact {
         DATE(FIELD + "|\\s+(?:is(?: (?:due|set|scheduled) (?:for|on))?|falls on"
                 + "|(?:will renew|renews|renewed) on)\\s+", DATE_VALUE),
-        LOCATION("\\s+(?:(?:is|are|was|were)(?: (?:located|stored|kept))?|can be found)"
+        LOCATION("\\s+location" + FIELD + "|\\s+(?:(?:is|are|was|were)(?: (?:located|stored|kept))?|can be found)"
                 + "\\s+(?:in|at|on|inside|under|beside|near)\\s+", "[^.!?;]+"),
         AMOUNT(FIELD + "|\\s+(?:(?:is|was)(?: set at)?|totals|amounts to)\\s+", QUANTITY),
         FIELD_VALUE(FIELD, "[^.!?;]+");
@@ -75,9 +78,9 @@ final class GroundedExcerptSelection {
         }
     }
 
-    Selection select(String text, int maxCharacters) {
+    Selection select(String text, int maxCharacters, Set<String> cited) {
         if (topics.isEmpty()) {
-            return new Selection(null, false);
+            return new Selection(null, null, false);
         }
         var sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
         sentences.setText(text);
@@ -93,26 +96,26 @@ final class GroundedExcerptSelection {
             int factEnd = supportingEnd(sentence);
             if (factEnd < 0 && anchorStart >= 0 && !QUALIFIER.matcher(sentence).find()) {
                 var continuation = DATE_CONTINUATION.matcher(sentence);
-                if (continuation.find()) {
+                if (continuation.find() && (continuation.group("renewal") == null || topics.contains("renew"))) {
                     passage = text.substring(anchorStart, sentenceStart + sentence.length());
                     factEnd = sentenceStart - anchorStart + continuation.end();
                 }
             }
-            if (factEnd >= 0) {
+            if (factEnd >= 0 && !cited.contains(passage)) {
                 supported = true;
                 if (passage.length() <= maxCharacters) {
-                    return new Selection(passage, true);
+                    return new Selection(passage, passage, true);
                 }
-                // The same match determines the shortest quotation. It includes the complete value.
-                String required = passage.substring(0, factEnd).stripTrailing() + "…";
-                if (required.length() <= maxCharacters) {
-                    return new Selection(required, true);
+                // A detached reference note can be omitted. A value match alone does not bound its assertion.
+                if (fact == Fact.DATE && factEnd < maxCharacters
+                        && DATE_REFERENCE_NOTE.matcher(passage).region(factEnd, passage.length()).lookingAt()) {
+                    return new Selection(passage.substring(0, factEnd) + "…", passage, true);
                 }
             }
             anchorStart = fact == Fact.DATE && factEnd < 0 && DATE_ANCHOR.matcher(sentence).find()
                     && isTopicClause(sentence) && !QUALIFIER.matcher(sentence).find() ? sentenceStart : -1;
         }
-        return new Selection(null, supported);
+        return new Selection(null, null, supported);
     }
 
     private int supportingEnd(String sentence) {
@@ -131,7 +134,7 @@ final class GroundedExcerptSelection {
         return !CLAUSE_JOIN.matcher(anchor).find() && terms(normalize(anchor)).containsAll(topics);
     }
 
-    record Selection(String passage, boolean supported) {}
+    record Selection(String passage, String original, boolean supported) {}
 
     private static Pattern pattern(String regex) {
         return Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);

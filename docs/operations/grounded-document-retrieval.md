@@ -64,5 +64,5 @@ the source ID in the assistant HTTP response. It uses H2, the local object store
 and controlled Identity/Qdrant adapters. There are 10 warmup requests and 30 measured requests.
 The Gradle JUnit XML captures
 candidate count, source bytes, p50 and p95. A JDK 25 macOS arm64 run on 2026-12-05 measured
-8.21 ms p50 and 10.64 ms p95 across the 30 samples. This measures bounded application work.
+6.47 ms p50 and 8.70 ms p95 across the 30 samples. This measures bounded application work.
 Network, production storage, TLS handshake, and real Qdrant search latency require a deployed fixture.

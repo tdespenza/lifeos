@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { test } = require('node:test');
@@ -13,7 +14,7 @@ const { outputText } = ts.transpileModule(readFileSync(join(__dirname, '../src/m
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, experimentalDecorators: true },
 });
 
-function createDashboard(ask) {
+function createDashboard(ask, createTask) {
   const exports = {};
   const angular = {
     '@angular/core': { Component: () => (component) => component },
@@ -25,10 +26,12 @@ function createDashboard(ask) {
     exports,
     require: (name) => angular[name],
     AbortController,
+    crypto: { randomUUID },
     window: { setTimeout, clearTimeout },
     fetch: async (path, request) => {
       const body = JSON.parse(request.body);
       if (path === '/api/v1/auth/login') return Response.json({ accessToken: body.email });
+      if (path === '/api/v1/tasks') return createTask(request.headers.Authorization, body);
       assert.equal(path, '/api/v1/assistant/grounded-questions');
       return ask(request.headers.Authorization, body);
     },
@@ -116,3 +119,61 @@ for (const previousReply of [
     assert.equal(dashboard.actionMessage, 'B excerpt [Source B-document]');
   });
 }
+
+test('a late initial budget error cannot enable retry for a new account asking the same question', async () => {
+  const requestA = Promise.withResolvers();
+  const dashboard = createDashboard((credential) => {
+    if (credential === 'Bearer a@example.test') return requestA.promise;
+    assert.equal(credential, 'Bearer b@example.test');
+    return Response.json({ content: 'B excerpt [Source B-document]' });
+  });
+  const query = 'Where is the signed contract?';
+
+  await signIn(dashboard, 'a@example.test');
+  dashboard.assistantQuestion = query;
+  const previous = dashboard.askAssistant();
+
+  dashboard.signOut();
+  await signIn(dashboard, 'b@example.test');
+  dashboard.assistantQuestion = query;
+  await dashboard.askAssistant();
+
+  requestA.resolve(budgetError());
+  await previous;
+  assert.equal(dashboard.canRetryAssistantWithDefaultBudget, false);
+  assert.equal(dashboard.actionMessage, 'B excerpt [Source B-document]');
+});
+
+test('a prior account task completion cannot update the current Assistant action', async () => {
+  const task = Promise.withResolvers();
+  const question = Promise.withResolvers();
+  const dashboard = createDashboard((credential) => {
+    assert.equal(credential, 'Bearer b@example.test');
+    return question.promise;
+  }, (credential, body) => {
+    assert.equal(credential, 'Bearer a@example.test');
+    assert.equal(body.title, 'First account task');
+    return task.promise;
+  });
+
+  await signIn(dashboard, 'a@example.test');
+  dashboard.taskTitle = 'First account task';
+  const previous = dashboard.createTask();
+  assert.equal(dashboard.actionBusy, true);
+
+  dashboard.signOut();
+  await signIn(dashboard, 'b@example.test');
+  dashboard.assistantQuestion = 'When is the renewal?';
+  const current = dashboard.askAssistant();
+  assert.equal(dashboard.actionBusy, true);
+
+  task.resolve(Response.json({ id: 'task-a' }));
+  await previous;
+  assert.equal(dashboard.actionBusy, true);
+  assert.equal(dashboard.actionMessage, undefined);
+
+  question.resolve(Response.json({ content: 'B excerpt [Source B-document]' }));
+  await current;
+  assert.equal(dashboard.actionBusy, false);
+  assert.equal(dashboard.actionMessage, 'B excerpt [Source B-document]');
+});

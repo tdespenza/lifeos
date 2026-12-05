@@ -29,31 +29,43 @@ public class DocumentChunks {
     }
 
     /** Verify complete sentences from the stored text while retaining the indexed coordinates. */
-    public List<Chunk> evidence(VaultDocument document, String text, Set<UUID> requested) {
+    public List<Chunk> evidence(VaultDocument document, SearchableDocumentText projection, Set<UUID> requested) {
+        String text = projection.text();
         var sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
         sentences.setText(text);
         var result = new ArrayList<Chunk>();
         // Indexed ranges are ordered, so both edges share one forward sentence scan.
         int boundary = sentences.first();
         int previous = boundary;
+        int beforePrevious = boundary;
         for (var range : coordinates(document, text)) {
             if (!requested.contains(range.id())) {
                 continue;
             }
             while (boundary < range.start()) {
+                beforePrevious = previous;
                 previous = boundary;
                 boundary = sentences.next();
             }
             int innerStart = boundary;
             int start = boundary == range.start() ? boundary : previous;
+            int contextStart = boundary == range.start() ? previous : beforePrevious;
             while (boundary < range.end()) {
+                beforePrevious = previous;
                 previous = boundary;
                 boundary = sentences.next();
             }
             int end = boundary;
+            // The iterator reports a final boundary even when extraction stopped mid-sentence.
+            if (projection.truncated() && end == text.length()) {
+                end = previous;
+            }
             if (end - start > DocumentEvidenceContract.MAX_CHUNK_CHARACTERS) {
                 start = innerStart;
-                end = boundary == range.end() ? boundary : previous;
+                end = Math.min(end, boundary == range.end() ? boundary : previous);
+            } else if (end > start && end - contextStart <= DocumentEvidenceContract.MAX_CHUNK_CHARACTERS) {
+                // The preceding sentence supplies context for a continuation in the current chunk.
+                start = contextStart;
             }
             if (start < end) {
                 String excerpt = text.substring(start, end).strip();

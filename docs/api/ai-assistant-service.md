@@ -122,8 +122,10 @@ reconstructs each eligible excerpt from private object storage. The assistant re
 labeled with the matching `sourceDocumentIds`. The assistant selects passages using normalized
 topic terms, common English wording variants, and explicit date, location, amount, or field values.
 An adjacent sentence can supply a date when it refers to a matching date statement. Vault uses
-surrounding source text to recover sentences that cross indexed chunk boundaries, within the existing
-excerpt limit. An ellipsis marks omitted trailing text after the complete matched value. An excerpt
+surrounding source text to recover complete sentences and their preceding context within the
+excerpt limit. A text extraction cutoff cannot serve as a sentence boundary. Excerpts preserve
+qualifying comparisons and alternatives. An ellipsis marks a detached reference note omitted
+after a date. Repeated passages from one source count once toward the response budget. An excerpt
 may still be insufficient to answer the full question, so the response sets `evidenceSufficient=false`,
 `providerId=NONE`, `modelName=NONE`, and `confidenceScore=null`. The `maxOutputTokens` field
 bounds the excerpt response at four UTF-16 code units per requested token, including source labels
@@ -132,8 +134,8 @@ with an insufficient-evidence message, `degraded=true`, and an empty source list
 the fact but no labeled passage fits, the service returns
 `422 GROUNDED_ANSWER_BUDGET_TOO_SMALL`. Increase `maxOutputTokens` or omit it for the service
 default. The web dashboard shows this guidance and offers a retry using the service default.
-The dashboard discards completions from signed-out sessions. A narrower question can help when
-the default budget is also too small.
+The dashboard applies action results only to the session and request that started them. A narrower
+question can help when the default budget is also too small.
 
 Unavailable Qdrant, Vault, downstream Identity or source storage produces a content-free,
 retryable `503 GROUNDED_ANSWER_UNAVAILABLE`. Grounded questions and document summaries require

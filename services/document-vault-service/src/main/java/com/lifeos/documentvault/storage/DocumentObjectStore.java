@@ -17,10 +17,10 @@ public interface DocumentObjectStore {
 
     /**
      * Privately reconstructs the upload text projection after checking the expected size and digest.
-     * A valid object without searchable text returns an empty string. Unreadable objects, extraction
+     * The result carries any extraction cutoff, and its text may be empty. Unreadable objects, extraction
      * failures and exhausted deadlines throw DocumentObjectStorageException.
      */
-    String readSearchableText(
+    SearchableDocumentText readSearchableText(
             String objectReference, DocumentContentType contentType,
             long expectedBytes, String expectedSha256, Duration timeout);
 

@@ -11,6 +11,12 @@ type Trend = { metricKey: string; points: TrendPoint[]; requestedDays: number };
 type WorkspaceItem = { kind: string; id: string; title: string; detail: string; status?: string };
 type WorkspaceData = { source: string; items: WorkspaceItem[]; emptyMessage: string };
 
+class ActionRequestError extends Error {
+  constructor(readonly status: number, readonly code?: string, message = 'Action unavailable.') {
+    super(message);
+  }
+}
+
 const NAVIGATION: ReadonlyArray<{ id: Destination; label: string; description: string }> = [
   { id: 'home', label: 'Home', description: 'Priorities, reminders, and measured signals.' },
   { id: 'plan', label: 'Plan', description: 'Tasks, goals, habits, routines, and milestones.' },
@@ -149,6 +155,8 @@ const NAVIGATION: ReadonlyArray<{ id: Destination; label: string; description: s
                   <label for="assistantQuestion">Ask a bounded assistant question</label>
                   <textarea id="assistantQuestion" name="assistantQuestion" [(ngModel)]="assistantQuestion" maxlength="4000" required placeholder="What should I focus on today?"></textarea>
                   <button type="submit" class="primary" [disabled]="actionBusy || !assistantQuestion.trim()">{{ actionBusy ? 'Asking…' : 'Ask assistant' }}</button>
+                  <button *ngIf="canRetryAssistantWithDefaultBudget" type="button" class="secondary"
+                    [disabled]="actionBusy" (click)="askAssistant(true)">Retry with service default</button>
                 </form>
                 <form *ngIf="destination === 'sessions'" class="quick-form" (ngSubmit)="confirmSessionAction()" novalidate>
                   <label for="sessionId">Session ID</label>
@@ -344,6 +352,7 @@ export class DashboardComponent {
   transactionAmount?: number;
   transactionCategory = '';
   assistantQuestion = '';
+  private assistantBudgetRetryQuery?: string;
   sessionId = '';
   artifactVersion = 0;
   actionItem = '';
@@ -351,6 +360,10 @@ export class DashboardComponent {
   private workspaceRequestVersion = 0;
 
   constructor() {}
+
+  get canRetryAssistantWithDefaultBudget(): boolean {
+    return this.assistantBudgetRetryQuery === this.assistantQuestion.trim();
+  }
 
   get currentItem() {
     return this.navigation.find((item) => item.id === this.destination) ?? this.navigation[0];
@@ -509,6 +522,7 @@ export class DashboardComponent {
     this.transactionAmount = undefined;
     this.transactionCategory = '';
     this.assistantQuestion = '';
+    this.assistantBudgetRetryQuery = undefined;
     this.sessionId = '';
     this.artifactVersion = 0;
     this.actionItem = '';
@@ -645,21 +659,29 @@ export class DashboardComponent {
     this.transactionCategory = '';
   }
 
-  async askAssistant(): Promise<void> {
+  async askAssistant(useServiceBudget = false): Promise<void> {
+    const query = this.assistantQuestion.trim();
+    if (!query || this.actionBusy) return;
     this.actionBusy = true;
     this.actionMessage = undefined;
+    this.assistantBudgetRetryQuery = undefined;
     try {
       const result = await this.postJson('/api/v1/assistant/grounded-questions', {
-        query: this.assistantQuestion.trim(),
-        maxOutputTokens: 256,
+        query,
         maxSources: 4,
+        ...(useServiceBudget ? {} : { maxOutputTokens: 256 }),
       });
       const answer = this.isRecord(result) && typeof result['content'] === 'string'
         ? result['content']
         : 'The assistant returned a bounded response.';
       this.actionMessage = answer;
-    } catch {
-      this.actionMessage = 'The assistant is unavailable or does not have enough indexed evidence.';
+    } catch (error) {
+      if (error instanceof ActionRequestError && error.status === 422 && error.code === 'GROUNDED_ANSWER_BUDGET_TOO_SMALL') {
+        this.actionMessage = error.message;
+        if (!useServiceBudget) this.assistantBudgetRetryQuery = query;
+      } else {
+        this.actionMessage = 'The assistant is temporarily unavailable. Try again.';
+      }
     } finally {
       this.actionBusy = false;
     }
@@ -714,8 +736,14 @@ export class DashboardComponent {
         headers: { ...this.authHeaders(), 'Content-Type': 'application/json', ...extraHeaders },
         body: JSON.stringify(body),
       });
-      if (!response.ok) throw new Error('action unavailable');
-      return await response.json().catch(() => ({}));
+      const result: unknown = await response.json().catch(() => ({}));
+      if (response.ok) return result;
+      const error = this.isRecord(result) ? result : {};
+      throw new ActionRequestError(
+        response.status,
+        typeof error['code'] === 'string' ? error['code'] : undefined,
+        typeof error['message'] === 'string' ? error['message'] : undefined,
+      );
     } finally {
       window.clearTimeout(timeout);
     }

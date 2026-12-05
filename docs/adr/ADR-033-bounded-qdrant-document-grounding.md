@@ -42,9 +42,13 @@ can race with release. A later revocation cannot recall excerpts already release
 model has no deletion, ACL, or retention fields. Any future lifecycle operation must commit its
 eligibility change at the authority before reporting success, even if physical cleanup lags.
 
-The assistant labels each excerpt with its source document ID. It selects intact passages using
-Unicode-normalized topic terms, a small set of English wording variants, and date cues. This rule
-establishes relevance only. The assistant discloses that the excerpts may be insufficient and
+The assistant labels each excerpt with its source document ID. It selects passages using
+Unicode-normalized topic terms, a small set of English wording variants, and written or numeric date
+cues. It can combine two adjacent sentences when neither alone carries the evidence. For long
+matching passages, it tests overlapping, word-aligned windows against the same relevance rule and
+marks clipped edges with an ellipsis. Sentence pairs and clipping windows overlap by bounded
+amounts, so selection scans a bounded number of characters per candidate. This rule establishes
+relevance only. The assistant discloses that the excerpts may be insufficient and
 leaves `evidenceSufficient=false`. The deterministic hash embedding can miss relevant documents.
 Missing evidence returns an insufficient-evidence `200`. Verified passages that cannot fit with
 their attribution and limitation notice produce a budget-specific `422`. Unavailable vector search,

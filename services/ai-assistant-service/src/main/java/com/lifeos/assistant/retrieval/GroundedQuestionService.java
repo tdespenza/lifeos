@@ -82,14 +82,11 @@ public class GroundedQuestionService {
             for (var excerpt : vault.resolve(bearer, candidates)) {
                 UUID documentId = UUID.fromString(excerpt.getSource().getDocumentId());
                 String label = "\n\n[Source " + documentId + "]\n";
-                for (String passage : question.matchingPassages(excerpt.getText())) {
-                    int labeledLength = label.length() + passage.length();
-                    matched = true;
-                    if (content.length() + labeledLength <= outputTokens * 4) {
-                        content.append(label).append(passage);
-                        sources.add(documentId);
-                        break;
-                    }
+                var selection = question.select(excerpt.getText(), outputTokens * 4 - content.length() - label.length());
+                matched |= selection.relevant();
+                if (selection.passage() != null) {
+                    content.append(label).append(selection.passage());
+                    sources.add(documentId);
                 }
             }
         } catch (GroundedAnswerUnavailableException exception) {

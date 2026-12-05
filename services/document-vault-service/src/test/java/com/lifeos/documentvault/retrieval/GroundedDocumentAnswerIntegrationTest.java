@@ -80,10 +80,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -366,6 +370,34 @@ class GroundedDocumentAnswerIntegrationTest {
                 .andExpect(jsonPath("$.code").value("GROUNDED_ANSWER_BUDGET_TOO_SMALL"))
                 .andExpect(jsonPath("$.message").value(containsString("Increase maxOutputTokens")))
                 .andExpect(content().string(not(containsString(document.id().toString()))));
+    }
+
+    @ParameterizedTest
+    @MethodSource("ordinaryDocumentQuestions")
+    void returnsABoundedCitedPassageForOrdinaryQuestions(String query, String text, String expected) throws Exception {
+        var document = upload(owner, text);
+        search(projected.getFirst());
+
+        question(query, 8, 256).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString("[Source " + document.id() + "]\n" + expected)))
+                .andExpect(jsonPath("$.evidenceSufficient").value(false))
+                .andExpect(result -> assertThat(JsonMapper.builder().build().readTree(
+                        result.getResponse().getContentAsString()).path("content").asText().length())
+                        .isLessThanOrEqualTo(256 * 4));
+    }
+
+    private static Stream<Arguments> ordinaryDocumentQuestions() {
+        String dateQuestion = "What did I write about the renewal date?";
+        String unpunctuated = ("The renewal date is June 15 2027 " + "archived correspondence ".repeat(80))
+                .substring(0, 1600);
+        return Stream.of(
+                Arguments.of(dateQuestion, "Renewal date: 06/15/2027", "Renewal date: 06/15/2027"),
+                Arguments.of(dateQuestion, "The renewal date is set. It is June 15, 2027.",
+                        "The renewal date is set. It is June 15, 2027."),
+                Arguments.of("Where is the signed contract?", "The signed contract is in the filing cabinet.",
+                        "The signed contract is in the filing cabinet."),
+                Arguments.of(dateQuestion, unpunctuated, "The renewal date is June 15 2027"));
     }
 
     @Test

@@ -145,8 +145,11 @@ done
     FROM trust_digest_anchor_request JOIN trust_root_anchor_transaction USING (request_id) WHERE request_id = '$request_id'")" \
     == CONFIRMED:true:true ]]
 "${sql[@]}" -c 'ALTER TABLE trust_root_anchor_outbox ADD CONSTRAINT synthetic_unavailable CHECK (FALSE) NOT VALID'
-"${probe[@]}" atomicFailure
+"${probe[@]}" atomicSubmission 503
 [[ "$("${sql[@]}" -c "SELECT count(*) FROM trust_digest_anchor_request WHERE digest_sha256 = repeat('7', 64)")" == 0 ]]
+"${sql[@]}" -c 'ALTER TABLE trust_root_anchor_outbox DROP CONSTRAINT synthetic_unavailable'
+sleep 1
+"${probe[@]}" atomicSubmission 202
 private_owner="$(node -p 'require(process.argv[1]).owner' "$scratch/confirmed.json")"
 root="$(node -p 'require(process.argv[1]).root' "$scratch/confirmed.json")"
 for label in trust gateway; do
@@ -156,4 +159,4 @@ for label in trust gateway; do
         exit 1
     fi
 done
-echo "PostgreSQL atomic rollback, Kafka redelivery, receipt retention, event and log privacy verified"
+echo "PostgreSQL atomic rollback and same-key recovery, Kafka redelivery, receipt retention, event and log privacy verified"

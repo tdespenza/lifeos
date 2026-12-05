@@ -179,19 +179,9 @@ class TrustRootAnchorWorkIntegrationTest {
         due(rejected);
         poller(client).scan();
 
-        var submitted = ArgumentCaptor.forClass(String.class);
-        verify(rpc).ethSendRawTransaction(submitted.capture());
-        var failed = anchors.rootStatus(owner, rejected).orElseThrow();
-        assertThat(failed.state()).isEqualTo(FAILED);
-        assertThat(failed.transactionHash()).isEqualTo(Hash.sha3(submitted.getValue()));
+        assertThat(anchors.rootStatus(owner, rejected).orElseThrow().state()).isEqualTo(FAILED);
         assertTerminal(rejected, "TRANSACTION_REJECTED");
-        due(next);
-        assertThat(work.claim(client.account())).isEmpty();
-
-        var retained = db.sql("SELECT signed_bytes FROM trust_root_anchor_transaction WHERE request_id = :id")
-                .param("id", rejected).query((row, number) -> row.getBytes(1)).optional();
-        assertThat(retained).hasValueSatisfying(bytes ->
-                assertThat(bytes).containsExactly(Numeric.hexStringToByteArray(submitted.getValue())));
+        assertSignerReserved(rpc, client.account(), owner, rejected, next);
     }
 
     @ParameterizedTest
@@ -225,7 +215,7 @@ class TrustRootAnchorWorkIntegrationTest {
                 UPDATE trust_root_anchor_transaction
                 SET receipt_observed_at = CURRENT_TIMESTAMP - CAST(:minutes AS INTEGER) * INTERVAL '1' MINUTE
                 WHERE request_id = :id
-                """).param("minutes", expire ? 61 : 21).param("id", id).update();
+                """).param("minutes", expire ? 61 : 59).param("id", id).update();
         long confirmationBlock = canonical.block() + depth - 1L;
         head.setResult(quantity(confirmationBlock - 1));
         due(id);
@@ -233,6 +223,8 @@ class TrustRootAnchorWorkIntegrationTest {
         if (expire) {
             assertThat(anchors.rootStatus(owner, id).orElseThrow().state()).isEqualTo(INDETERMINATE);
             assertTerminal(id, "CONFIRMATION_WAIT_EXHAUSTED");
+            UUID next = anchors.requestRoot(owner, ROOT, "after-expiry").trackingId();
+            assertSignerReserved(rpc, client.account(), owner, id, next);
         } else {
             assertThat(anchors.rootStatus(owner, id).orElseThrow().state()).isEqualTo(SUBMITTED);
             head.setResult(quantity(confirmationBlock));
@@ -242,8 +234,8 @@ class TrustRootAnchorWorkIntegrationTest {
             assertThat(confirmed.state()).isEqualTo(CONFIRMED);
             assertThat(confirmed.confirmationDepth()).isEqualTo(depth);
             assertThat(confirmed.blockHash()).isEqualTo(canonical.blockHash());
+            verify(rpc).ethSendRawTransaction(any());
         }
-        verify(rpc).ethSendRawTransaction(any());
     }
 
     @Test
@@ -272,6 +264,10 @@ class TrustRootAnchorWorkIntegrationTest {
         var status = anchors.rootStatus(owner, id).orElseThrow();
         assertThat(status.state()).isEqualTo(INDETERMINATE);
         assertThat(status.transactionHash()).isEqualTo(tx.hash());
+
+        due(id);
+        worker.scan();
+        assertThat(anchors.rootStatus(owner, id).orElseThrow().state()).isEqualTo(INDETERMINATE);
         verify(rpc).ethSendRawTransaction(any());
     }
 
@@ -289,6 +285,20 @@ class TrustRootAnchorWorkIntegrationTest {
         db.sql("UPDATE trust_root_anchor_outbox SET due_at = CURRENT_TIMESTAMP WHERE event_id = :id")
                 .param("id", last.id()).update();
         assertThat(outbox.claim()).isEmpty();
+    }
+
+    private void assertSignerReserved(Web3j rpc, Account account, TrustSubject owner, UUID id, UUID next) {
+        due(next);
+        assertThat(work.claim(account)).isEmpty();
+
+        var submitted = ArgumentCaptor.forClass(String.class);
+        verify(rpc).ethSendRawTransaction(submitted.capture());
+        assertThat(anchors.rootStatus(owner, id).orElseThrow().transactionHash())
+                .isEqualTo(Hash.sha3(submitted.getValue()));
+        var retained = db.sql("SELECT signed_bytes FROM trust_root_anchor_transaction WHERE request_id = :id")
+                .param("id", id).query((row, number) -> row.getBytes(1)).optional();
+        assertThat(retained).hasValueSatisfying(bytes ->
+                assertThat(bytes).containsExactly(Numeric.hexStringToByteArray(submitted.getValue())));
     }
 
     private void assertTerminal(UUID id, String reason) {

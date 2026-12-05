@@ -23,6 +23,8 @@ import java.io.IOException;
 import java.math.BigInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.web3j.crypto.Hash;
 import org.web3j.protocol.Web3j;
 import org.web3j.protocol.core.Response;
@@ -107,11 +109,14 @@ class Web3jBesuRootTransactionsTest {
         assertIndeterminate(client.broadcast(tx, false), "BROADCAST_UNCERTAIN");
     }
 
-    @Test
-    void disabledBesuTransactionPoolStaysEligibleForReconciliation() throws IOException {
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "-32002|Transaction pool not enabled. (Either txpool explicitly disabled, or node not yet in sync).",
+            "-32000|Known transaction"
+    })
+    void unresolvedBesuFirstSendStaysEligibleForReconciliation(int code, String message) throws IOException {
         var response = new EthSendTransaction();
-        response.setError(new Response.Error(-32002,
-                "Transaction pool not enabled. (Either txpool explicitly disabled, or node not yet in sync)."));
+        response.setError(new Response.Error(code, message));
         doReturn(reply(response)).when(rpc).ethSendRawTransaction("0x010203");
 
         var result = client.broadcast(tx, true);

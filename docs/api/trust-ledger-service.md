@@ -67,6 +67,10 @@ of `/api/v1/trust/merkle-root-anchors/{trackingId}`. A matching owner, tenant, k
 returns the current state and the same ID. Reusing the key for another root returns
 `409 IDEMPOTENCY_KEY_CONFLICT`.
 
+If the POST returns `503 ANCHOR_UNAVAILABLE` without a tracking ID, wait for the delay in
+`Retry-After` and resubmit the unchanged root with the original `Idempotency-Key`. Use the
+tracking ID and Location from the successful response.
+
 Poll the Location with the same bearer owner credentials. An unknown or cross-owner ID returns
 the same empty `404` response. A prepared broadcast exposes its transaction hash. Confirmed
 status includes `chainId`, `blockNumber`, `blockHash`, and the applied `confirmationDepth`.

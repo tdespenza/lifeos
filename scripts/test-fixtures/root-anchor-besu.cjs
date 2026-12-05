@@ -119,9 +119,20 @@ function api(route, { token = "synthetic-owner", method = "GET", body, key } = {
         signal: AbortSignal.timeout(5000) });
 }
 
-async function atomicFailure() {
+async function atomicSubmission(expected) {
     const response = await api(path, { method: "POST", key: "synthetic-outbox-rollback", body: { root: "7".repeat(64) } });
-    assert.equal(response.status, 503);
+    assert.equal(response.status, Number(expected));
+    const body = await response.json();
+    if (expected === "503") {
+        assert.equal(body.code, "ANCHOR_UNAVAILABLE");
+        assert.equal(body.detail, "The service could not accept the Merkle root anchor submission");
+        assert.equal(response.headers.get("retry-after"), "1");
+        assert.equal(response.headers.get("location"), null);
+        assert.equal(body.trackingId, undefined);
+    } else {
+        assert.match(body.trackingId, /^[0-9a-f-]{36}$/);
+        assert.equal(response.headers.get("location"), path + "/" + body.trackingId);
+    }
 }
 
 async function verify() {
@@ -190,6 +201,6 @@ async function verify() {
     console.log("Gateway authorization, concurrent reservation, two lost replies, exact bytes, depth, first block timestamp and duplicate root verified");
 }
 
-const action = { deploy, fixtures, verify, atomicFailure }[process.argv[2]];
+const action = { deploy, fixtures, verify, atomicSubmission }[process.argv[2]];
 assert.ok(action);
-Promise.resolve(action()).catch((error) => { console.error(error); process.exitCode = 1; }).finally(() => provider.destroy());
+Promise.resolve(action(process.argv[3])).catch((error) => { console.error(error); process.exitCode = 1; }).finally(() => provider.destroy());

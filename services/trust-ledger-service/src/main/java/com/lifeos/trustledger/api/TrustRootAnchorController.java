@@ -3,13 +3,16 @@ package com.lifeos.trustledger.api;
 import com.lifeos.trustledger.access.TrustAccessService;
 import com.lifeos.trustledger.access.TrustAuthorizationResource;
 import com.lifeos.trustledger.access.TrustSubject;
+import com.lifeos.trustledger.anchor.TrustAnchorUnavailableException;
 import com.lifeos.trustledger.anchor.TrustDigestAnchorService;
 import com.lifeos.trustledger.anchor.TrustRootAnchorStatus;
 import java.net.URI;
 import java.util.UUID;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -49,6 +52,12 @@ class TrustRootAnchorController {
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
             @PathVariable UUID trackingId) {
         return ResponseEntity.of(anchors.rootStatus(authorize(authorization, "trust:credential-verify"), trackingId));
+    }
+
+    @ExceptionHandler(TrustAnchorUnavailableException.class)
+    ResponseEntity<ProblemDetail> submissionUnavailable() {
+        return TrustLedgerExceptionHandler.anchorUnavailableResponse(
+                "The service could not accept the Merkle root anchor submission");
     }
 
     private TrustSubject authorize(String authorization, String action) {

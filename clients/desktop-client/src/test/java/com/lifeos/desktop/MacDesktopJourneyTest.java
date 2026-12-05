@@ -97,7 +97,8 @@ class MacDesktopJourneyTest {
                 assertEquals(1, fixture.refreshes.get());
                 assertStored(keychain, DesktopTlsFixture.ROTATED);
                 fixture.unavailable = true;
-                resumed.await("retry");
+                resumed.await("failed-alternate");
+                assertEquals(1, fixture.rejectedLogins.get());
                 assertStored(keychain, DesktopTlsFixture.ROTATED);
                 assertEquals(1, fixture.refreshes.get());
                 fixture.unavailable = false;
@@ -119,12 +120,22 @@ class MacDesktopJourneyTest {
                 expiry.await("retry");
                 assertStored(keychain, DesktopTlsFixture.REFRESH);
                 assertEquals(1, fixture.refreshes.get(), "Idle expiry must not rotate the credential");
+                int requests = fixture.requests.get();
+                int connections = fixture.connections.get();
+                fixture.closeBeforeTls = true;
+                expiry.signal("offline");
+                expiry.await("offline-retry");
+                assertTrue(fixture.connections.get() > connections);
+                assertEquals(requests, fixture.requests.get());
+                assertStored(keychain, DesktopTlsFixture.REFRESH);
+                fixture.closeBeforeTls = false;
                 expiry.signal("healthy");
                 expiry.await("restored");
                 assertEquals(2, fixture.refreshes.get());
                 fixture.refreshExpired = true;
                 expiry.signal("expired");
                 expiry.await("recovered");
+                assertEquals(1, fixture.expiredRefreshRejections.get());
                 expiry.finish();
             }
             bootAndExit("vault-failure");
@@ -229,14 +240,20 @@ class MacDesktopJourneyTest {
             signal("finish");
             assertTrue(process.waitFor(20, TimeUnit.SECONDS), () -> action + " did not exit\n" + output());
             assertEquals(0, process.exitValue(), this::output);
-            String text = output();
-            assertFalse(text.contains(DesktopTlsFixture.ACCESS) || text.contains(DesktopTlsFixture.REFRESH)
-                    || text.contains("synthetic-password"), "Probe output contained a credential");
+            assertOutputRedacted();
         }
 
         void crash() throws Exception {
             process.destroyForcibly().waitFor();
-            assertFalse(output().contains(DesktopTlsFixture.ACCESS), "Probe output contained a credential");
+            assertOutputRedacted();
+        }
+
+        private void assertOutputRedacted() {
+            String text = output();
+            for (String secret : new String[] {DesktopTlsFixture.ACCESS, DesktopTlsFixture.REFRESH,
+                    DesktopTlsFixture.ROTATED, DesktopTlsFixture.SESSION, "synthetic-password"}) {
+                assertFalse(text.contains(secret), "Probe output contained session material");
+            }
         }
 
         private String output() {
@@ -274,7 +291,7 @@ class MacDesktopJourneyTest {
                 return window;
             });
             try {
-                if (!action.equals("resume")) signIn(stage, action.equals("register"));
+                if (!action.equals("resume")) signIn(stage, action.equals("register"), "synthetic-password");
                 switch (action) {
                     case "untrusted", "wrong-host" -> awaitRecovery(stage, false);
                     case "register" -> {
@@ -286,16 +303,33 @@ class MacDesktopJourneyTest {
                         awaitWorkspace(stage);
                         fx(() -> {
                             button(stage, "Sign out").fire();
+                            if (protectedRecordVisible(stage)) {
+                                throw new AssertionError("Protected data stayed visible during logout");
+                            }
                             return null;
                         });
                         awaitRecovery(stage, false);
+                        boolean remoteFailed = fx(() -> stage.getScene().lookup(".remote-revocation-failure") != null);
+                        if (remoteFailed != action.equals("remote-logout")) {
+                            throw new AssertionError("Incorrect remote revocation status");
+                        }
                     }
                     case "resume", "expiry" -> {
                         awaitWorkspace(stage);
                         Files.createFile(events.resolve("rendered"));
                         if (action.equals("expiry")) instant.updateAndGet(now -> now.plusSeconds(301));
                         awaitRecovery(stage, true);
-                        Files.createFile(events.resolve("retry"));
+                        if (action.equals("expiry")) {
+                            Files.createFile(events.resolve("retry"));
+                            await(() -> Files.exists(events.resolve("offline")));
+                            retry(stage);
+                            awaitRecovery(stage, true);
+                            Files.createFile(events.resolve("offline-retry"));
+                        } else {
+                            signIn(stage, false, "synthetic-bad-password");
+                            awaitRecovery(stage, true);
+                            Files.createFile(events.resolve("failed-alternate"));
+                        }
                         await(() -> Files.exists(events.resolve("healthy")));
                         retry(stage);
                         awaitWorkspace(stage);
@@ -333,12 +367,12 @@ class MacDesktopJourneyTest {
             }
         }
 
-        private static void signIn(Stage stage, boolean register) throws InterruptedException {
+        private static void signIn(Stage stage, boolean register, String password) throws InterruptedException {
             await(() -> fx(() -> stage.getScene().lookup("#sign-in") instanceof Button button && !button.isDisabled()));
             fx(() -> {
                 var scene = stage.getScene();
                 field(stage, "Email").setText("synthetic@example.test");
-                ((PasswordField) scene.lookup(".password-field")).setText("synthetic-password");
+                ((PasswordField) scene.lookup(".password-field")).setText(password);
                 if (register) {
                     ((CheckBox) scene.lookup(".check-box")).fire();
                     field(stage, "Display name").setText("Synthetic Test");

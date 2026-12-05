@@ -34,6 +34,8 @@ final class DesktopTlsFixture implements AutoCloseable {
     static final String KEY_PASSWORD = "synthetic-fixture";
     final AtomicInteger logins = new AtomicInteger();
     final AtomicInteger refreshes = new AtomicInteger();
+    final AtomicInteger expiredRefreshRejections = new AtomicInteger();
+    final AtomicInteger rejectedLogins = new AtomicInteger();
     final AtomicInteger revokes = new AtomicInteger();
     final AtomicInteger validations = new AtomicInteger();
     final AtomicInteger mutations = new AtomicInteger();
@@ -44,6 +46,8 @@ final class DesktopTlsFixture implements AutoCloseable {
     volatile boolean failRevoke;
     volatile boolean unavailable;
     volatile boolean refreshExpired;
+    volatile boolean closeBeforeTls;
+    private String currentRefresh;
     private final ServerSocketChannel server;
     private final Thread listener;
 
@@ -56,6 +60,7 @@ final class DesktopTlsFixture implements AutoCloseable {
             while (server.isOpen()) {
                 try (SocketChannel channel = server.accept()) {
                     connections.incrementAndGet();
+                    if (closeBeforeTls) continue;
                     try (SSLSocket tls = wrap(context, channel)) {
                         serve(tls);
                     }
@@ -94,6 +99,9 @@ final class DesktopTlsFixture implements AutoCloseable {
         var input = new BufferedInputStream(tls.getInputStream());
         String[] request = line(input).split(" ");
         Map<String, String> headers = headers(input);
+        if ("100-Continue".equalsIgnoreCase(headers.get("expect"))) {
+            tls.getOutputStream().write("HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        }
         String body = new String(input.readNBytes(Integer.parseInt(headers.getOrDefault("content-length", "0"))),
                 StandardCharsets.UTF_8);
         requests.incrementAndGet();
@@ -104,14 +112,28 @@ final class DesktopTlsFixture implements AutoCloseable {
         if ("/api/v1/accounts".equals(path) && body.contains("synthetic-password")
                 && headers.containsKey("idempotency-key")) {
             status = 201;
-        } else if ("/api/v1/auth/login".equals(path) && body.contains("synthetic-password")) {
-            logins.incrementAndGet();
-            revoked = false;
-            content = tokens(REFRESH);
-        } else if ("/api/v1/auth/refresh".equals(path) && body.contains(REFRESH)
-                && headers.containsKey("idempotency-key") && !revoked && !refreshExpired) {
-            refreshes.incrementAndGet();
-            content = tokens(ROTATED);
+        } else if ("/api/v1/auth/login".equals(path)) {
+            if (body.contains("synthetic-password")) {
+                logins.incrementAndGet();
+                revoked = false;
+                currentRefresh = REFRESH;
+                content = tokens(currentRefresh);
+            } else {
+                rejectedLogins.incrementAndGet();
+                status = 401;
+            }
+        } else if ("/api/v1/auth/refresh".equals(path)) {
+            if (currentRefresh == null || !body.contains("\"" + currentRefresh + "\"")
+                    || !headers.containsKey("idempotency-key") || revoked) {
+                status = 401;
+            } else if (refreshExpired) {
+                expiredRefreshRejections.incrementAndGet();
+                status = 401;
+            } else {
+                refreshes.incrementAndGet();
+                currentRefresh = REFRESH.equals(currentRefresh) ? ROTATED : REFRESH;
+                content = tokens(currentRefresh);
+            }
         } else if (path.endsWith("/revoke") && bearer && !revoked) {
             if (failRevoke) {
                 status = 503;

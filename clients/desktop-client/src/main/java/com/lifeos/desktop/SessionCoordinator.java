@@ -33,7 +33,10 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     synchronized boolean resume() throws IOException {
-        long operation = begin();
+        return restore(begin());
+    }
+
+    private boolean restore(long operation) throws IOException {
         Stored stored;
         try {
             SessionOwnership.Marker marker = ownership.read();
@@ -52,8 +55,7 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     synchronized void login(String email, String password, String displayName, boolean register) throws IOException {
-        long operation = begin();
-        establish(operation, "Sign-in could not be completed. Check your details and system credential storage.",
+        establish(generation.get(), true, "Sign-in could not be completed. Check your details and system credential storage.",
                 () -> identity.login(email, password, displayName, register));
     }
 
@@ -76,7 +78,12 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     synchronized void recover(long operation) throws IOException {
-        Active current = requireActive(operation);
+        requireGeneration(operation);
+        Active current = active;
+        if (current == null) {
+            if (!restore(operation)) throw end(operation, "Saved session unavailable. Sign in again.");
+            return;
+        }
         Stored stored = requireStored(current, operation);
         if (!isUsable(current)) {
             rotate(stored, operation);
@@ -182,7 +189,7 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     private void rotate(Stored stored, long operation) throws IOException {
-        establish(operation, "Session could not be resumed. Sign in again.", () -> {
+        establish(operation, false, "Session could not be resumed. Sign in again.", () -> {
             Tokens tokens = identity.refresh(stored.refreshToken, UUID.randomUUID().toString());
             if (tokens == null || !stored.sessionId.equals(tokens.sessionId)) {
                 throw new IOException("Invalid session response.");
@@ -191,16 +198,28 @@ final class SessionCoordinator implements AutoCloseable {
         });
     }
 
-    private void establish(long operation, String failure, TokenRequest request) throws IOException {
+    private void establish(long operation, boolean replacing, String failure, TokenRequest request) throws IOException {
         requireGeneration(operation);
         UUID next = UUID.randomUUID();
         Tokens tokens = null;
+        SessionOwnership.Marker previous = null;
         try {
+            previous = ownership.read();
             ownership.write(SessionOwnership.Phase.PENDING, next);
             requireGeneration(operation);
             Instant startedAt = clock.instant();
             tokens = request.send();
-            commit(tokens, next, operation, startedAt);
+            commit(tokens, next, operation, startedAt, replacing);
+        } catch (Unchanged rejection) {
+            if (previous != null && previous.phase() == SessionOwnership.Phase.READY) {
+                try {
+                    requireGeneration(operation);
+                    ownership.write(previous.phase(), previous.generation());
+                } catch (IOException restoreFailure) {
+                    throw end(operation, "Saved session could not be recovered. Sign in again.");
+                }
+            }
+            throw rejection;
         } catch (IOException exception) {
             IOException error = end(operation, failure);
             if (tokens != null && !retainForLogout(operation, tokens)) {
@@ -218,7 +237,8 @@ final class SessionCoordinator implements AutoCloseable {
         }
     }
 
-    private void commit(Tokens tokens, UUID next, long operation, Instant startedAt) throws IOException {
+    private void commit(Tokens tokens, UUID next, long operation, Instant startedAt, boolean replacing)
+            throws IOException {
         if (tokens == null) throw new IOException("Invalid session response.");
         Instant expiry = startedAt.plusSeconds(tokens.expiresInSeconds);
         Instant refresh = expiry.minusSeconds(Math.min(60, Math.max(1, tokens.expiresInSeconds / 5)));
@@ -235,6 +255,7 @@ final class SessionCoordinator implements AutoCloseable {
         synchronized (stateGuard) {
             if (generation.get() == operation && clock.instant().isBefore(expiry)) {
                 active = candidate;
+                if (replacing) generation.incrementAndGet();
                 return;
             }
         }
@@ -334,6 +355,11 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     static final class Rejected extends IOException { }
+
+    /** A token request could not change an existing server session. */
+    static final class Unchanged extends IOException {
+        Unchanged(String message) { super(message); }
+    }
 
     private static final class PendingLogout {
         private final long previousOperation;

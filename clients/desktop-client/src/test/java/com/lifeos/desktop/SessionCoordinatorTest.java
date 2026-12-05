@@ -63,6 +63,7 @@ class SessionCoordinatorTest {
         identity.failRefresh = true;
         try (var ownership = owner(path)) {
             assertThrows(IOException.class, () -> new SessionCoordinator(ownership, store, identity, clock).resume());
+            assertEquals(SessionOwnership.Phase.PENDING, ownership.read().phase());
         }
         try (var ownership = owner(path)) {
             assertFalse(new SessionCoordinator(ownership, store, identity, clock).resume());
@@ -256,6 +257,7 @@ class SessionCoordinatorTest {
             assertEquals(0, identity.refreshes);
             session.recover(operation);
             assertEquals(1, identity.refreshes);
+            assertEquals("successor-access", identity.validatedBearer);
         }
     }
 
@@ -286,6 +288,7 @@ class SessionCoordinatorTest {
         final UUID id = UUID.randomUUID();
         final java.util.List<String> revocations = new java.util.ArrayList<>();
         String currentBearer;
+        String validatedBearer;
         int refreshes;
         int status = 200;
         boolean register;
@@ -319,7 +322,8 @@ class SessionCoordinatorTest {
             return new SessionCoordinator.Result(status, "{}");
         }
         public void validateSession(String bearer) throws IOException {
-            if (status == 401) throw new SessionCoordinator.Rejected();
+            validatedBearer = bearer;
+            if (!currentBearer.equals(bearer) || status == 401) throw new SessionCoordinator.Rejected();
             if (status != 200) throw new IOException("service unavailable");
         }
         public void revoke(UUID sessionId, String bearer) throws IOException {

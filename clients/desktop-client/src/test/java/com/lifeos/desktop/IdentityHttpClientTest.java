@@ -66,6 +66,17 @@ class IdentityHttpClientTest {
     }
 
     @Test
+    void aRefreshReportedAsUnsentCannotPublishItsBodyLater() {
+        var pending = new java.util.concurrent.atomic.AtomicReference<HttpRequest>();
+        var disconnected = new IdentityHttpClient(ApiOrigin.parse("https://example.test"), request -> {
+            pending.set(request);
+            throw new java.io.IOException("disconnected");
+        });
+        assertThrows(SessionCoordinator.Unchanged.class, () -> disconnected.refresh("refresh", "key"));
+        assertThrows(java.util.concurrent.ExecutionException.class, () -> body(pending.get()));
+    }
+
+    @Test
     void rejectsUnsafePathsAndUnexpectedHeadersBeforeSendingBearer() {
         for (String path : List.of("https://other.test/api/v1/data", "//other.test/api/v1/data",
                 "/api/../other", "/api/v1/data#fragment")) {

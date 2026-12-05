@@ -70,15 +70,21 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
     public SessionCoordinator.Tokens login(String email, String password, String displayName, boolean register)
             throws IOException {
         if (register) {
-            sendJson("/api/v1/accounts", Map.of("email", email, "password", password, "displayName", displayName),
-                    Map.of("Idempotency-Key", UUID.randomUUID().toString()));
+            requireSuccess(postJson("/api/v1/accounts", Map.of("email", email, "password", password, "displayName", displayName),
+                    Map.of("Idempotency-Key", UUID.randomUUID().toString())).status);
         }
-        return parseTokens(sendJson("/api/v1/auth/login", Map.of("email", email, "password", password), Map.of()));
+        var response = postJson("/api/v1/auth/login", Map.of("email", email, "password", password), Map.of());
+        switch (response.status) {
+            case 400, 401, 409, 429 -> throw new SessionCoordinator.Unchanged(
+                    "LifeOS rejected that sign-in. Check your details or try again later.");
+            default -> { }
+        }
+        return readTokens(response);
     }
 
     @Override
     public SessionCoordinator.Tokens refresh(String refreshToken, String idempotencyKey) throws IOException {
-        return parseTokens(sendJson("/api/v1/auth/refresh", Map.of("refreshToken", refreshToken),
+        return readTokens(postJson("/api/v1/auth/refresh", Map.of("refreshToken", refreshToken),
                 Map.of("Idempotency-Key", idempotencyKey)));
     }
 
@@ -126,15 +132,29 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
         requireSuccess(result.status());
     }
 
-    private byte[] sendJson(String path, Map<String, String> body, Map<String, String> headers) throws IOException {
+    private Response postJson(String path, Map<String, String> body, Map<String, String> headers) throws IOException {
         byte[] bytes = json.writeValueAsBytes(body);
         if (bytes.length > MAX_BODY) throw new IOException("Request too large");
-        HttpRequest.Builder builder = requestBuilder(path).header("Content-Type", "application/json");
+        // The JDK waits for 100 Continue before subscribing, including across TLS setup.
+        HttpRequest.Builder builder = requestBuilder(path).header("Content-Type", "application/json").expectContinue(true);
         headers.forEach(builder::header);
-        Response response = exchange.send(builder.POST(singleSend(bytes)).build());
-        requireSuccess(response.status);
+        var payload = new OneShotBody(bytes);
+        Response response;
+        try {
+            response = exchange.send(builder.POST(payload).build());
+        } catch (IOException failure) {
+            if (payload.disarm()) {
+                throw notSent();
+            }
+            throw failure;
+        }
+        if (response.status >= 500 && payload.disarm()) throw notSent();
         if (response.body.length > MAX_BODY) throw new IOException("Response too large");
-        return response.body;
+        return response;
+    }
+
+    private static IOException notSent() {
+        return new SessionCoordinator.Unchanged("LifeOS was unavailable before authentication. Try again later.");
     }
 
     private HttpRequest.Builder requestBuilder(String path) throws IOException {
@@ -152,9 +172,10 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
         }
     }
 
-    private SessionCoordinator.Tokens parseTokens(byte[] bytes) throws IOException {
+    private SessionCoordinator.Tokens readTokens(Response response) throws IOException {
+        requireSuccess(response.status);
         try {
-            JsonNode value = json.readTree(bytes);
+            JsonNode value = json.readTree(response.body);
             if (value == null || !value.isObject() || !"Bearer".equalsIgnoreCase(text(value, "tokenType"))) {
                 throw new IOException("Invalid authentication response");
             }
@@ -182,12 +203,31 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
     }
 
     private static HttpRequest.BodyPublisher singleSend(byte[] bytes) {
-        if (bytes.length == 0) return HttpRequest.BodyPublishers.noBody();
-        var publisher = HttpRequest.BodyPublishers.ofByteArray(bytes);
-        var sent = new AtomicBoolean();
-        return HttpRequest.BodyPublishers.fromPublisher(subscriber -> {
-            if (sent.compareAndSet(false, true)) {
-                publisher.subscribe(subscriber);
+        return bytes.length == 0 ? HttpRequest.BodyPublishers.noBody() : new OneShotBody(bytes);
+    }
+
+    private static final class OneShotBody implements HttpRequest.BodyPublisher {
+        private final HttpRequest.BodyPublisher delegate;
+        private final AtomicBoolean claimed = new AtomicBoolean();
+
+        OneShotBody(byte[] bytes) {
+            delegate = HttpRequest.BodyPublishers.ofByteArray(bytes);
+        }
+
+        /** True only if no transport subscribed. Winning also blocks any late subscription. */
+        boolean disarm() {
+            return claimed.compareAndSet(false, true);
+        }
+
+        @Override
+        public long contentLength() {
+            return delegate.contentLength();
+        }
+
+        @Override
+        public void subscribe(Flow.Subscriber<? super ByteBuffer> subscriber) {
+            if (claimed.compareAndSet(false, true)) {
+                delegate.subscribe(subscriber);
             } else {
                 subscriber.onSubscribe(new Flow.Subscription() {
                     @Override public void request(long n) { }
@@ -195,7 +235,7 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
                 });
                 subscriber.onError(new IOException("Request cannot be replayed."));
             }
-        }, bytes.length);
+        }
     }
 
     private static void requireSuccess(int status) throws IOException {

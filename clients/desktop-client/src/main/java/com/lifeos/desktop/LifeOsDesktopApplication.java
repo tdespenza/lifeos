@@ -93,14 +93,16 @@ public final class LifeOsDesktopApplication extends Application {
             return session;
         }, (coordinator, failure) -> {
             if (failure != null) {
-                showAuthentication(failure + " Restart LifeOS to try again.");
+                showAuthentication(failure.getMessage() + " Restart LifeOS to try again.");
                 return;
             }
             run(() -> coordinator.resume() ? coordinator.generation() : null, (operation, recovery) -> {
                 if (operation != null && coordinator.canDisplay(operation)) {
                     showWorkspace(operation);
+                } else if (operation != null || recovery != null) {
+                    showRecovery(coordinator.generation(), recovery);
                 } else {
-                    showAuthentication(recovery);
+                    showAuthentication(null);
                 }
             });
         });
@@ -131,11 +133,11 @@ public final class LifeOsDesktopApplication extends Application {
         status.requestFocus();
     }
 
-    private void showAuthentication(String message) {
-        showAuthentication(message, null);
+    private Label showAuthentication(String message) {
+        return showAuthentication(message, null);
     }
 
-    private void showAuthentication(String message, Long retryOperation) {
+    private Label showAuthentication(String message, Long retryOperation) {
         maintenance.stop();
         workspace = null;
         if (workspaceDialog != null) workspaceDialog.close();
@@ -193,10 +195,12 @@ public final class LifeOsDesktopApplication extends Application {
             }, (operation, failure) -> {
                 if (failure == null && session.canDisplay(operation)) {
                     showWorkspace(operation);
-                } else if (retryOperation != null) {
-                    showAuthentication(failure);
+                } else if (operation != null) {
+                    showRecovery(operation, failure);
+                } else if (retryOperation != null && !(failure instanceof SessionCoordinator.Unchanged)) {
+                    showAuthentication(failure.getMessage());
                 } else {
-                    status.setText(failure == null ? "Access expired. Sign in again." : failure);
+                    status.setText(failure.getMessage());
                     busy.set(false);
                     status.requestFocus();
                 }
@@ -231,6 +235,7 @@ public final class LifeOsDesktopApplication extends Application {
         centered.setPadding(new Insets(24));
         stage.setScene(new Scene(centered, 760, 480));
         if (message != null) status.requestFocus();
+        return status;
     }
 
     private void showWorkspace(long generation) {
@@ -276,7 +281,8 @@ public final class LifeOsDesktopApplication extends Application {
                 showAuthentication("Local logout could not be confirmed. Revoke this device from another client.");
             } else if (!result.revoked()) {
                 showAuthentication("Signed out on this desktop. Remote logout could not be confirmed. "
-                        + "Revoke this device from another authorized client.");
+                        + "Revoke this device from another authorized client.")
+                        .getStyleClass().add("remote-revocation-failure");
             } else if (!result.deleted()) {
                 showAuthentication("Signed out. Unlock your system credential store before signing in again.");
             } else {
@@ -314,11 +320,12 @@ public final class LifeOsDesktopApplication extends Application {
         });
     }
 
-    private void showRecovery(long operation, String failure) {
-        if (session.isGenerationCurrent(operation)) {
-            showAuthentication(failure == null ? "Access expired. Retry to resume your saved sign-in." : failure, operation);
+    private void showRecovery(long operation, IOException failure) {
+        if (session.isGenerationCurrent(operation) || failure instanceof SessionCoordinator.Unchanged) {
+            showAuthentication(failure == null ? "Access expired. Retry to resume your saved sign-in."
+                    : failure.getMessage(), operation);
         } else {
-            showAuthentication(failure == null ? "Session ended. Sign in again." : failure);
+            showAuthentication(failure == null ? "Session ended. Sign in again." : failure.getMessage());
         }
     }
 
@@ -452,27 +459,27 @@ public final class LifeOsDesktopApplication extends Application {
                 stage.setScene(current.scene);
                 maintenance.playFromStart();
             }
-            complete.accept(result, failure);
+            complete.accept(result, failure == null ? null : failure.getMessage());
             maintainSession();
         });
     }
 
-    private <T> void run(SessionWork<T> work, BiConsumer<T, String> complete) {
+    private <T> void run(SessionWork<T> work, BiConsumer<T, IOException> complete) {
         worker.execute(() -> {
             T value;
-            String error;
+            IOException error;
             try {
                 value = work.run();
                 error = null;
             } catch (IOException exception) {
                 value = null;
-                error = exception.getMessage();
+                error = exception;
             } catch (RuntimeException | LinkageError exception) {
                 value = null;
-                error = "The desktop session is unavailable. Check system credential storage and try again.";
+                error = new IOException("The desktop session is unavailable. Check system credential storage and try again.");
             }
             T result = value;
-            String failure = error;
+            IOException failure = error;
             Platform.runLater(() -> {
                 if (!stopped) complete.accept(result, failure);
             });

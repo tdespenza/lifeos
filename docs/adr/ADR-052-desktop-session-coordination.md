@@ -50,6 +50,14 @@ offers the same retry. Retry revalidates an unexpired bearer or asks Identity
 to rotate an expired one. Identity decides whether the saved session still
 permits a refresh. A rejected or uncertain rotation requires sign-in again.
 
+Authentication POSTs use HTTP 100 Continue, which adds an acknowledgement
+before the JDK publishes the credential body. If the transport fails before
+publication, the client atomically disables that body from being sent and
+restores the previous ready marker. Definitive password login rejections
+(HTTP 400, 401, 409, or 429) also restore the previous marker. Once a refresh body may have been sent, the
+marker stays pending on failure. Retry at startup or after access expiry
+preserves a known-unused credential without replaying an uncertain rotation.
+
 Logout immediately hides the workspace and fences running callbacks. The
 coordinator serializes durable invalidation, remote revocation, and vault
 cleanup with other session operations. If a refresh returns during logout,

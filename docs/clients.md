@@ -133,12 +133,11 @@ through your operating system before trying again.
 
 If you end a saved sign-in while its credential store is locked, LifeOS
 blocks local resumption across restarts. Unlock the store and select
-**Retrieve session reference** to display the reference and remove the
-saved credential. Until you retrieve the reference, sign-in and account
-creation are unavailable. If you want to proceed without the reference,
-select **Discard session reference**. Discarding it does not revoke the
-remote session. Copy a retrieved reference before closing LifeOS or
-signing in again.
+**Retrieve session reference** to display the reference. LifeOS keeps it
+available across restarts until you select **Copy session reference** or
+confirm **Discard session reference**. Either action allows sign-in and
+account creation again and prompts LifeOS to remove the saved credential.
+To revoke the remote session, copy the reference and follow the steps below.
 
 If remote sign-out could not be confirmed, select **Copy session reference**
 to identify the exact session. Keep your password and tokens in your own
@@ -146,7 +145,14 @@ trusted client. The reference identifies a session and grants no account
 access. Your LifeOS administrator or support contact can guide you through
 these steps using the [Identity session API](api/identity-service.md).
 Sign in to the same LifeOS account with a trusted HTTPS API client and use
-its access token.
+its access token. Send the requests to the same trusted HTTPS gateway origin
+configured for LifeOS. Replace the example origin and token placeholder with
+your own values in that client.
+
+```http
+GET https://lifeos.example/api/v1/auth/sessions
+Authorization: Bearer <access-token>
+```
 
 1. Call `GET /api/v1/auth/sessions`. If the response has a `nextCursor`, use
    it as the URL-encoded `?cursor=` value on the next request. Find the
@@ -172,14 +178,17 @@ any usable access token in its trusted HTTPS API client until revocation is
 confirmed. A local sign-out can clear that token without freeing a slot on
 the server.
 
-Use the [Identity session API](api/identity-service.md) from that active
-session. List the account's sessions with `GET /api/v1/auth/sessions`.
+Resume an existing session if you can. From that active session, use the
+[Identity session API](api/identity-service.md) on the same trusted HTTPS
+gateway origin configured for LifeOS. List the account's sessions with
+`GET /api/v1/auth/sessions` as shown in [Remote logout recovery](#remote-logout-recovery).
 Follow `nextCursor` to see additional pages. Keep the session marked
 `current` and choose an active session you recognize and want to end.
 Send `POST /api/v1/auth/sessions/{sessionId}/revoke` for the chosen session.
 List sessions again to confirm it reports `revoked: true` or is absent
 before trying desktop sign-in again.
 
-If you lack a usable session or cannot identify a session to revoke, contact
-your LifeOS administrator for help. Keep credentials and access tokens in
-your own trusted client.
+If you lack a usable session, try again after a counted session expires and
+frees a slot. Contact your LifeOS administrator if the limit persists or
+you cannot identify a session to revoke. Keep credentials and access tokens
+in your own trusted client.

@@ -21,7 +21,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Component
 class TrustRootAnchorWork {
 
-    static final int MAX_ATTEMPTS = 20;
+    static final int MAX_FAILURE_ATTEMPTS = 20;
+    private static final int CONFIRMATION_POLL_SECONDS = 5;
     private final JdbcClient db;
     private final MeterRegistry metrics;
 
@@ -127,43 +128,65 @@ class TrustRootAnchorWork {
             return;
         }
 
-        boolean exhausted = !result.terminal() && claim.attempt() >= MAX_ATTEMPTS;
-        TrustDigestAnchorState state = exhausted ? (transaction == null ? FAILED : INDETERMINATE) : result.state();
-        boolean terminal = result.terminal() || exhausted;
         Evidence evidence = result.evidence();
         if (evidence != null) {
             db.sql("""
-                    UPDATE trust_root_anchor_transaction
-                    SET receipt_block = :block, receipt_block_hash = :blockHash
-                    WHERE request_id = :request
+                    UPDATE trust_root_anchor_transaction SET receipt_block = :block, receipt_block_hash = :blockHash,
+                        receipt_observed_at = CURRENT_TIMESTAMP
+                    WHERE request_id = :request AND receipt_observed_at IS NULL
                     """).param("request", claim.id()).param("block", evidence.block())
                     .param("blockHash", evidence.blockHash()).update();
         }
+
+        boolean waitingForDepth = result.waitingForDepth();
+        boolean confirmationExpired = waitingForDepth && confirmationWindowElapsed(claim.id());
+        boolean retriesExhausted = !waitingForDepth && !result.terminal() && claim.attempt() >= MAX_FAILURE_ATTEMPTS;
+        boolean terminal = result.terminal() || retriesExhausted || confirmationExpired;
+        TrustDigestAnchorState state = result.state();
+        String failure = result.failure();
+        if (retriesExhausted || confirmationExpired) {
+            state = transaction == null ? FAILED : INDETERMINATE;
+            failure = confirmationExpired ? "CONFIRMATION_WAIT_EXHAUSTED" : "RETRY_EXHAUSTED";
+        }
+        // Charge the attempt at claim time so an expired lease counts. A healthy shallow
+        // receipt refunds it and follows the separate, durable confirmation window.
+        int attempts = waitingForDepth ? claim.attempt() - 1 : claim.attempt();
+        int delay = waitingForDepth ? CONFIRMATION_POLL_SECONDS : retryDelay(claim.attempt());
         db.sql("""
                 UPDATE trust_digest_anchor_request SET state = :state, block_number = :block,
                     last_failure_code = :failure, updated_at = CURRENT_TIMESTAMP, root_lease_token = NULL,
-                    root_lease_until = NULL, root_due_at = CASE WHEN :terminal THEN NULL
+                    root_attempts = :attempts, root_lease_until = NULL, root_due_at = CASE WHEN :terminal THEN NULL
                         ELSE CURRENT_TIMESTAMP + CAST(:delay AS INTEGER) * INTERVAL '1' SECOND END
                 WHERE request_id = :request
                 """).param("state", state.name()).param("block", state == CONFIRMED ? evidence.block() : null)
-                .param("failure", exhausted ? "RETRY_EXHAUSTED" : result.failure()).param("terminal", terminal)
-                .param("delay", retryDelay(claim.attempt())).param("request", claim.id()).update();
+                .param("failure", failure).param("terminal", terminal).param("attempts", attempts)
+                .param("delay", delay).param("request", claim.id()).update();
 
-        if (result.nonceConsumed()) {
+        if (result.nonceDisposition() != NonceDisposition.UNRESOLVED) {
             db.sql("UPDATE trust_root_anchor_transaction SET signed_bytes = NULL WHERE request_id = :request")
                     .param("request", claim.id()).update();
-            releaseSigner(claim, transaction.nonce().add(BigInteger.ONE));
+            BigInteger nextNonce = result.nonceDisposition() == NonceDisposition.CONSUMED
+                    ? transaction.nonce().add(BigInteger.ONE) : transaction.nonce();
+            releaseSigner(claim, nextNonce);
         } else if (transaction == null && terminal) {
             releaseSigner(claim, claim.minimumNonce());
         }
 
         metrics.counter("trust.root.anchor.state", "state", state.name()).increment();
-        if (exhausted) {
-            metrics.counter("trust.root.anchor.exhausted", "stage", "chain").increment();
+        if (retriesExhausted || confirmationExpired) {
+            metrics.counter("trust.root.anchor.exhausted", "stage", confirmationExpired ? "confirmation" : "chain")
+                    .increment();
         }
         if (state == CONFIRMED) {
             metrics.timer("trust.root.anchor.confirmation").record(Duration.between(claim.createdAt(), OffsetDateTime.now()));
         }
+    }
+
+    private boolean confirmationWindowElapsed(UUID requestId) {
+        return db.sql("""
+                SELECT receipt_observed_at <= CURRENT_TIMESTAMP - INTERVAL '1' HOUR
+                FROM trust_root_anchor_transaction WHERE request_id = :request
+                """).param("request", requestId).query(Boolean.class).single();
     }
 
     private boolean lockLease(Claim claim) {
@@ -204,14 +227,21 @@ class TrustRootAnchorWork {
 
     record Evidence(long block, String blockHash) {}
 
-    record Result(TrustDigestAnchorState state, String failure, Evidence evidence, boolean nonceConsumed) {
+    enum NonceDisposition { UNRESOLVED, REUSABLE, CONSUMED }
+
+    record Result(TrustDigestAnchorState state, String failure, Evidence evidence,
+                  NonceDisposition nonceDisposition) {
+
+        boolean waitingForDepth() {
+            return state == TrustDigestAnchorState.SUBMITTED && evidence != null;
+        }
 
         static Result prepareUnavailable() {
-            return new Result(PENDING, "PREPARE_UNAVAILABLE", null, false);
+            return new Result(PENDING, "PREPARE_UNAVAILABLE", null, NonceDisposition.UNRESOLVED);
         }
 
         static Result uncertain(String failure) {
-            return new Result(INDETERMINATE, failure, null, false);
+            return new Result(INDETERMINATE, failure, null, NonceDisposition.UNRESOLVED);
         }
 
         boolean terminal() {

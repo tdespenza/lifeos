@@ -173,7 +173,8 @@ async function verify() {
     assert.equal((await provider.getTransactionReceipt(status.transactionHash)).blockHash, status.blockHash);
     assert.equal(await contract.isAnchored("0x" + root), true);
     const timestamp = await contract.anchoredAt("0x" + root);
-    assert.ok(timestamp > 0n);
+    const inclusion = await provider.getBlock(status.blockHash);
+    assert.equal(timestamp, BigInt(inclusion.timestamp));
     assert.equal(await provider.getTransactionCount(signer.address), startNonce + 1);
     const broadcast = JSON.parse(fs.readFileSync("/data/broadcasts.json"));
     assert.deepEqual(broadcast, { count: 2, firstTwoIdentical: true, trace: true });
@@ -186,7 +187,7 @@ async function verify() {
     assert.equal((await provider.getTransactionReceipt(second.transactionHash)).logs.length, 0);
     assert.equal(await contract.anchoredAt("0x" + root), timestamp);
     fs.writeFileSync("/data/confirmed.json", JSON.stringify({ id, root, owner }));
-    console.log("Gateway authorization, concurrent reservation, two lost replies, exact bytes, depth and duplicate root verified");
+    console.log("Gateway authorization, concurrent reservation, two lost replies, exact bytes, depth, first block timestamp and duplicate root verified");
 }
 
 const action = { deploy, fixtures, verify, atomicFailure }[process.argv[2]];

@@ -59,19 +59,26 @@ parameter logging and exclude signed payloads from diagnostics.
   the operator can clear the dead marker, lease fields and attempt counter on that same row and
   set its due time to now. Its immutable event UUID survives replay. Malformed inputs can also
   reach Kafka's `.DLT`. The scanner recovers due requests even when Kafka is unavailable.
-- The chain worker takes up to twenty attempts with capped jitter. If the nonce is still unresolved,
-  the signing account stays reserved. Compare the stored hash, chain, contract, expected sender
-  nonce and observed block against the reviewed node before intervening. Inspect `eth_getTransactionByHash`,
-  `eth_getTransactionReceipt`, canonical block hashes and pending/latest nonce. If evidence is
-  consistent and the RPC outage was repaired, requeue the existing exhausted request by resetting
-  `root_attempts` to zero and setting `root_due_at` to now. Check that its lease is inactive
-  and preserve its transaction row, signer reservation, and signed bytes. The worker applies the
-  same confirmation checks on recovery.
-- Treat a consumed nonce with a missing hash, changed observed inclusion, or definitive rejection
-  as an incident. Keep the original nonce reserved while investigating. Retire an irrecoverable
-  signer through a reviewed operational change. Never reset a signed request to `PENDING`, delete
-  its intent, or replace its signature to make the queue advance. A canonical receipt at the
-  configured depth releases the nonce and scrubs the bytes. The hash and receipt evidence remain.
+- The chain worker has a twenty-attempt budget for failed or ambiguous work, including expired
+  leases. Healthy canonical receipts below the configured depth are checked every five seconds
+  within one hour of the first recorded canonical observation. This accommodates 128 confirmations
+  on a ten-second chain. If the window or retry budget expires, the request stops polling and the
+  signer stays reserved while its nonce is unresolved. Inspect `root_due_at` and `last_failure_code`
+  by the caller's tracking ID to distinguish scheduled work from operator recovery.
+- Before resuming, compare the stored hash, chain, contract, sender nonce, and observed block
+  against the reviewed node. Inspect `eth_getTransactionByHash`, `eth_getTransactionReceipt`,
+  canonical block hashes, and latest and pending nonces. To requeue a recoverable exhausted
+  request, check that its lease is inactive and any signed transaction still holds the signer
+  reservation. Reset `root_attempts` and set `root_due_at` to now. If a canonical receipt was
+  previously recorded, refresh `receipt_observed_at` to open another confirmation window.
+  Preserve its transaction identity, receipt evidence, and signed bytes.
+- A definitive first-send validation rejection makes the request `FAILED`. When the expected
+  chain reports the same reserved nonce in both latest and pending state, the worker releases
+  that nonce for another request and scrubs the rejected bytes. If those facts cannot be verified,
+  the signer stays reserved for investigation. An exhausted or requeued request keeps its
+  original transaction hash. Do not reset a signed request to `PENDING` or replace its signature
+  to advance the queue. Canonical inclusion at the configured depth also releases the signer
+  and scrubs the signed bytes.
 
 Production operation requires private multi-validator infrastructure, authenticated TLS RPC,
 controlled contract deployment, managed signer custody, backups and staging evidence.

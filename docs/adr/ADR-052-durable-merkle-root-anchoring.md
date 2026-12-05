@@ -16,9 +16,11 @@ event UUID in the request before acknowledgement. A bounded due-work scan recove
 independently of broker delivery and the relay retries expired publication leases.
 
 The root worker owns a dedicated funded signer per chain. A locked PostgreSQL signer row reserves
-one active request across replicas. It remains reserved until canonical inclusion consumes the
-nonce, or until unsigned work ends. Before calling `eth_sendRawTransaction` the worker commits
-the target, nonce, signed bytes, local hash, depth policy, and a `SUBMITTED` intent. Every
+one active request across replicas. The worker releases it when canonical inclusion consumes the
+nonce, unsigned work ends, or a definitive first-send rejection is followed by matching latest
+and pending nonce checks agree on the reserved nonce on the expected chain. Before calling
+`eth_sendRawTransaction` the worker commits the target, nonce, signed bytes, local hash, depth
+policy, and a `SUBMITTED` intent. Every
 rebroadcast uses those bytes. Calldata is exactly `anchorRoot(bytes32)`; the registry stores the
 root and its first block timestamp. A different request can anchor the same root, and the contract
 preserves its original timestamp.
@@ -27,10 +29,12 @@ Confirmation requires a successful receipt, the expected signed transaction call
 inclusion block, the persisted confirmation depth, and a matching registry event or the duplicate
 root's historical `isAnchored` result. A missing or changed observed inclusion freezes automatic
 confirmation until matching canonical evidence returns. Definitive rejection or canonical revert
-yields `FAILED`. Missing evidence or exhausted reconciliation with a signed transaction can yield
-`INDETERMINATE`. Lease tokens fence writes after expiration. Transaction hashes and receipt
-evidence survive terminal states. Signed bytes are scrubbed after canonical nonce consumption and
-retained with restricted access while the nonce is unresolved.
+yields `FAILED`. An ambiguous send, missing evidence, or exhausted reconciliation can yield
+`INDETERMINATE`. Healthy shallow receipts use a five-second poll delay and a one-hour window
+measured from the first stored canonical observation. Failed or ambiguous checks and expired
+worker leases use the separate twenty-attempt budget. Lease tokens fence writes after expiration.
+Transaction hashes and receipt evidence survive terminal states. Signed bytes are scrubbed when
+the nonce is consumed or known reusable, and retained with restricted access during uncertainty.
 
 The local Besu profile generates an isolated single-validator QBFT genesis on first start. It has
 two public prefunded test accounts and provides no independent finality. The worker is opt-in. Media, document proofs,

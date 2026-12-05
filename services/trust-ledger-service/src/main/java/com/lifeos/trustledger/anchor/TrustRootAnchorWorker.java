@@ -69,7 +69,7 @@ class TrustRootAnchorWorker {
         private void process(Claim claim) {
             Prepared transaction = work.prepared(claim).orElse(null);
             Result result;
-            if (claim.attempt() > TrustRootAnchorWork.MAX_ATTEMPTS) {
+            if (claim.attempt() > TrustRootAnchorWork.MAX_FAILURE_ATTEMPTS) {
                 // An expired final lease still needs a terminal state. It gets no further RPC.
                 work.finish(claim, transaction, transaction == null ? Result.prepareUnavailable()
                         : Result.uncertain("RETRY_EXHAUSTED"));

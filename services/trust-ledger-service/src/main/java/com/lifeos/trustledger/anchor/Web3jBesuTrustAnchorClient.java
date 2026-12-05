@@ -3,6 +3,9 @@ package com.lifeos.trustledger.anchor;
 import static com.lifeos.trustledger.anchor.TrustDigestAnchorState.CONFIRMED;
 import static com.lifeos.trustledger.anchor.TrustDigestAnchorState.FAILED;
 import static com.lifeos.trustledger.anchor.TrustDigestAnchorState.SUBMITTED;
+import static com.lifeos.trustledger.anchor.TrustRootAnchorWork.NonceDisposition.CONSUMED;
+import static com.lifeos.trustledger.anchor.TrustRootAnchorWork.NonceDisposition.REUSABLE;
+import static com.lifeos.trustledger.anchor.TrustRootAnchorWork.NonceDisposition.UNRESOLVED;
 
 import com.lifeos.trustledger.anchor.TrustRootAnchorWork.Account;
 import com.lifeos.trustledger.anchor.TrustRootAnchorWork.Evidence;
@@ -187,16 +190,48 @@ public class Web3jBesuTrustAnchorClient implements TrustAnchorClient, AutoClosea
             EthSendTransaction response = send("broadcast", rpc.ethSendRawTransaction(Numeric.toHexString(tx.bytes())));
             if (!response.hasError()) {
                 return tx.hash().equalsIgnoreCase(response.getTransactionHash())
-                        ? new Result(SUBMITTED, null, null, false)
+                        ? new Result(SUBMITTED, null, null, UNRESOLVED)
                         : Result.uncertain("RPC_HASH_MISMATCH");
             }
-            String message = response.getError().getMessage();
-            if (firstAttempt && message != null && (message.equalsIgnoreCase("intrinsic gas too low")
-                    || message.equalsIgnoreCase("invalid sender"))) {
-                return new Result(FAILED, "TRANSACTION_REJECTED", null, false);
+            if (firstAttempt && definitiveRejection(response.getError())) {
+                // A validation rejection answers this send. The chain and pool must also
+                // agree that the reserved nonce is free before another request can use it.
+                boolean reusable = false;
+                try {
+                    requireChain(tx.account());
+                    reusable = nonceIsFree(tx);
+                } catch (RpcUnavailable | ArithmeticException ignored) {
+                    // Leave the reservation attached to the failed request for reconciliation.
+                }
+                return new Result(FAILED, "TRANSACTION_REJECTED", null, reusable ? REUSABLE : UNRESOLVED);
             }
-            // Already-known, nonce-too-low, and all other RPC errors have an unknown submission outcome.
+            // A replay may follow an accepted submission. Known-transaction and nonce errors
+            // also give no evidence that the original hash will never be included.
             return Result.uncertain("BROADCAST_UNCERTAIN");
+        }
+
+        private static boolean definitiveRejection(Response.Error error) {
+            String message = error.getMessage();
+            // Besu reuses RPC codes across errors. Match the transaction validation response
+            // as well as its code so a disabled pool or a different RPC failure stays uncertain.
+            return switch (error.getCode()) {
+                case -32002 -> "Invalid signature".equals(message);
+                case -32003 -> "Intrinsic gas exceeds gas limit".equals(message);
+                case -32004 -> "Upfront cost exceeds account balance".equals(message);
+                case -32005 -> "Transaction gas limit exceeds block gas limit".equals(message)
+                        || "Transaction gas limit cap exceeded".equals(message);
+                case -32007 -> "Sender account not authorized to send transactions".equals(message);
+                case -32009 -> "Gas price below configured minimum gas price".equals(message)
+                        || "Gas price below current base fee".equals(message);
+                case -32000 -> "Wrong chainId".equals(message) || "intrinsic gas too low".equalsIgnoreCase(message)
+                        || "invalid sender".equalsIgnoreCase(message);
+                default -> false;
+            };
+        }
+
+        private boolean nonceIsFree(Prepared tx) {
+            return tx.nonce().equals(nonce(tx.account(), DefaultBlockParameterName.LATEST))
+                    && tx.nonce().equals(nonce(tx.account(), DefaultBlockParameterName.PENDING));
         }
 
         Result inspect(Prepared tx, String root) {
@@ -211,12 +246,11 @@ public class Web3jBesuTrustAnchorClient implements TrustAnchorClient, AutoClosea
             var found = call("transaction", rpc.ethGetTransactionByHash(tx.hash())).getTransaction();
             if (found.isPresent()) {
                 return matchesTransaction(tx, root, found.orElseThrow())
-                        ? new Result(SUBMITTED, null, null, false)
+                        ? new Result(SUBMITTED, null, null, UNRESOLVED)
                         : Result.uncertain("TRANSACTION_IDENTITY_MISMATCH");
             }
             // A consumed nonce with no matching hash may reflect node divergence or an outside sender.
-            if (!tx.nonce().equals(nonce(tx.account(), DefaultBlockParameterName.LATEST))
-                    || !tx.nonce().equals(nonce(tx.account(), DefaultBlockParameterName.PENDING))) {
+            if (!nonceIsFree(tx)) {
                 return Result.uncertain("NONCE_UNRESOLVED");
             }
             return broadcast(tx, false);
@@ -248,7 +282,7 @@ public class Web3jBesuTrustAnchorClient implements TrustAnchorClient, AutoClosea
 
             BigInteger tip = call("head", rpc.ethBlockNumber()).getBlockNumber();
             if (tip.compareTo(BigInteger.valueOf(block).add(BigInteger.valueOf(tx.depth() - 1L))) < 0) {
-                return new Result(SUBMITTED, null, evidence, false);
+                return new Result(SUBMITTED, null, evidence, UNRESOLVED);
             }
             boolean successful = receipt.isStatusOK();
             if (successful && !provesRoot(tx, root, receipt, evidence)) {
@@ -257,8 +291,8 @@ public class Web3jBesuTrustAnchorClient implements TrustAnchorClient, AutoClosea
             if (!canonical(evidence)) {
                 return Result.uncertain("RECEIPT_INCONSISTENT");
             }
-            return successful ? new Result(CONFIRMED, null, evidence, true)
-                    : new Result(FAILED, "TRANSACTION_REVERTED", evidence, true);
+            return successful ? new Result(CONFIRMED, null, evidence, CONSUMED)
+                    : new Result(FAILED, "TRANSACTION_REVERTED", evidence, CONSUMED);
         }
 
         private boolean canonical(Evidence evidence) {

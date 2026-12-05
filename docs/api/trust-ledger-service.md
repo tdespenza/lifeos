@@ -77,7 +77,23 @@ status includes `chainId`, `blockNumber`, `blockHash`, and the applied `confirma
 | `SUBMITTED` | A signed transaction may have been broadcast or is awaiting receipt/depth. |
 | `CONFIRMED` | The expected call succeeded in a canonical block with sufficient depth and verified registry evidence. |
 | `FAILED` | Definitive rejection, canonical revert, or pre-submission failure after bounded retry. |
-| `INDETERMINATE` | Chain evidence is missing or inconsistent, or reconciliation ran out of attempts. |
+| `INDETERMINATE` | Chain evidence is missing or inconsistent, or the retry budget or confirmation window expired. |
+
+Poll `PENDING` and `SUBMITTED` with backoff within your application's wait limit.
+Confirmation-depth polling has a one-hour window from the first canonical receipt. If your
+wait expires or the state stays `INDETERMINATE`, give the original tracking ID to the operator.
+An indeterminate status can still be reconciling. The operator can tell whether another attempt
+is due or recovery is required. For `FAILED`, stop automated polling and ask the operator to
+check the recorded failure and signer reservation. If you retry the HTTP POST, use the original
+root and idempotency key to recover its tracking ID and current state. A fresh key creates a
+separate request, even for the same root.
+
+Keep the Merkle root with the proof. With authorized Besu RPC access, use the configured chain
+and `AnchorRegistry` contract address to call `isAnchored(bytes32)` with that root through
+`eth_call` at a canonical block. If it returns true, call `anchoredAt(bytes32)` at the same
+block to read the first anchor timestamp as Unix seconds. When another request anchors an
+existing root, its confirmed receipt can refer to a later block. The registry keeps the
+timestamp of the first successful anchor.
 
 See the [blockchain runbook](../operations/local-blockchain.md) for opt-in configuration and recovery.
 

@@ -1,12 +1,16 @@
 package com.lifeos.trustledger.anchor;
 
+import static com.lifeos.trustledger.anchor.RootAnchorRpcFixture.includedReceipt;
+import static com.lifeos.trustledger.anchor.RootAnchorRpcFixture.reply;
+import static com.lifeos.trustledger.anchor.TrustDigestAnchorState.INDETERMINATE;
+import static com.lifeos.trustledger.anchor.TrustRootAnchorWork.NonceDisposition.CONSUMED;
+import static com.lifeos.trustledger.anchor.TrustRootAnchorWork.NonceDisposition.UNRESOLVED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 import com.lifeos.trustledger.anchor.TrustRootAnchorWork.Evidence;
 import com.lifeos.trustledger.anchor.TrustRootAnchorWork.Prepared;
@@ -17,22 +21,18 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import java.io.IOException;
 import java.math.BigInteger;
-import java.util.List;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.web3j.crypto.Hash;
 import org.web3j.protocol.Web3j;
-import org.web3j.protocol.core.Request;
 import org.web3j.protocol.core.Response;
-import org.web3j.protocol.core.methods.response.EthBlock;
 import org.web3j.protocol.core.methods.response.EthBlockNumber;
+import org.web3j.protocol.core.methods.response.EthCall;
 import org.web3j.protocol.core.methods.response.EthChainId;
 import org.web3j.protocol.core.methods.response.EthGetTransactionCount;
 import org.web3j.protocol.core.methods.response.EthGetTransactionReceipt;
 import org.web3j.protocol.core.methods.response.EthSendTransaction;
 import org.web3j.protocol.core.methods.response.EthTransaction;
-import org.web3j.protocol.core.methods.response.Transaction;
-import org.web3j.protocol.core.methods.response.TransactionReceipt;
 import org.web3j.utils.Numeric;
 
 class Web3jBesuRootTransactionsTest {
@@ -58,23 +58,23 @@ class Web3jBesuRootTransactionsTest {
 
         var chain = new EthChainId();
         chain.setResult("0x539");
-        doReturn(request(chain)).when(rpc).ethChainId();
+        doReturn(reply(chain)).when(rpc).ethChainId();
     }
 
     @Test
     void missingReceiptRebroadcastsExactBytesOnlyIfTheNonceIsStillFree() throws IOException {
-        doReturn(request(new EthGetTransactionReceipt())).when(rpc).ethGetTransactionReceipt(tx.hash());
-        doReturn(request(new EthTransaction())).when(rpc).ethGetTransactionByHash(tx.hash());
+        doReturn(reply(new EthGetTransactionReceipt())).when(rpc).ethGetTransactionReceipt(tx.hash());
+        doReturn(reply(new EthTransaction())).when(rpc).ethGetTransactionByHash(tx.hash());
         var nonce = new EthGetTransactionCount();
         nonce.setResult("0x2");
-        doReturn(request(nonce)).when(rpc).ethGetTransactionCount(any(), any());
-        assertThat(client.inspect(tx, ROOT).failure()).isEqualTo("NONCE_UNRESOLVED");
+        doReturn(reply(nonce)).when(rpc).ethGetTransactionCount(any(), any());
+        assertIndeterminate(client.inspect(tx, ROOT), "NONCE_UNRESOLVED");
         verify(rpc, never()).ethSendRawTransaction(any());
 
         nonce.setResult("0x1");
         var sent = new EthSendTransaction();
         sent.setResult(tx.hash());
-        doReturn(request(sent)).when(rpc).ethSendRawTransaction("0x010203");
+        doReturn(reply(sent)).when(rpc).ethSendRawTransaction("0x010203");
         assertThat(client.inspect(tx, ROOT).state()).isEqualTo(TrustDigestAnchorState.SUBMITTED);
         verify(rpc).ethSendRawTransaction("0x010203");
     }
@@ -83,87 +83,66 @@ class Web3jBesuRootTransactionsTest {
     void priorReceiptThatDisappearsOrChangesNeverTriggersASecondSubmission() throws IOException {
         var observed = new Prepared(tx.account(), tx.contract(), tx.nonce(), tx.bytes(), tx.hash(), tx.depth(), EVIDENCE);
         var receipt = new EthGetTransactionReceipt();
-        doReturn(request(receipt)).when(rpc).ethGetTransactionReceipt(tx.hash());
-        assertThat(client.inspect(observed, ROOT).failure()).isEqualTo("RECEIPT_MISSING");
+        doReturn(reply(receipt)).when(rpc).ethGetTransactionReceipt(tx.hash());
+        assertIndeterminate(client.inspect(observed, ROOT), "RECEIPT_MISSING");
 
-        var moved = receipt("0x1");
+        var moved = RootAnchorRpcFixture.receipt(tx, "0x1", EVIDENCE);
         moved.setBlockHash("0x" + "c".repeat(64));
         receipt.setResult(moved);
-        assertThat(client.inspect(observed, ROOT).failure()).isEqualTo("RECEIPT_CHANGED");
+        assertIndeterminate(client.inspect(observed, ROOT), "RECEIPT_CHANGED");
         verify(rpc, never()).ethSendRawTransaction(any());
     }
 
     @Test
-    void definitiveFirstRejectionIsFailedButARejectedRetryRemainsUncertain() throws IOException {
+    void aDefinitiveRejectionWithAnOccupiedNonceKeepsItReservedAndARejectedRetryRemainsUncertain() throws IOException {
         var response = new EthSendTransaction();
-        response.setError(new Response.Error(-32000, "invalid sender"));
-        doReturn(request(response)).when(rpc).ethSendRawTransaction("0x010203");
+        response.setError(new Response.Error(-32003, "Intrinsic gas exceeds gas limit"));
+        doReturn(reply(response)).when(rpc).ethSendRawTransaction("0x010203");
+        var nonce = new EthGetTransactionCount();
+        nonce.setResult("0x2");
+        doReturn(reply(nonce)).when(rpc).ethGetTransactionCount(any(), any());
 
-        assertThat(client.broadcast(tx, true).state()).isEqualTo(TrustDigestAnchorState.FAILED);
-        assertThat(client.broadcast(tx, false).state()).isEqualTo(TrustDigestAnchorState.INDETERMINATE);
+        assertThat(client.broadcast(tx, true)).isEqualTo(new TrustRootAnchorWork.Result(
+                TrustDigestAnchorState.FAILED, "TRANSACTION_REJECTED", null, UNRESOLVED));
+        assertIndeterminate(client.broadcast(tx, false), "BROADCAST_UNCERTAIN");
     }
 
     @Test
     void revertedReceiptWaitsForDepthThenFailsAndReleasesTheConsumedNonce() throws IOException {
-        setIncluded("0x0", BLOCK_HASH);
+        includedReceipt(rpc, tx, ROOT, EVIDENCE, "0x0", BLOCK_HASH);
         var tip = new EthBlockNumber();
         tip.setResult("0xb");
-        doReturn(request(tip)).when(rpc).ethBlockNumber();
+        doReturn(reply(tip)).when(rpc).ethBlockNumber();
 
         assertThat(client.inspect(tx, ROOT)).isEqualTo(
-                new TrustRootAnchorWork.Result(TrustDigestAnchorState.SUBMITTED, null, EVIDENCE, false));
+                new TrustRootAnchorWork.Result(TrustDigestAnchorState.SUBMITTED, null, EVIDENCE, UNRESOLVED));
         tip.setResult("0xc");
         assertThat(client.inspect(tx, ROOT)).isEqualTo(
-                new TrustRootAnchorWork.Result(TrustDigestAnchorState.FAILED, "TRANSACTION_REVERTED", EVIDENCE, true));
+                new TrustRootAnchorWork.Result(TrustDigestAnchorState.FAILED, "TRANSACTION_REVERTED", EVIDENCE, CONSUMED));
     }
 
     @Test
     void nonCanonicalReceiptDoesNotConfirmEvenIfItReportsSuccess() throws IOException {
-        setIncluded("0x1", "0x" + "c".repeat(64));
-        assertThat(client.inspect(tx, ROOT).failure()).isEqualTo("RECEIPT_INCONSISTENT");
+        includedReceipt(rpc, tx, ROOT, EVIDENCE, "0x1", "0x" + "c".repeat(64));
+        assertIndeterminate(client.inspect(tx, ROOT), "RECEIPT_INCONSISTENT");
         verify(rpc, never()).ethBlockNumber();
     }
 
-    private void setIncluded(String status, String canonicalHash) throws IOException {
-        var receipt = new EthGetTransactionReceipt();
-        receipt.setResult(receipt(status));
-        doReturn(request(receipt)).when(rpc).ethGetTransactionReceipt(tx.hash());
+    @Test
+    void successfulCanonicalReceiptStillNeedsRegistryEvidence() throws IOException {
+        includedReceipt(rpc, tx, ROOT, EVIDENCE, "0x1", BLOCK_HASH);
+        var tip = new EthBlockNumber();
+        tip.setResult("0xc");
+        doReturn(reply(tip)).when(rpc).ethBlockNumber();
+        var absentRoot = new EthCall();
+        absentRoot.setResult("0x" + "0".repeat(64));
+        doReturn(reply(absentRoot)).when(rpc).ethCall(any(), any());
 
-        var included = new Transaction();
-        included.setHash(tx.hash());
-        included.setFrom(tx.account().address());
-        included.setTo(tx.contract());
-        included.setNonce("0x1");
-        included.setInput(Hash.sha3String("anchorRoot(bytes32)").substring(0, 10) + ROOT);
-        included.setBlockNumber("0xa");
-        included.setBlockHash(BLOCK_HASH);
-        var transaction = new EthTransaction();
-        transaction.setResult(included);
-        doReturn(request(transaction)).when(rpc).ethGetTransactionByHash(tx.hash());
-
-        var block = new EthBlock.Block();
-        block.setHash(canonicalHash);
-        var canonical = new EthBlock();
-        canonical.setResult(block);
-        doReturn(request(canonical)).when(rpc).ethGetBlockByNumber(any(), org.mockito.ArgumentMatchers.anyBoolean());
+        assertIndeterminate(client.inspect(tx, ROOT), "ANCHOR_EVIDENCE_MISSING");
     }
 
-    private TransactionReceipt receipt(String status) {
-        var receipt = new TransactionReceipt();
-        receipt.setStatus(status);
-        receipt.setTransactionHash(tx.hash());
-        receipt.setBlockNumber("0xa");
-        receipt.setBlockHash(BLOCK_HASH);
-        receipt.setFrom(tx.account().address());
-        receipt.setTo(tx.contract());
-        receipt.setLogs(List.of());
-        return receipt;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <T extends Response<?>> Request<?, T> request(T response) throws IOException {
-        Request<?, T> request = mock(Request.class);
-        when(request.send()).thenReturn(response);
-        return request;
+    private static void assertIndeterminate(TrustRootAnchorWork.Result result, String failure) {
+        assertThat(result.state()).isEqualTo(INDETERMINATE);
+        assertThat(result.failure()).isEqualTo(failure);
     }
 }

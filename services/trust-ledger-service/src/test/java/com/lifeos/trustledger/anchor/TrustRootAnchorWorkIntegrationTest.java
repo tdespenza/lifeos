@@ -1,26 +1,58 @@
 package com.lifeos.trustledger.anchor;
 
+import static com.lifeos.trustledger.anchor.RootAnchorRpcFixture.includedReceipt;
+import static com.lifeos.trustledger.anchor.RootAnchorRpcFixture.reply;
+import static com.lifeos.trustledger.anchor.TrustDigestAnchorState.CONFIRMED;
 import static com.lifeos.trustledger.anchor.TrustDigestAnchorState.FAILED;
 import static com.lifeos.trustledger.anchor.TrustDigestAnchorState.INDETERMINATE;
 import static com.lifeos.trustledger.anchor.TrustDigestAnchorState.SUBMITTED;
+import static com.lifeos.trustledger.anchor.TrustRootAnchorWork.MAX_FAILURE_ATTEMPTS;
+import static com.lifeos.trustledger.anchor.TrustRootAnchorWork.NonceDisposition.REUSABLE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 import com.lifeos.trustledger.access.TrustSubject;
 import com.lifeos.trustledger.anchor.TrustRootAnchorWork.Account;
+import com.lifeos.trustledger.anchor.TrustRootAnchorWork.Evidence;
 import com.lifeos.trustledger.anchor.TrustRootAnchorWork.Prepared;
 import com.lifeos.trustledger.anchor.TrustRootAnchorWork.Result;
+import com.lifeos.trustledger.anchor.Web3jBesuTrustAnchorClient.RootTransactions;
+import com.lifeos.trustledger.config.BesuAnchorProperties;
+import com.lifeos.trustledger.config.RootAnchorProperties;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.micrometer.observation.ObservationRegistry;
+import java.io.IOException;
 import java.math.BigInteger;
 import java.util.UUID;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.web3j.crypto.Hash;
+import org.web3j.protocol.Web3j;
+import org.web3j.protocol.core.DefaultBlockParameterName;
+import org.web3j.protocol.core.Response;
+import org.web3j.protocol.core.methods.response.EthBlockNumber;
+import org.web3j.protocol.core.methods.response.EthCall;
+import org.web3j.protocol.core.methods.response.EthChainId;
+import org.web3j.protocol.core.methods.response.EthGetCode;
+import org.web3j.protocol.core.methods.response.EthGetTransactionCount;
+import org.web3j.protocol.core.methods.response.EthSendTransaction;
 
 @SpringBootTest(properties = "spring.datasource.url="
         + "jdbc:h2:mem:root_anchor_work;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE")
 class TrustRootAnchorWorkIntegrationTest {
 
     private static final String ROOT = "d".repeat(64);
+    private static final String CONTRACT = "0x" + "b".repeat(40);
+    private static final long NONCE = 2;
     private static final Account SIGNER = new Account(1337, "0x" + "a".repeat(40));
 
     @Autowired
@@ -35,9 +67,17 @@ class TrustRootAnchorWorkIntegrationTest {
     @Autowired
     private JdbcClient db;
 
+    @BeforeEach
+    void clearScratchQueue() {
+        db.sql("DELETE FROM trust_root_anchor_outbox").update();
+        db.sql("DELETE FROM trust_root_anchor_transaction").update();
+        db.sql("DELETE FROM trust_root_anchor_signer").update();
+        db.sql("DELETE FROM trust_digest_anchor_request").update();
+    }
+
     @Test
     void expiredWorkerCannotFinishAndRecoveryKeepsSignedIdentityAndBlocksTheSignerOnExhaustion() {
-        var owner = new TrustSubject(UUID.randomUUID(), UUID.randomUUID(), "password", ROOT);
+        var owner = owner();
         UUID first = anchors.requestRoot(owner, ROOT, "first").trackingId();
 
         var originalEvent = outbox.claim().orElseThrow();
@@ -66,8 +106,8 @@ class TrustRootAnchorWorkIntegrationTest {
         // lease, while the due-work scanner can recover an expired claim on the final attempt.
         db.sql("""
                 UPDATE trust_digest_anchor_request SET root_lease_until = CURRENT_TIMESTAMP - INTERVAL '1' SECOND,
-                    root_attempts = :prior WHERE request_id = :id
-                """).param("prior", TrustRootAnchorWork.MAX_ATTEMPTS - 1).param("id", first).update();
+                    root_due_at = CURRENT_TIMESTAMP, root_attempts = :prior WHERE request_id = :id
+                """).param("prior", MAX_FAILURE_ATTEMPTS - 1).param("id", first).update();
         var recovered = work.claim(SIGNER).orElseThrow();
         assertThat(recovered.lease()).isNotEqualTo(original.lease());
         var persisted = work.prepared(recovered).orElseThrow();
@@ -75,16 +115,164 @@ class TrustRootAnchorWorkIntegrationTest {
         assertThat(persisted.hash()).isEqualTo(prepared.hash());
         assertThat(persisted.nonce()).isEqualTo(prepared.nonce());
 
-        work.finish(original, prepared, new Result(FAILED, "TRANSACTION_REJECTED", null, false));
+        work.finish(original, prepared, new Result(FAILED, "TRANSACTION_REJECTED", null, REUSABLE));
         assertThat(anchors.rootStatus(owner, first)).get().extracting(TrustRootAnchorStatus::state).isEqualTo(SUBMITTED);
 
         work.finish(recovered, persisted, Result.uncertain("RPC_UNAVAILABLE"));
         assertThat(anchors.rootStatus(owner, first)).get()
                 .extracting(TrustRootAnchorStatus::state).isEqualTo(INDETERMINATE);
         assertThat(work.prepared(recovered).orElseThrow().bytes()).containsExactly(signed);
+        assertTerminal(first, "RETRY_EXHAUSTED");
 
         UUID second = anchors.requestRoot(owner, ROOT, "second").trackingId();
         outbox.receive(outbox.claim().orElseThrow().id(), second);
         assertThat(work.claim(SIGNER)).isEmpty();
+    }
+
+    @Test
+    void definitiveBesuRejectionPersistsFailedForTheOwnerAndTheNextRequestClaimsTheNonce() throws IOException {
+        var owner = owner();
+        UUID rejected = anchors.requestRoot(owner, ROOT, "rejected").trackingId();
+        UUID next = anchors.requestRoot(owner, ROOT, "next").trackingId();
+        var rpc = mock(Web3j.class);
+        var client = client(rpc, 3);
+        var response = new EthSendTransaction();
+        response.setError(new Response.Error(-32003, "Intrinsic gas exceeds gas limit"));
+        doReturn(reply(response)).when(rpc).ethSendRawTransaction(any());
+
+        due(rejected);
+        poller(client).scan();
+
+        var status = anchors.rootStatus(owner, rejected).orElseThrow();
+        assertThat(status.state()).isEqualTo(FAILED);
+        assertThat(status.transactionHash()).startsWith("0x");
+        assertTerminal(rejected, "TRANSACTION_REJECTED");
+        assertThat(db.sql("SELECT signed_bytes IS NULL FROM trust_root_anchor_transaction WHERE request_id = :id")
+                .param("id", rejected).query(Boolean.class).single()).isTrue();
+        verify(rpc).ethSendRawTransaction(any());
+
+        due(next);
+        var claimed = work.claim(client.account()).orElseThrow();
+        assertThat(claimed.id()).isEqualTo(next);
+        assertThat(claimed.minimumNonce()).isEqualTo(BigInteger.valueOf(NONCE));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shallowCanonicalReceiptsHaveAnIndependentBoundedConfirmationWindow(boolean expire) throws IOException {
+        int depth = 128;
+        var owner = owner();
+        UUID id = anchors.requestRoot(owner, ROOT, "deep").trackingId();
+        var rpc = mock(Web3j.class);
+        var client = client(rpc, depth);
+        var worker = poller(client);
+        doAnswer(invocation -> {
+            var response = new EthSendTransaction();
+            response.setResult(Hash.sha3(invocation.getArgument(0, String.class)));
+            return reply(response);
+        }).when(rpc).ethSendRawTransaction(any());
+        due(id);
+        worker.scan();
+
+        var status = anchors.rootStatus(owner, id).orElseThrow();
+        var tx = new Prepared(client.account(), CONTRACT, BigInteger.valueOf(NONCE), null,
+                status.transactionHash(), depth, null);
+        var canonical = new Evidence(10, "0x" + "c".repeat(64));
+        includedReceipt(rpc, tx, ROOT, canonical, "0x1", canonical.blockHash());
+        var head = new EthBlockNumber();
+        head.setResult("0xa");
+        doReturn(reply(head)).when(rpc).ethBlockNumber();
+        var anchored = new EthCall();
+        anchored.setResult("0x" + "0".repeat(63) + "1");
+        doReturn(reply(anchored)).when(rpc).ethCall(any(), any());
+
+        db.sql("UPDATE trust_digest_anchor_request SET root_attempts = :attempts WHERE request_id = :id")
+                .param("attempts", MAX_FAILURE_ATTEMPTS - 1).param("id", id).update();
+        for (int poll = 0; poll <= MAX_FAILURE_ATTEMPTS; poll++) {
+            head.setResult("0x" + Long.toHexString(canonical.block() + poll));
+            due(id);
+            worker.scan();
+            assertThat(anchors.rootStatus(owner, id).orElseThrow().state()).isEqualTo(SUBMITTED);
+        }
+
+        assertThat(db.sql("SELECT root_attempts FROM trust_digest_anchor_request WHERE request_id = :id")
+                .param("id", id).query(Integer.class).single()).isEqualTo(MAX_FAILURE_ATTEMPTS - 1);
+
+        if (expire) {
+            db.sql("""
+                    UPDATE trust_root_anchor_transaction
+                    SET receipt_observed_at = CURRENT_TIMESTAMP - INTERVAL '2' HOUR WHERE request_id = :id
+                    """).param("id", id).update();
+        } else {
+            head.setResult("0x" + Long.toHexString(canonical.block() + depth - 1L));
+        }
+        due(id);
+        worker.scan();
+        var resolved = anchors.rootStatus(owner, id).orElseThrow();
+        if (expire) {
+            assertThat(resolved.state()).isEqualTo(INDETERMINATE);
+            assertTerminal(id, "CONFIRMATION_WAIT_EXHAUSTED");
+        } else {
+            assertThat(resolved.state()).isEqualTo(CONFIRMED);
+            assertThat(resolved.confirmationDepth()).isEqualTo(depth);
+            assertThat(resolved.blockHash()).isEqualTo(canonical.blockHash());
+        }
+        verify(rpc).ethSendRawTransaction(any());
+    }
+
+    @Test
+    void finalOutboxFailureCannotBeClaimedEvenWhenItsDueTimePasses() {
+        UUID request = anchors.requestRoot(owner(), ROOT, "dead-letter").trackingId();
+        db.sql("""
+                UPDATE trust_root_anchor_outbox SET attempts = :prior, due_at = CURRENT_TIMESTAMP
+                WHERE request_id = :request
+                """).param("prior", TrustRootAnchorOutbox.MAX_ATTEMPTS - 1).param("request", request).update();
+        var last = outbox.claim().orElseThrow();
+        assertThat(last.attempt()).isEqualTo(TrustRootAnchorOutbox.MAX_ATTEMPTS);
+        assertThat(outbox.finish(last, false)).isTrue();
+
+        db.sql("UPDATE trust_root_anchor_outbox SET due_at = CURRENT_TIMESTAMP WHERE event_id = :id")
+                .param("id", last.id()).update();
+        assertThat(outbox.claim()).isEmpty();
+    }
+
+    private void assertTerminal(UUID id, String reason) {
+        assertThat(db.sql("""
+                SELECT last_failure_code FROM trust_digest_anchor_request
+                WHERE request_id = :id AND root_due_at IS NULL
+                """).param("id", id).query(String.class).optional()).contains(reason);
+    }
+
+    private void due(UUID id) {
+        db.sql("UPDATE trust_digest_anchor_request SET root_due_at = CURRENT_TIMESTAMP WHERE request_id = :id")
+                .param("id", id).update();
+    }
+
+    private TrustRootAnchorWorker.ChainPoller poller(RootTransactions client) {
+        var worker = new TrustRootAnchorWorker(work, new TrustRootAnchorTrace(ObservationRegistry.NOOP));
+        return worker.new ChainPoller(client);
+    }
+
+    private static RootTransactions client(Web3j rpc, int depth) throws IOException {
+        var chain = new EthChainId();
+        chain.setResult("0x539");
+        doReturn(reply(chain)).when(rpc).ethChainId();
+        var nonce = new EthGetTransactionCount();
+        nonce.setResult("0x" + Long.toHexString(NONCE));
+        doReturn(reply(nonce)).when(rpc).ethGetTransactionCount(any(), any());
+        var code = new EthGetCode();
+        code.setResult("0x60");
+        doReturn(reply(code)).when(rpc).ethGetCode(CONTRACT, DefaultBlockParameterName.LATEST);
+
+        var besu = new BesuAnchorProperties();
+        besu.setContractAddress(CONTRACT);
+        var root = new RootAnchorProperties();
+        root.setSignerPrivateKey("0".repeat(63) + "3");
+        root.setConfirmationDepth(depth);
+        return new RootTransactions(besu, root, ObservationRegistry.NOOP, new SimpleMeterRegistry(), rpc);
+    }
+
+    private static TrustSubject owner() {
+        return new TrustSubject(UUID.randomUUID(), UUID.randomUUID(), "password", ROOT);
     }
 }

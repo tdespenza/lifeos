@@ -179,16 +179,19 @@ public class QdrantDocumentIndex {
                                     Map.of("key", "owner_account_id", "match", Map.of("value", owner.toString())),
                                     Map.of("key", "tenant_id", "match", Map.of("value", tenant))))))
                     .exchange((request, upstream) -> {
-                        if (!upstream.getStatusCode().is2xxSuccessful()) {
-                            throw new IllegalArgumentException("vector request failed");
+                        // Close the transport stream before Spring closes the response and tries to drain it.
+                        try (var body = upstream.getBody()) {
+                            if (!upstream.getStatusCode().is2xxSuccessful()) {
+                                throw new IllegalArgumentException("vector request failed");
+                            }
+                            // Only point coordinates, scope and scores are expected in this response.
+                            int maxResponseBytes = 1024 * (limit + 1);
+                            byte[] bytes = body.readNBytes(maxResponseBytes + 1);
+                            if (bytes.length > maxResponseBytes) {
+                                throw new IllegalArgumentException("vector response exceeded its byte limit");
+                            }
+                            return JsonMapper.shared().readTree(bytes);
                         }
-                        // Only point coordinates, scope and scores are expected in this response.
-                        int maxResponseBytes = 1024 * (limit + 1);
-                        byte[] body = upstream.getBody().readNBytes(maxResponseBytes + 1);
-                        if (body.length > maxResponseBytes) {
-                            throw new IllegalArgumentException("vector response exceeded its byte limit");
-                        }
-                        return JsonMapper.shared().readTree(body);
                     });
             JsonNode points = response.path("result");
             if (!points.isArray() || points.size() > limit) {

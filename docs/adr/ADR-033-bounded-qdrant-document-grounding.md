@@ -49,3 +49,5 @@ current ownership and version in one bounded batch before Vault merges the resul
 lexical window. Disabled or unavailable vector retrieval degrades to lexical results, with explicit
 availability, truncation, and UNKNOWN freshness. Missed projections and stale points can reduce
 recall, and offset pages are stable only while both sources and their availability remain unchanged.
+Vault closes the response stream on rejection so transport cleanup cancels the remaining read.
+Aborting a response can cost connection reuse and bounds work during an upstream failure.

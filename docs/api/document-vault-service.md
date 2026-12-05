@@ -148,15 +148,22 @@ Parameters:
 - `page` — `0`–`1000`, default `0`;
 - `size` — `1`–`50`, default `20`.
 
-Search authorizes the personal collection and filters by owner and tenant. It searches title,
-canonical tags, and bounded extracted content token digests. The database reads a fixed leading
-owner catalog window using the `(owner_account_id, tenant_id, updated_at DESC, id ASC)` index:
-10,000 rows by default (`DOCUMENT_VAULT_MAX_SEARCH_CATALOG_ENTRIES`, range 100–20,000). `catalogTruncated` reports a larger
+Search authorizes the personal collection and filters by owner and tenant. Lexical matching uses
+title, canonical tags, and HMAC token digests. The extractor reads up to 64 KiB of UTF-8 plain text,
+CSV, Markdown, or HTML, the first 100 pages of a well-formed, unencrypted PDF, and bounded
+DOCX/PPTX/XLSX XML parts. Malformed or encrypted PDFs supply no content tokens. A file with no
+searchable tokens can still match its title or tags. PostgreSQL stores digests, while file contents
+stay in private storage.
+
+The database reads a fixed leading owner catalog window with the
+`(owner_account_id, tenant_id, updated_at DESC, id ASC)` index. The window defaults to 10,000 rows
+(`DOCUMENT_VAULT_MAX_SEARCH_CATALOG_ENTRIES`, range 100–20,000). `catalogTruncated` reports a larger
 catalog. There is no total count or unbounded fallback.
 
 When enabled, Qdrant is queried with owner and tenant filters and a fixed candidate limit (default
 100, maximum 256; `QDRANT_MAX_SEARCH_CANDIDATES`). Vault caps the response at 1 KiB per requested
-candidate plus 1 KiB for the envelope. One owner/tenant-scoped database lookup verifies
+candidate plus 1 KiB for the envelope. Vault closes the body stream before transport cleanup on
+oversized or unsuccessful responses. One owner/tenant-scoped database lookup verifies
 candidate IDs and current document versions; missing or stale points are discarded and chunks are
 deduplicated by their highest score. Results include document `source`, `matchSources` (METADATA,
 CONTENT_TOKEN, VECTOR), `relevance`, and nullable `vectorScore`. Relevance is exact title 100,

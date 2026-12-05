@@ -222,7 +222,7 @@ public class DocumentVaultManagementService {
             Set<UUID> ids = new HashSet<>();
             vector.candidates().forEach(candidate -> ids.add(candidate.documentId()));
             Map<UUID, VaultDocument> authoritative = new HashMap<>();
-            documentRepository.findByIdInAndOwnerAccountIdAndTenantIdOrderById(
+            documentRepository.findByIdInAndOwnerAccountIdAndTenantId(
                             ids, subject.accountId(), subject.tenantId())
                     .forEach(document -> authoritative.put(document.getId(), document));
             for (QdrantDocumentIndex.Candidate candidate : vector.candidates()) {

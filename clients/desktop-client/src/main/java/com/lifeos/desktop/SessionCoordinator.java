@@ -178,6 +178,7 @@ final class SessionCoordinator implements AutoCloseable {
         if (sessionId == null) {
             try {
                 SessionOwnership.Marker marker = ownership.read();
+                if (marker != null && marker.phase() == SessionOwnership.Phase.REFERENCE_ONLY) return Logout.deferred();
                 if (marker != null && marker.phase() == SessionOwnership.Phase.READY) {
                     try {
                         sessionId = matchingRecord(marker).sessionId;
@@ -202,10 +203,7 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     synchronized Logout retrieveLogoutReference() throws IOException {
-        SessionOwnership.Marker marker = ownership.read();
-        if (marker == null || marker.phase() != SessionOwnership.Phase.REFERENCE_ONLY) {
-            throw new IOException("No signed-out session reference is available.");
-        }
+        SessionOwnership.Marker marker = requirePendingReference();
         UUID reference;
         try {
             reference = matchingRecord(marker).sessionId;
@@ -214,15 +212,25 @@ final class SessionCoordinator implements AutoCloseable {
         } catch (IOException invalidRecord) {
             throw new IOException("No signed-out session reference is available in the credential store.");
         }
-        boolean deleted = deleteCredential();
-        if (deleted) {
-            try {
-                ownership.write(SessionOwnership.Phase.PENDING, UUID.randomUUID());
-            } catch (IOException ignored) {
-                // Either phase prohibits resumption. The reference is available to the caller.
-            }
+        return clearPendingReference(reference);
+    }
+
+    synchronized Logout discardLogoutReference() throws IOException {
+        requirePendingReference();
+        return clearPendingReference(null);
+    }
+
+    private SessionOwnership.Marker requirePendingReference() throws IOException {
+        SessionOwnership.Marker marker = ownership.read();
+        if (marker == null || marker.phase() != SessionOwnership.Phase.REFERENCE_ONLY) {
+            throw new IOException("No signed-out session reference is available.");
         }
-        return new Logout(true, false, deleted, reference, false);
+        return marker;
+    }
+
+    private Logout clearPendingReference(UUID reference) throws IOException {
+        ownership.write(SessionOwnership.Phase.PENDING, UUID.randomUUID());
+        return new Logout(true, false, deleteCredential(), reference, false);
     }
 
     private boolean deleteCredential() {
@@ -274,13 +282,16 @@ final class SessionCoordinator implements AutoCloseable {
         SessionOwnership.Marker previous = null;
         try {
             previous = ownership.read();
+            if (previous != null && previous.phase() == SessionOwnership.Phase.REFERENCE_ONLY) throw new ReferencePending();
             ownership.write(SessionOwnership.Phase.PENDING, next);
             requireGeneration(operation);
             Instant startedAt = clock.instant();
             tokens = request.send();
             commit(tokens, next, operation, startedAt, replacing);
+        } catch (ReferencePending pending) {
+            throw pending;
         } catch (Unchanged rejection) {
-            if (previous != null && previous.phase() != SessionOwnership.Phase.PENDING) {
+            if (previous != null && previous.phase() == SessionOwnership.Phase.READY) {
                 try {
                     requireGeneration(operation);
                     ownership.write(previous.phase(), previous.generation());
@@ -447,8 +458,16 @@ final class SessionCoordinator implements AutoCloseable {
     private static final class StorageUnavailable extends IOException { }
 
     /** A token request could not change an existing server session. */
-    static final class Unchanged extends IOException {
+    static class Unchanged extends IOException {
         Unchanged(String message) { super(message); }
+    }
+
+    static final class SessionCapacityReached extends Unchanged {
+        SessionCapacityReached() {
+            super("Your account cannot open another session. Use the guide to revoke a session you choose. "
+                    + "Keep any usable access token until revocation is confirmed. "
+                    + "Contact your LifeOS administrator if you have no usable session.");
+        }
     }
 
     private static final class PendingLogout {

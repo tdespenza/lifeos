@@ -2,6 +2,7 @@ package com.lifeos.desktop;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.Map;
@@ -10,6 +11,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javafx.animation.KeyFrame;
@@ -41,8 +43,8 @@ import javafx.util.Duration;
 public final class LifeOsDesktopApplication extends Application {
     private static final ObjectMapper JSON = new ObjectMapper();
     // The versioned procedure works for preview builds and remains available after the review branch is removed.
-    private static final String LOGOUT_GUIDE = "https://github.com/tdespenza/lifeos/blob/"
-            + "0bd2871a597e1335d2ff55d4730b09d9e073af63/docs/clients.md#remote-logout-recovery";
+    private static final String CLIENT_GUIDE = "https://github.com/tdespenza/lifeos/blob/"
+            + "40f3f8ab99548dc2f5e7b128f2a847b988da9fcf/docs/clients.md";
     private final ExecutorService worker = Executors.newSingleThreadExecutor(
             Thread.ofPlatform().daemon().name("LifeOS session").factory());
     private final Timeline maintenance = new Timeline(new KeyFrame(Duration.seconds(1), event -> maintainSession()));
@@ -53,15 +55,17 @@ public final class LifeOsDesktopApplication extends Application {
     private boolean stopped;
     private final long pollNanos;
     private final Clock clock;
+    private final Consumer<URI> openDocument;
     private TextInputDialog workspaceDialog;
 
     public LifeOsDesktopApplication() {
-        this(java.time.Duration.ofSeconds(30), Clock.systemUTC());
+        this(java.time.Duration.ofSeconds(30), Clock.systemUTC(), null);
     }
 
-    LifeOsDesktopApplication(java.time.Duration pollInterval, Clock clock) {
+    LifeOsDesktopApplication(java.time.Duration pollInterval, Clock clock, Consumer<URI> openDocument) {
         pollNanos = pollInterval.toNanos();
         this.clock = clock;
+        this.openDocument = openDocument == null ? uri -> getHostServices().showDocument(uri.toString()) : openDocument;
     }
 
     @Override
@@ -105,8 +109,6 @@ public final class LifeOsDesktopApplication extends Application {
             run(() -> coordinator.resume() ? coordinator.generation() : null, (operation, recovery) -> {
                 if (operation != null && coordinator.canDisplay(operation)) {
                     showWorkspace(operation);
-                } else if (recovery instanceof SessionCoordinator.ReferencePending) {
-                    showLogoutResult(SessionCoordinator.Logout.deferred());
                 } else if (operation != null || recovery != null) {
                     showRecovery(coordinator.generation(), recovery);
                 } else {
@@ -150,9 +152,7 @@ public final class LifeOsDesktopApplication extends Application {
     }
 
     private void showAuthentication(String message, String error, Long retryOperation, SessionCoordinator.Logout logout) {
-        maintenance.stop();
-        workspace = null;
-        if (workspaceDialog != null) workspaceDialog.close();
+        hideWorkspace();
         TextField email = new TextField();
         email.setPromptText("Email");
         email.setAccessibleText("Email address");
@@ -182,6 +182,9 @@ public final class LifeOsDesktopApplication extends Application {
         var busy = new javafx.beans.property.SimpleBooleanProperty(session == null || signingOut);
         submit.disableProperty().bind(busy);
         register.disableProperty().bind(busy);
+        Hyperlink capacityGuide = guide("Free a session slot", "session-capacity-guide", "free-a-session-slot");
+        capacityGuide.setVisible(false);
+        capacityGuide.managedProperty().bind(capacityGuide.visibleProperty());
 
         register.selectedProperty().addListener((observable, oldValue, selected) -> {
             title.setText(selected ? "Create your LifeOS account" : "Sign in to LifeOS");
@@ -201,6 +204,7 @@ public final class LifeOsDesktopApplication extends Application {
             }
             password.clear();
             busy.set(true);
+            capacityGuide.setVisible(false);
             setAuthenticationStatus(status, "Contacting LifeOS…", false);
             run(() -> {
                 session.login(emailValue, passwordValue, displayNameValue, registering);
@@ -210,10 +214,13 @@ public final class LifeOsDesktopApplication extends Application {
                     showWorkspace(operation);
                 } else if (operation != null) {
                     showRecovery(operation, failure);
+                } else if (failure instanceof SessionCoordinator.ReferencePending) {
+                    showReferenceRecovery();
                 } else if (retryOperation != null && !(failure instanceof SessionCoordinator.Unchanged)) {
                     showAuthenticationError(failure.getMessage(), null);
                 } else {
                     setAuthenticationStatus(status, failure.getMessage(), true);
+                    capacityGuide.setVisible(failure instanceof SessionCoordinator.SessionCapacityReached);
                     busy.set(false);
                     status.requestFocus();
                 }
@@ -227,31 +234,10 @@ public final class LifeOsDesktopApplication extends Application {
             card.getChildren().add(localResult);
         }
         card.getChildren().add(status);
+        card.getChildren().add(capacityGuide);
         if (logout != null && !logout.revoked()) {
             if (logout.sessionId() != null) card.getChildren().add(sessionReference(logout.sessionId()));
-            Hyperlink guide = new Hyperlink("Remote sign-out recovery guide");
-            guide.setId("remote-logout-guide");
-            guide.setOnAction(event -> getHostServices().showDocument(LOGOUT_GUIDE));
-            if (logout.referencePending()) {
-                Button retrieve = new Button("Retrieve session reference");
-                retrieve.setId("retrieve-session-reference");
-                retrieve.disableProperty().bind(busy);
-                retrieve.setOnAction(event -> {
-                    busy.set(true);
-                    run(session::retrieveLogoutReference, (result, failure) -> {
-                        if (failure == null) {
-                            showLogoutResult(result);
-                        } else {
-                            setAuthenticationStatus(status, failure.getMessage(), true);
-                            status.requestFocus();
-                            busy.set(false);
-                        }
-                    });
-                });
-                card.getChildren().add(new HBox(8, retrieve, guide));
-            } else {
-                card.getChildren().add(guide);
-            }
+            card.getChildren().add(logoutGuide());
         }
         card.getChildren().add(submit);
         if (retryOperation != null) {
@@ -278,13 +264,23 @@ public final class LifeOsDesktopApplication extends Application {
             end.setOnAction(event -> signOut());
             card.getChildren().add(new HBox(12, retry, end));
         }
+        showCard(card);
+        if (message != null || error != null) status.requestFocus();
+    }
+
+    private void hideWorkspace() {
+        maintenance.stop();
+        workspace = null;
+        if (workspaceDialog != null) workspaceDialog.close();
+    }
+
+    private void showCard(VBox card) {
         card.setPadding(new Insets(32));
         card.setMaxWidth(460);
         VBox centered = new VBox(card);
         centered.setAlignment(Pos.CENTER);
         centered.setPadding(new Insets(24));
         stage.setScene(new Scene(centered, 760, 480));
-        if (message != null || error != null) status.requestFocus();
     }
 
     private static void setAuthenticationStatus(Label status, String message, boolean error) {
@@ -355,13 +351,15 @@ public final class LifeOsDesktopApplication extends Application {
     }
 
     private void showLogoutResult(SessionCoordinator.Logout result) {
+        if (result.referencePending()) {
+            showReferenceRecovery();
+            return;
+        }
         String local = result.invalidated() ? "Signed out on this desktop." : "Local sign-out could not be confirmed.";
         if (!result.revoked()) {
-            String recovery = result.referencePending()
-                    ? "Unlock your system credential store, then retrieve the session reference."
-                    : result.sessionId() != null ? "Use the reference with a trusted HTTPS API client."
+            String recovery = result.sessionId() != null ? "Use the reference with a trusted HTTPS API client."
                     : "The session reference is unavailable.";
-            if (result.sessionId() != null && !result.deleted()) {
+            if (!result.deleted()) {
                 recovery += " Restore access to your credential store before signing in again.";
             }
             showAuthentication(local, "Remote sign-out could not be confirmed. " + recovery
@@ -369,10 +367,62 @@ public final class LifeOsDesktopApplication extends Application {
         } else if (!result.invalidated()) {
             showAuthentication("Remote sign-out confirmed.", local, null, null);
         } else if (!result.deleted()) {
-            showAuthentication(local, "Unlock your system credential store before signing in again.", null, null);
+            showAuthentication(local, "LifeOS could not remove the saved credential. "
+                    + "Unlock your system credential store or restore access before signing in again.", null, null);
         } else {
             showAuthentication("Signed out.");
         }
+    }
+
+    private void showReferenceRecovery() {
+        hideWorkspace();
+        Label title = new Label("Signed out on this desktop.");
+        title.setId("local-sign-out-result");
+        Label status = new Label();
+        status.setId("authentication-status");
+        status.setWrapText(true);
+        status.setFocusTraversable(true);
+        setAuthenticationStatus(status, "Remote sign-out could not be confirmed. Unlock your system credential store, "
+                + "then retrieve the session reference. Discarding the reference leaves the remote session active.", true);
+        var busy = new javafx.beans.property.SimpleBooleanProperty();
+        Button retrieve = referenceAction("Retrieve session reference", "retrieve-session-reference",
+                session::retrieveLogoutReference, status, busy);
+        Button discard = referenceAction("Discard session reference", "discard-session-reference",
+                session::discardLogoutReference, status, busy);
+        showCard(new VBox(12, title, status, new HBox(8, retrieve, discard), logoutGuide()));
+        status.requestFocus();
+    }
+
+    private Button referenceAction(String text, String id, SessionWork<SessionCoordinator.Logout> action, Label status,
+            javafx.beans.property.BooleanProperty busy) {
+        Button button = new Button(text);
+        button.setId(id);
+        button.disableProperty().bind(busy);
+        button.setOnAction(event -> {
+            busy.set(true);
+            run(action, (result, failure) -> {
+                if (failure == null) {
+                    showLogoutResult(result);
+                } else {
+                    setAuthenticationStatus(status, failure.getMessage(), true);
+                    status.requestFocus();
+                    busy.set(false);
+                }
+            });
+        });
+        return button;
+    }
+
+    private Hyperlink logoutGuide() {
+        return guide("Remote sign-out recovery guide", "remote-logout-guide", "remote-logout-recovery");
+    }
+
+    private Hyperlink guide(String text, String id, String section) {
+        var guide = new Hyperlink(text);
+        guide.setId(id);
+        URI uri = URI.create(CLIENT_GUIDE + "#" + section);
+        guide.setOnAction(event -> openDocument.accept(uri));
+        return guide;
     }
 
     private void maintainSession() {
@@ -405,7 +455,9 @@ public final class LifeOsDesktopApplication extends Application {
     }
 
     private void showRecovery(long operation, IOException failure) {
-        if (session.isGenerationCurrent(operation) || failure instanceof SessionCoordinator.Unchanged) {
+        if (failure instanceof SessionCoordinator.ReferencePending) {
+            showReferenceRecovery();
+        } else if (session.isGenerationCurrent(operation) || failure instanceof SessionCoordinator.Unchanged) {
             showAuthenticationError(failure == null ? "Access expired. Retry to resume your saved sign-in."
                     : failure.getMessage(), operation);
         } else {

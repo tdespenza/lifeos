@@ -12,6 +12,7 @@ import com.sun.jna.NativeLibrary;
 import com.sun.jna.Pointer;
 import com.sun.jna.ptr.PointerByReference;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,6 +30,7 @@ import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.DialogPane;
+import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
@@ -47,6 +49,8 @@ import org.junit.jupiter.api.io.TempDir;
 @EnabledIfSystemProperty(named = "lifeos.desktop.macJourney", matches = "true")
 class MacDesktopJourneyTest {
     private static final ApiOrigin ORIGIN = origin(DesktopTlsFixture.HOST);
+    private static final URI CLIENT_GUIDE = URI.create("https://github.com/tdespenza/lifeos/blob/"
+            + "40f3f8ab99548dc2f5e7b128f2a847b988da9fcf/docs/clients.md");
     private static final String PROTECTED_RECORD = "Synthetic workspace record";
     private static final byte[] KEYCHAIN_PASSWORD = "synthetic-keychain".getBytes(StandardCharsets.US_ASCII);
     @TempDir Path scratch;
@@ -118,16 +122,19 @@ class MacDesktopJourneyTest {
             bootAndExit("logout");
             assertEquals(1, fixture.revokes.get());
             assertNull(new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), keychain)).read());
+            bootAndExit("logout-delete-fails");
+            assertEquals(2, fixture.revokes.get());
+            assertStored(keychain, DesktopTlsFixture.REFRESH);
             int logins = fixture.logins.get();
             fixture.atCapacity = true;
             bootAndExit("capacity");
             assertEquals(1, fixture.capacityRejections.get());
             assertEquals(logins, fixture.logins.get());
-            assertEquals(1, fixture.revokes.get());
+            assertEquals(2, fixture.revokes.get());
             fixture.atCapacity = false;
             fixture.failRevoke = true;
             bootAndExit("remote-logout");
-            assertEquals(2, fixture.revokes.get(), "Only targeted recovery should revoke the session");
+            assertEquals(3, fixture.revokes.get(), "Only targeted recovery should revoke the session");
             assertEquals(0, fixture.bulkRevokes.get());
 
             try (var expiry = new Run("expiry")) {
@@ -194,10 +201,8 @@ class MacDesktopJourneyTest {
                 try (var startup = new Run("locked-startup", lockedPath)) {
                     startup.finish();
                 }
+                check(Keychains.INSTANCE.SecKeychainUnlock(locked, KEYCHAIN_PASSWORD.length, KEYCHAIN_PASSWORD, (byte) 1));
                 try (var reopened = new Run("locked-reopen", lockedPath)) {
-                    reopened.await("signed-out-while-locked");
-                    check(Keychains.INSTANCE.SecKeychainUnlock(locked, KEYCHAIN_PASSWORD.length, KEYCHAIN_PASSWORD, (byte) 1));
-                    reopened.signal("unlocked");
                     reopened.finish();
                 }
                 assertEquals(requests, fixture.requests.get(), "Locked storage should block authentication");
@@ -303,6 +308,7 @@ class MacDesktopJourneyTest {
             builder.environment().put("DYLD_INSERT_LIBRARIES", scratch.resolve("fixture.dylib").toString());
             builder.environment().put("LIFEOS_FIXTURE_SOCKET", socket.toString());
             builder.environment().put("LIFEOS_FIXTURE_KEYCHAIN", keychain.toString());
+            if (action.equals("logout-delete-fails")) builder.environment().put("LIFEOS_FIXTURE_FAIL_DELETE", "1");
             builder.environment().put("LIFEOS_API_BASE_URL", origin(action.equals("wrong-host") ? "127.0.0.2"
                     : DesktopTlsFixture.HOST).uri().toString());
             process = builder.start();
@@ -368,7 +374,8 @@ class MacDesktopJourneyTest {
                 @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant.get(), zone); }
                 @Override public Instant instant() { return instant.get(); }
             };
-            var app = new LifeOsDesktopApplication(Duration.ofMillis(250), clock);
+            var openedDocument = new AtomicReference<URI>();
+            var app = new LifeOsDesktopApplication(Duration.ofMillis(250), clock, openedDocument::set);
             Platform.startup(() -> Platform.setImplicitExit(false));
             Stage stage = fx(() -> {
                 var window = new Stage();
@@ -399,9 +406,10 @@ class MacDesktopJourneyTest {
                         awaitAuthentication(stage, false, true);
                         if (!fx(() -> {
                             String status = ((Label) stage.getScene().lookup("#authentication-status")).getText();
-                            return status.contains("another session") && status.contains("Sign out")
-                                    && status.contains("administrator");
+                            return status.contains("another session") && status.contains("access token")
+                                    && status.contains("revocation is confirmed") && status.contains("administrator");
                         })) throw new AssertionError("Session capacity did not explain how to free a slot or get help");
+                        verifyGuide(stage, "#session-capacity-guide", "free-a-session-slot", openedDocument);
                     }
                     case "end-saved" -> {
                         awaitAuthentication(stage, true, true);
@@ -422,6 +430,9 @@ class MacDesktopJourneyTest {
                         if (hasSaved) {
                             fire(stage, "#end-saved-sign-in");
                             awaitDeferredReference(stage);
+                            fire(stage, "#retrieve-session-reference");
+                            await(() -> fx(() -> usableButton(stage.getScene(), "#retrieve-session-reference")));
+                            assertStoreGuidance(stage);
                         } else {
                             signIn(stage, true, "synthetic-password");
                             awaitAuthentication(stage, false, true);
@@ -430,16 +441,12 @@ class MacDesktopJourneyTest {
                     }
                     case "locked-reopen" -> {
                         awaitDeferredReference(stage);
-                        fire(stage, "#retrieve-session-reference");
-                        await(() -> fx(() -> usableButton(stage.getScene(), "#retrieve-session-reference")));
-                        assertStoreGuidance(stage);
-                        Files.createFile(events.resolve("signed-out-while-locked"));
-                        await(() -> Files.exists(events.resolve("unlocked")));
+                        verifyGuide(stage, "#remote-logout-guide", "remote-logout-recovery", openedDocument);
                         fire(stage, "#retrieve-session-reference");
                         await(() -> fx(() -> usableButton(stage.getScene(), "#copy-session-reference")));
                         copySessionReference(stage);
                     }
-                    case "logout", "remote-logout" -> {
+                    case "logout", "remote-logout", "logout-delete-fails" -> {
                         awaitWorkspace(stage);
                         fx(() -> {
                             button(stage, "Sign out").fire();
@@ -449,8 +456,10 @@ class MacDesktopJourneyTest {
                             return null;
                         });
                         boolean remoteFailed = action.equals("remote-logout");
-                        awaitAuthentication(stage, false, remoteFailed);
+                        boolean deleteFailed = action.equals("logout-delete-fails");
+                        awaitAuthentication(stage, false, remoteFailed || deleteFailed);
                         if (remoteFailed) verifyTargetedRevocation(copySessionReference(stage));
+                        if (deleteFailed) assertStoreGuidance(stage);
                     }
                     case "resume", "expiry" -> {
                         if (action.equals("resume")) {
@@ -572,11 +581,27 @@ class MacDesktopJourneyTest {
         }
 
         private static void awaitDeferredReference(Stage stage) throws InterruptedException {
-            awaitAuthentication(stage, false, true);
-            if (!fx(() -> usableButton(stage.getScene(), "#retrieve-session-reference")
-                    && stage.getScene().lookup("#copy-session-reference") == null)) {
-                throw new AssertionError("Signed-out recovery did not offer to retrieve the reference after unlock");
-            }
+            await(() -> fx(() -> {
+                var scene = stage.getScene();
+                return !protectedRecordVisible(stage) && usableButton(scene, "#retrieve-session-reference")
+                        && usableButton(scene, "#discard-session-reference")
+                        && scene.lookup("#copy-session-reference") == null && scene.lookup("#sign-in") == null
+                        && scene.lookup(".check-box") == null;
+            }));
+        }
+
+        private static void verifyGuide(Stage stage, String selector, String section, AtomicReference<URI> opened) {
+            fx(() -> {
+                if (!(stage.getScene().lookup(selector) instanceof Hyperlink guide) || !visible(guide)) {
+                    throw new AssertionError("Recovery guide link must be visible");
+                }
+                opened.set(null);
+                guide.fire();
+                if (!URI.create(CLIENT_GUIDE + "#" + section).equals(opened.get())) {
+                    throw new AssertionError("The recovery guide did not open the documented procedure");
+                }
+                return null;
+            });
         }
 
         private static void assertStoreGuidance(Stage stage) {

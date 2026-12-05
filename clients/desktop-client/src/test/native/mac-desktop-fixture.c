@@ -77,6 +77,11 @@ static OSStatus fixture_keychain(SecKeychainRef *keychain) {
     return path ? SecKeychainOpen(path, keychain) : errSecNoDefaultKeychain;
 }
 
+static OSStatus fixture_keychain_delete(SecKeychainItemRef item) {
+    const char *fail = getenv("LIFEOS_FIXTURE_FAIL_DELETE");
+    return fail && strcmp(fail, "1") == 0 ? errSecInteractionNotAllowed : SecKeychainItemDelete(item);
+}
+
 /* The probe checks the symbol before it starts JavaFX or accesses Keychain. */
 int lifeos_desktop_fixture_loaded(void) { return 1; }
 
@@ -89,3 +94,4 @@ int lifeos_desktop_fixture_loaded(void) { return 1; }
 INTERPOSE(fixture_connect, connect);
 INTERPOSE(fixture_getsockname, getsockname);
 INTERPOSE(fixture_keychain, SecKeychainCopyDefault);
+INTERPOSE(fixture_keychain_delete, SecKeychainItemDelete);

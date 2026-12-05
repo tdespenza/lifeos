@@ -157,7 +157,8 @@ final class DesktopTlsFixture implements AutoCloseable {
                 currentRefresh = REFRESH.equals(currentRefresh) ? ROTATED : REFRESH;
                 content = tokens(currentRefresh);
             }
-        } else if (path.equals("/api/v1/auth/sessions/" + SESSION + "/revoke") && (bearer || recoveryBearer) && !revoked) {
+        } else if ("POST".equals(request[0]) && path.equals("/api/v1/auth/sessions/" + SESSION + "/revoke")
+                && (bearer || recoveryBearer) && !revoked) {
             if (failRevoke && !recoveryBearer) {
                 status = 503;
             } else {
@@ -165,11 +166,12 @@ final class DesktopTlsFixture implements AutoCloseable {
                 revoked = true;
                 status = 204;
             }
-        } else if (path.equals("/api/v1/auth/sessions/" + OTHER_SESSION + "/revoke") && recoveryBearer) {
+        } else if ("POST".equals(request[0]) && path.equals("/api/v1/auth/sessions/" + OTHER_SESSION + "/revoke")
+                && recoveryBearer) {
             revokes.incrementAndGet();
             otherRevoked = true;
             status = 204;
-        } else if (path.equals("/api/v1/auth/sessions/revoke-others") && recoveryBearer) {
+        } else if ("POST".equals(request[0]) && path.equals("/api/v1/auth/sessions/revoke-others") && recoveryBearer) {
             bulkRevokes.incrementAndGet();
             revoked = true;
             otherRevoked = true;

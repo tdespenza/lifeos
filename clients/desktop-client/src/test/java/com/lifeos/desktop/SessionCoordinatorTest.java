@@ -186,6 +186,65 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void referenceSurvivesRestartAndBlocksSignInUntilRetrieved() throws Exception {
+        var store = new FakeStore();
+        var identity = new FakeIdentity();
+        Path path = home.resolve("sessions");
+        try (var ownership = owner(path)) {
+            var session = new SessionCoordinator(ownership, store, identity, clock);
+            session.login("u", "p", "", false);
+            store.unavailable = true;
+            assertThrows(SessionCoordinator.Unchanged.class, session::resume);
+            assertTrue(session.beginLogout().get().referencePending());
+        }
+        store.unavailable = false;
+        try (var ownership = owner(path)) {
+            var session = new SessionCoordinator(ownership, store, identity, clock);
+            assertThrows(SessionCoordinator.ReferencePending.class, session::resume);
+            var referenceOnly = ownership.read();
+            assertEquals(SessionOwnership.Phase.REFERENCE_ONLY, referenceOnly.phase());
+            for (IOException networkResult : java.util.Arrays.asList(new SessionCoordinator.Unchanged("rejected"),
+                    new IOException("connection lost after submission"), null)) {
+                identity.loginFailure = networkResult;
+                for (boolean register : new boolean[] {false, true}) {
+                    assertThrows(SessionCoordinator.ReferencePending.class, () -> session.login("u", "p", "User", register));
+                    assertEquals(referenceOnly, ownership.read());
+                    assertFalse(session.canDisplay(session.generation()));
+                }
+            }
+            assertEquals(1, identity.logins);
+            assertEquals(0, identity.refreshes);
+            assertTrue(identity.revocations.isEmpty());
+            assertEquals(identity.id, session.retrieveLogoutReference().sessionId());
+            assertFalse(session.resume());
+            session.login("u", "p", "", false);
+            assertTrue(session.canDisplay(session.generation()));
+        }
+    }
+
+    @Test
+    void explicitDiscardAllowsNewSignInWithoutResumingOldSession() throws Exception {
+        var store = new FakeStore();
+        var identity = new FakeIdentity();
+        try (var ownership = owner(home.resolve("sessions"))) {
+            var session = new SessionCoordinator(ownership, store, identity, clock);
+            session.login("u", "p", "", false);
+            store.unavailable = true;
+            assertThrows(SessionCoordinator.Unchanged.class, session::resume);
+            assertTrue(session.beginLogout().get().referencePending());
+            assertTrue(session.beginLogout().get().referencePending());
+            assertFalse(session.discardLogoutReference().referencePending());
+            assertThrows(IOException.class, session::retrieveLogoutReference);
+            store.unavailable = false;
+            assertFalse(session.resume());
+            assertEquals(0, identity.refreshes);
+            assertTrue(identity.revocations.isEmpty());
+            session.login("u", "p", "", false);
+            assertTrue(session.canDisplay(session.generation()));
+        }
+    }
+
+    @Test
     void logoutSeparatelyReportsRemoteAndSecureStoreFailures() throws Exception {
         for (boolean remoteFailure : new boolean[] {true, false}) {
             var store = new FakeStore();
@@ -350,6 +409,7 @@ class SessionCoordinatorTest {
     }
 
     private static final class FakeIdentity implements SessionCoordinator.Identity {
+        IOException loginFailure;
         final UUID id = UUID.randomUUID();
         final java.util.List<String> revocations = new java.util.ArrayList<>();
         String currentBearer;
@@ -367,8 +427,10 @@ class SessionCoordinatorTest {
         long lifetime = 300;
         CountDownLatch entered;
         CountDownLatch release;
-        public SessionCoordinator.Tokens login(String email, String password, String displayName, boolean register) {
+        public SessionCoordinator.Tokens login(String email, String password, String displayName, boolean register)
+                throws IOException {
             logins++;
+            if (loginFailure != null) throw loginFailure;
             this.register = register;
             return tokens("predecessor-access");
         }

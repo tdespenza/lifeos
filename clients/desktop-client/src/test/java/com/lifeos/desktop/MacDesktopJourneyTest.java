@@ -91,7 +91,13 @@ class MacDesktopJourneyTest {
             }
             assertStored(keychain, DesktopTlsFixture.REFRESH);
 
+            fixture.closeBeforeTls = true;
             try (var resumed = new Run("resume")) {
+                resumed.await("startup-offline");
+                assertEquals(0, fixture.refreshes.get());
+                assertStored(keychain, DesktopTlsFixture.REFRESH);
+                fixture.closeBeforeTls = false;
+                resumed.signal("startup-online");
                 resumed.await("rendered");
                 assertEquals(1, fixture.logins.get());
                 assertEquals(1, fixture.refreshes.get());
@@ -99,6 +105,8 @@ class MacDesktopJourneyTest {
                 fixture.unavailable = true;
                 resumed.await("failed-alternate");
                 assertEquals(1, fixture.rejectedLogins.get());
+                assertEquals(1, fixture.rejectedRegistrations.get());
+                assertEquals(1, fixture.logins.get());
                 assertStored(keychain, DesktopTlsFixture.ROTATED);
                 assertEquals(1, fixture.refreshes.get());
                 fixture.unavailable = false;
@@ -114,7 +122,7 @@ class MacDesktopJourneyTest {
             assertNull(new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), keychain)).read());
             fixture.failRevoke = true;
             bootAndExit("remote-logout");
-            assertEquals(1, fixture.revokes.get());
+            assertEquals(2, fixture.revokes.get(), "Only targeted recovery should revoke the session");
 
             try (var expiry = new Run("expiry")) {
                 expiry.await("retry");
@@ -144,6 +152,34 @@ class MacDesktopJourneyTest {
                 expiry.await("recovered");
                 assertEquals(1, fixture.expiredRefreshRejections.get());
                 expiry.finish();
+            }
+            bootAndExit("save");
+            fixture.closeBeforeTls = true;
+            bootAndExit("end-saved");
+            int requests = fixture.requests.get();
+            fixture.closeBeforeTls = false;
+            bootAndExit("signed-out");
+            assertEquals(requests, fixture.requests.get());
+            assertNull(new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), keychain)).read());
+
+            fixture.refreshExpired = false;
+            Path lockedPath = scratch.resolve("locked.keychain");
+            check(Keychains.INSTANCE.SecKeychainCreate(lockedPath.toString(), KEYCHAIN_PASSWORD.length,
+                    KEYCHAIN_PASSWORD, (byte) 0, null, reference));
+            Pointer locked = reference.getValue();
+            try {
+                try (var save = new Run("save-for-locked-startup", lockedPath)) {
+                    save.finish();
+                }
+                check(Keychains.INSTANCE.SecKeychainLock(locked));
+                requests = fixture.requests.get();
+                try (var startup = new Run("locked-startup", lockedPath)) {
+                    startup.finish();
+                }
+                assertEquals(requests, fixture.requests.get(), "Locked storage should block authentication");
+            } finally {
+                Keychains.INSTANCE.SecKeychainDelete(locked);
+                MacKeychain.CoreFoundation.INSTANCE.CFRelease(locked);
             }
             bootAndExit("vault-failure");
         } finally {
@@ -208,6 +244,10 @@ class MacDesktopJourneyTest {
         private final Process process;
 
         Run(String action) throws IOException {
+            this(action, scratch.resolve("fixture.keychain"));
+        }
+
+        Run(String action, Path keychain) throws IOException {
             this.action = action;
             events = Files.createDirectory(scratch.resolve(action));
             output = events.resolve("output");
@@ -225,7 +265,7 @@ class MacDesktopJourneyTest {
             builder.environment().put("CFFIXED_USER_HOME", profile.toString());
             builder.environment().put("DYLD_INSERT_LIBRARIES", scratch.resolve("fixture.dylib").toString());
             builder.environment().put("LIFEOS_FIXTURE_SOCKET", socket.toString());
-            builder.environment().put("LIFEOS_FIXTURE_KEYCHAIN", scratch.resolve("fixture.keychain").toString());
+            builder.environment().put("LIFEOS_FIXTURE_KEYCHAIN", keychain.toString());
             builder.environment().put("LIFEOS_API_BASE_URL", origin(action.equals("wrong-host") ? "127.0.0.2"
                     : DesktopTlsFixture.HOST).uri().toString());
             process = builder.start();
@@ -258,7 +298,8 @@ class MacDesktopJourneyTest {
         private void assertOutputRedacted() {
             String text = output();
             for (String secret : new String[] {DesktopTlsFixture.ACCESS, DesktopTlsFixture.REFRESH,
-                    DesktopTlsFixture.ROTATED, DesktopTlsFixture.SESSION, "synthetic-password"}) {
+                    DesktopTlsFixture.ROTATED, DesktopTlsFixture.SESSION, DesktopTlsFixture.RECOVERY_ACCESS,
+                    DesktopTlsFixture.OTHER_SESSION, "synthetic-password"}) {
                 assertFalse(text.contains(secret), "Probe output contained session material");
             }
         }
@@ -298,10 +339,13 @@ class MacDesktopJourneyTest {
                 return window;
             });
             try {
-                if (!action.equals("resume")) signIn(stage, action.equals("register"), "synthetic-password");
+                switch (action) {
+                    case "resume", "end-saved", "signed-out", "locked-startup" -> { }
+                    default -> signIn(stage, action.equals("register"), "synthetic-password");
+                }
                 switch (action) {
                     case "untrusted", "wrong-host" -> {
-                        awaitRecovery(stage, false);
+                        awaitAuthentication(stage, false, true);
                         if (!fx(() -> ((Label) stage.getScene().lookup("#authentication-status")).getText()
                                 .contains("Java certificate trust"))) {
                             throw new AssertionError("TLS failure did not explain how to fix certificate trust");
@@ -312,6 +356,24 @@ class MacDesktopJourneyTest {
                         confirmTask(stage, events);
                         Files.createFile(events.resolve("rendered"));
                     }
+                    case "save", "save-for-locked-startup" -> awaitWorkspace(stage);
+                    case "signed-out" -> awaitAuthentication(stage, false, false);
+                    case "end-saved" -> {
+                        awaitAuthentication(stage, true, true);
+                        fx(() -> {
+                            ((Button) stage.getScene().lookup("#end-saved-sign-in")).fire();
+                            return null;
+                        });
+                        awaitAuthentication(stage, false, true);
+                        sessionReference(stage);
+                    }
+                    case "locked-startup" -> {
+                        awaitAuthentication(stage, true, true);
+                        assertStoreGuidance(stage);
+                        signIn(stage, false, "synthetic-password");
+                        awaitAuthentication(stage, true, true);
+                        assertStoreGuidance(stage);
+                    }
                     case "logout", "remote-logout" -> {
                         awaitWorkspace(stage);
                         fx(() -> {
@@ -321,30 +383,36 @@ class MacDesktopJourneyTest {
                             }
                             return null;
                         });
-                        awaitRecovery(stage, false);
-                        boolean remoteFailed = fx(() -> stage.getScene().lookup(".remote-revocation-failure") != null);
-                        if (remoteFailed != action.equals("remote-logout")) {
-                            throw new AssertionError("Incorrect remote revocation status");
-                        }
+                        boolean remoteFailed = action.equals("remote-logout");
+                        awaitAuthentication(stage, false, remoteFailed);
+                        if (remoteFailed) verifyTargetedRevocation(sessionReference(stage));
                     }
                     case "resume", "expiry" -> {
+                        if (action.equals("resume")) {
+                            awaitAuthentication(stage, true, true);
+                            Files.createFile(events.resolve("startup-offline"));
+                            await(() -> Files.exists(events.resolve("startup-online")));
+                            retry(stage);
+                        }
                         awaitWorkspace(stage);
                         Files.createFile(events.resolve("rendered"));
                         if (action.equals("expiry")) instant.updateAndGet(now -> now.plusSeconds(301));
-                        awaitRecovery(stage, true);
+                        awaitAuthentication(stage, true, true);
                         if (action.equals("expiry")) {
                             Files.createFile(events.resolve("retry"));
                             await(() -> Files.exists(events.resolve("offline")));
                             retry(stage);
-                            awaitRecovery(stage, true);
+                            awaitAuthentication(stage, true, true);
                             Files.createFile(events.resolve("offline-retry"));
                             await(() -> Files.exists(events.resolve("rate-limit")));
                             retry(stage);
-                            awaitRecovery(stage, true);
+                            awaitAuthentication(stage, true, true);
                             Files.createFile(events.resolve("rate-limited"));
                         } else {
                             signIn(stage, false, "synthetic-bad-password");
-                            awaitRecovery(stage, true);
+                            awaitAuthentication(stage, true, true);
+                            signIn(stage, true, "synthetic-password");
+                            awaitAuthentication(stage, true, true);
                             Files.createFile(events.resolve("failed-alternate"));
                         }
                         await(() -> Files.exists(events.resolve("healthy")));
@@ -354,10 +422,10 @@ class MacDesktopJourneyTest {
                         if (action.equals("expiry")) {
                             await(() -> Files.exists(events.resolve("expired")));
                             instant.updateAndGet(now -> now.plusSeconds(3601));
-                            awaitRecovery(stage, true);
+                            awaitAuthentication(stage, true, true);
                             retry(stage);
                         }
-                        awaitRecovery(stage, false);
+                        awaitAuthentication(stage, false, true);
                         Files.createFile(events.resolve("recovered"));
                     }
                     case "vault-failure" -> {
@@ -366,7 +434,8 @@ class MacDesktopJourneyTest {
                         check(MacKeychain.Security.INSTANCE.SecKeychainCopyDefault(reference));
                         try {
                             check(Keychains.INSTANCE.SecKeychainLock(reference.getValue()));
-                            awaitRecovery(stage, false);
+                            awaitAuthentication(stage, false, true);
+                            assertStoreGuidance(stage);
                         } finally {
                             MacKeychain.CoreFoundation.INSTANCE.CFRelease(reference.getValue());
                         }
@@ -412,15 +481,71 @@ class MacDesktopJourneyTest {
             });
         }
 
-        private static void awaitRecovery(Stage stage, boolean canRetry) throws InterruptedException {
+        private static void awaitAuthentication(Stage stage, boolean canRetry, boolean error) throws InterruptedException {
             await(() -> fx(() -> {
                 var scene = stage.getScene();
                 return !protectedRecordVisible(stage)
                         && scene.lookup("#authentication-status") instanceof Label status
-                        && status.isVisible() && !status.getText().isBlank()
-                        && scene.lookup("#sign-in") instanceof Button submit && !submit.isDisabled()
-                        && (scene.lookup("#retry-session") instanceof Button retry && !retry.isDisabled()) == canRetry;
+                        && visible(status) && (!error || !status.getText().isBlank())
+                        && (status.getGraphic() instanceof Label indicator && visible(indicator)
+                                && !indicator.getText().isBlank()) == error
+                        && usableButton(scene, "#sign-in")
+                        && usableButton(scene, "#retry-session") == canRetry
+                        && usableButton(scene, "#end-saved-sign-in") == canRetry;
             }));
+        }
+
+        private static boolean usableButton(javafx.scene.Scene scene, String selector) {
+            return scene.lookup(selector) instanceof Button button && visible(button) && !button.isDisabled();
+        }
+
+        private static void assertStoreGuidance(Stage stage) {
+            boolean actionable = fx(() -> {
+                Label status = (Label) stage.getScene().lookup("#authentication-status");
+                String text = status.getText().toLowerCase(java.util.Locale.ROOT);
+                return text.contains("unlock") && text.contains("credential stor");
+            });
+            if (!actionable) throw new AssertionError("Credential storage error did not identify an unlock action");
+        }
+
+        private static java.util.UUID sessionReference(Stage stage) {
+            return fx(() -> {
+                var scene = stage.getScene();
+                if (!(scene.lookup("#local-sign-out-result") instanceof Label local)
+                        || !visible(local) || local.getText().isBlank()
+                        || !(scene.lookup("#copy-session-reference") instanceof Button copy)
+                        || !visible(copy) || copy.isDisabled()
+                        || !(scene.lookup("#session-reference") instanceof TextField field)
+                        || !visible(field) || field.isEditable()) {
+                    throw new AssertionError("Local sign-out result and copyable recovery reference must be visible");
+                }
+                field.selectAll();
+                if (!DesktopTlsFixture.SESSION.equals(field.getSelectedText())) {
+                    throw new AssertionError("Recovery reference did not identify the signed-out session");
+                }
+                return java.util.UUID.fromString(field.getSelectedText());
+            });
+        }
+
+        private static void verifyTargetedRevocation(java.util.UUID reference) throws IOException {
+            var identity = new IdentityHttpClient(ORIGIN);
+            assertListedSessions(identity, reference, false);
+            identity.revoke(reference, DesktopTlsFixture.RECOVERY_ACCESS);
+            assertListedSessions(identity, reference, true);
+        }
+
+        private static void assertListedSessions(IdentityHttpClient identity, java.util.UUID reference, boolean revoked)
+                throws IOException {
+            var result = identity.request("/api/v1/auth/sessions", "GET", null, java.util.Map.of(),
+                    DesktopTlsFixture.RECOVERY_ACCESS);
+            var sessions = new com.fasterxml.jackson.databind.ObjectMapper().readTree(result.body()).path("sessions");
+            var target = sessions.get(0);
+            var other = sessions.get(1);
+            if (result.status() != 200 || sessions.size() != 2 || !reference.toString().equals(target.path("sessionId").asText())
+                    || target.path("revoked").asBoolean() != revoked || !DesktopTlsFixture.OTHER_SESSION.equals(other.path("sessionId").asText())
+                    || other.path("revoked").asBoolean() || !target.path("deviceLabel").equals(other.path("deviceLabel"))) {
+                throw new AssertionError("Account recovery did not isolate the referenced session");
+            }
         }
 
         @SuppressWarnings("unchecked")

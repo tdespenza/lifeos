@@ -31,12 +31,15 @@ final class DesktopTlsFixture implements AutoCloseable {
     static final String REFRESH = "synthetic-refresh";
     static final String ROTATED = "synthetic-rotated-refresh";
     static final String SESSION = "de305d54-75b4-431b-adb2-eb6b9e546014";
+    static final String OTHER_SESSION = "de305d54-75b4-431b-adb2-eb6b9e546015";
+    static final String RECOVERY_ACCESS = "synthetic-recovery-access";
     static final String KEY_PASSWORD = "synthetic-fixture";
     final AtomicInteger logins = new AtomicInteger();
     final AtomicInteger refreshes = new AtomicInteger();
     final AtomicInteger expiredRefreshRejections = new AtomicInteger();
     final AtomicInteger rateLimitedRefreshes = new AtomicInteger();
     final AtomicInteger rejectedLogins = new AtomicInteger();
+    final AtomicInteger rejectedRegistrations = new AtomicInteger();
     final AtomicInteger revokes = new AtomicInteger();
     final AtomicInteger validations = new AtomicInteger();
     final AtomicInteger mutations = new AtomicInteger();
@@ -101,12 +104,6 @@ final class DesktopTlsFixture implements AutoCloseable {
         var input = new BufferedInputStream(tls.getInputStream());
         String[] request = line(input).split(" ");
         Map<String, String> headers = headers(input);
-        if (rateLimitRefresh && "/api/v1/auth/refresh".equals(request[1])) {
-            rateLimitedRefreshes.incrementAndGet();
-            tls.getOutputStream().write(("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\n"
-                    + "Content-Length: 0\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
-            return;
-        }
         if ("100-Continue".equalsIgnoreCase(headers.get("expect"))) {
             tls.getOutputStream().write("HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
         }
@@ -117,9 +114,15 @@ final class DesktopTlsFixture implements AutoCloseable {
         String content = "";
         int status = 200;
         boolean bearer = ("Bearer " + ACCESS).equals(headers.get("authorization"));
+        boolean recoveryBearer = ("Bearer " + RECOVERY_ACCESS).equals(headers.get("authorization"));
         if ("/api/v1/accounts".equals(path) && body.contains("synthetic-password")
                 && headers.containsKey("idempotency-key")) {
-            status = 201;
+            if (logins.get() == 0) {
+                status = 201;
+            } else {
+                rejectedRegistrations.incrementAndGet();
+                status = 409;
+            }
         } else if ("/api/v1/auth/login".equals(path)) {
             if (body.contains("synthetic-password")) {
                 logins.incrementAndGet();
@@ -131,7 +134,11 @@ final class DesktopTlsFixture implements AutoCloseable {
                 status = 401;
             }
         } else if ("/api/v1/auth/refresh".equals(path)) {
-            if (currentRefresh == null || !body.contains("\"" + currentRefresh + "\"")
+            if (rateLimitRefresh) {
+                rateLimitedRefreshes.incrementAndGet();
+                status = 429;
+                content = "{\"code\":\"RATE_LIMIT_EXCEEDED\"}";
+            } else if (currentRefresh == null || !body.contains("\"" + currentRefresh + "\"")
                     || !headers.containsKey("idempotency-key") || revoked) {
                 status = 401;
             } else if (refreshExpired) {
@@ -142,14 +149,17 @@ final class DesktopTlsFixture implements AutoCloseable {
                 currentRefresh = REFRESH.equals(currentRefresh) ? ROTATED : REFRESH;
                 content = tokens(currentRefresh);
             }
-        } else if (path.endsWith("/revoke") && bearer && !revoked) {
-            if (failRevoke) {
+        } else if (path.equals("/api/v1/auth/sessions/" + SESSION + "/revoke") && (bearer || recoveryBearer) && !revoked) {
+            if (failRevoke && !recoveryBearer) {
                 status = 503;
             } else {
                 revokes.incrementAndGet();
                 revoked = true;
                 status = 204;
             }
+        } else if ("/api/v1/auth/sessions".equals(path) && recoveryBearer) {
+            content = "{\"sessions\":[" + device(SESSION, revoked, false) + "," + device(OTHER_SESSION, false, true)
+                    + "],\"nextCursor\":null}";
         } else if ("/api/v1/auth/sessions".equals(path) && bearer) {
             validations.incrementAndGet();
             var pause = validationPause;
@@ -177,6 +187,11 @@ final class DesktopTlsFixture implements AutoCloseable {
     private static String tokens(String refresh) {
         return "{\"sessionId\":\"" + SESSION + "\",\"accessToken\":\"" + ACCESS + "\",\"refreshToken\":\""
                 + refresh + "\",\"tokenType\":\"Bearer\",\"expiresIn\":300,\"refreshExpiresIn\":3600}";
+    }
+
+    private static String device(String id, boolean revoked, boolean current) {
+        return "{\"sessionId\":\"" + id + "\",\"deviceLabel\":\"Unknown device\",\"revoked\":" + revoked
+                + ",\"current\":" + current + "}";
     }
 
     private static SSLSocket wrap(SSLContext context, SocketChannel channel) throws IOException {

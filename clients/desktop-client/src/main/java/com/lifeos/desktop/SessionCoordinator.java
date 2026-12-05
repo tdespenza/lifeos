@@ -1,5 +1,7 @@
 package com.lifeos.desktop;
 
+import static com.lifeos.desktop.NativeSessionStore.UNAVAILABLE_GUIDANCE;
+
 import java.io.IOException;
 import java.time.Clock;
 import java.time.Instant;
@@ -38,15 +40,29 @@ final class SessionCoordinator implements AutoCloseable {
 
     private boolean restore(long operation) throws IOException {
         Stored stored;
+        SessionOwnership.Marker marker = null;
         try {
-            SessionOwnership.Marker marker = ownership.read();
-            if (marker == null) return false;
+            marker = ownership.read();
+            if (marker == null) {
+                checkStoreAvailable();
+                return false;
+            }
             if (marker.phase() != SessionOwnership.Phase.READY) {
                 // An interrupted operation may have left its predecessor in the vault.
-                store.delete();
+                try {
+                    store.delete();
+                } catch (IOException failure) {
+                    throw new StorageUnavailable();
+                }
                 return false;
             }
             stored = matchingRecord(marker);
+        } catch (StorageUnavailable exception) {
+            // Nothing was sent to Identity. A locked vault can be retried after it is unlocked.
+            if (marker != null && marker.phase() == SessionOwnership.Phase.READY) {
+                throw new Unchanged(UNAVAILABLE_GUIDANCE);
+            }
+            throw new IOException(UNAVAILABLE_GUIDANCE);
         } catch (IOException exception) {
             throw new IOException(message(invalidate(operation), "Saved session unavailable. Sign in again."));
         }
@@ -55,7 +71,14 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     synchronized void login(String email, String password, String displayName, boolean register) throws IOException {
-        establish(generation.get(), true, "Sign-in could not be completed. Check your details and system credential storage.",
+        long operation = generation.get();
+        ownership.requireLock();
+        try {
+            checkStoreAvailable();
+        } catch (StorageUnavailable exception) {
+            throw new Unchanged(UNAVAILABLE_GUIDANCE);
+        }
+        establish(operation, true, "Sign-in could not be completed. Check your details and try again.",
                 () -> identity.login(email, password, displayName, register));
     }
 
@@ -142,13 +165,14 @@ final class SessionCoordinator implements AutoCloseable {
     private synchronized Logout finishLogout(PendingLogout pending) {
         synchronized (stateGuard) {
             if (logout != pending || generation.get() != pending.previousOperation + 1) {
-                return new Logout(false, false, false);
+                return new Logout(false, false, false, null);
             }
             logout = null;
         }
         boolean invalidated = false;
         boolean revoked = false;
         boolean deleted = false;
+        UUID sessionId = pending.bearer == null ? savedSessionId() : pending.bearer.sessionId;
         try {
             ownership.write(SessionOwnership.Phase.PENDING, UUID.randomUUID());
             invalidated = true;
@@ -163,7 +187,19 @@ final class SessionCoordinator implements AutoCloseable {
         } catch (IOException ignored) {
             // The pending marker blocks resumption if it was persisted.
         }
-        return new Logout(invalidated, revoked, deleted);
+        return new Logout(invalidated, revoked, deleted, sessionId);
+    }
+
+    private UUID savedSessionId() {
+        try {
+            SessionOwnership.Marker marker = ownership.read();
+            if (marker != null && marker.phase() == SessionOwnership.Phase.READY) {
+                return matchingRecord(marker).sessionId;
+            }
+        } catch (IOException ignored) {
+            // Local invalidation can still proceed without a session reference.
+        }
+        return null;
     }
 
     /** Nonblocking check used before showing protected UI. */
@@ -221,7 +257,7 @@ final class SessionCoordinator implements AutoCloseable {
             }
             throw rejection;
         } catch (IOException exception) {
-            IOException error = end(operation, failure);
+            IOException error = end(operation, exception instanceof StorageUnavailable ? UNAVAILABLE_GUIDANCE : failure);
             if (tokens != null && !retainForLogout(operation, tokens)) {
                 revokeQuietly(tokens.sessionId, tokens.accessToken);
             }
@@ -245,7 +281,11 @@ final class SessionCoordinator implements AutoCloseable {
         requireGeneration(operation);
         SessionOwnership.Marker pending = new SessionOwnership.Marker(SessionOwnership.Phase.PENDING, next);
         if (!pending.equals(ownership.read())) throw new IOException("Session storage changed");
-        store.write(new Stored(tokens.sessionId, tokens.refreshToken, next));
+        try {
+            store.write(new Stored(tokens.sessionId, tokens.refreshToken, next));
+        } catch (IOException failure) {
+            throw new StorageUnavailable();
+        }
         requireGeneration(operation);
         ownership.write(SessionOwnership.Phase.READY, next);
         var candidate = new Active(tokens.sessionId, tokens.accessToken, next, expiry, refresh);
@@ -277,8 +317,10 @@ final class SessionCoordinator implements AutoCloseable {
     private Stored requireStored(Active current, long operation) throws IOException {
         try {
             return readActiveRecord(current);
+        } catch (StorageUnavailable exception) {
+            throw end(operation, UNAVAILABLE_GUIDANCE);
         } catch (IOException exception) {
-            throw end(operation, "System credential storage changed or is unavailable. Unlock it, then sign in again.");
+            throw end(operation, "Saved session changed. Sign in again.");
         }
     }
 
@@ -293,12 +335,30 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     private Stored matchingRecord(SessionOwnership.Marker marker) throws IOException {
-        Stored stored = store.read();
+        Stored stored = readStore();
         if (stored == null || stored.sessionId == null || !NativeSessionStore.validRefresh(stored.refreshToken)
                 || !marker.generation().equals(stored.generation)) {
             throw new IOException("Session storage changed.");
         }
         return stored;
+    }
+
+    private void checkStoreAvailable() throws StorageUnavailable {
+        try {
+            readStore();
+        } catch (NativeSessionStore.InvalidRecord ignored) {
+            // A new sign-in can replace a malformed record.
+        }
+    }
+
+    private Stored readStore() throws StorageUnavailable, NativeSessionStore.InvalidRecord {
+        try {
+            return store.read();
+        } catch (NativeSessionStore.InvalidRecord invalid) {
+            throw invalid;
+        } catch (IOException failure) {
+            throw new StorageUnavailable();
+        }
     }
 
     private boolean revokeQuietly(UUID sessionId, String bearer) {
@@ -355,6 +415,8 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     static final class Rejected extends IOException { }
+
+    private static final class StorageUnavailable extends IOException { }
 
     /** A token request could not change an existing server session. */
     static final class Unchanged extends IOException {
@@ -427,7 +489,9 @@ final class SessionCoordinator implements AutoCloseable {
     record Result(int status, String body) {
         @Override public String toString() { return "Result[status=" + status + ", body=[redacted]]"; }
     }
-    record Logout(boolean invalidated, boolean revoked, boolean deleted) { }
+    record Logout(boolean invalidated, boolean revoked, boolean deleted, UUID sessionId) {
+        @Override public String toString() { return "Logout[redacted]"; }
+    }
     private record Active(UUID sessionId, String accessToken, UUID generation, Instant expiresAt, Instant refreshAt) {
         @Override public String toString() { return "Active[redacted]"; }
     }

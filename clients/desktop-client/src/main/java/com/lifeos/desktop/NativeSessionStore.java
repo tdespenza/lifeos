@@ -10,6 +10,8 @@ import java.util.regex.Pattern;
 
 /** Encodes only the refresh credential and its two identifiers for the selected OS vault. */
 final class NativeSessionStore implements SessionCoordinator.SecureStore {
+    static final String UNAVAILABLE_GUIDANCE =
+            "System credential storage is unavailable. Unlock it or restore access, then try again.";
     static final int MAX_RECORD = 2048;
     private static final int HEADER = 1 + 4 * Long.BYTES;
     private static final Pattern REFRESH = Pattern.compile("[A-Za-z0-9_-]{1," + (MAX_RECORD - HEADER) + "}");
@@ -42,14 +44,14 @@ final class NativeSessionStore implements SessionCoordinator.SecureStore {
         if (bytes == null) return null;
         try {
             if (bytes.length <= HEADER || bytes.length > MAX_RECORD || bytes[0] != 1) {
-                throw new IOException("Invalid credential-store record.");
+                throw new InvalidRecord();
             }
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
             buffer.get();
             UUID generation = new UUID(buffer.getLong(), buffer.getLong());
             UUID session = new UUID(buffer.getLong(), buffer.getLong());
             String refresh = new String(bytes, HEADER, buffer.remaining(), StandardCharsets.US_ASCII);
-            if (!validRefresh(refresh)) throw new IOException("Invalid credential-store record.");
+            if (!validRefresh(refresh)) throw new InvalidRecord();
             return new SessionCoordinator.Stored(session, refresh, generation);
         } finally {
             Arrays.fill(bytes, (byte) 0);
@@ -88,8 +90,10 @@ final class NativeSessionStore implements SessionCoordinator.SecureStore {
     }
 
     static IOException unavailable() {
-        return new IOException("System credential storage is unavailable. Unlock it or enable it, then try again.");
+        return new IOException(UNAVAILABLE_GUIDANCE);
     }
+
+    static final class InvalidRecord extends IOException { }
 
     interface Vault {
         byte[] read() throws IOException;

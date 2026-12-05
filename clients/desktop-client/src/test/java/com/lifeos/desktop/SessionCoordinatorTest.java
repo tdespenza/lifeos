@@ -44,7 +44,7 @@ class SessionCoordinatorTest {
             assertTrue(session.resume());
             assertEquals(1, identity.refreshes);
             assertTrue(session.canDisplay(session.generation()));
-            assertEquals(new SessionCoordinator.Logout(true, true, true), session.beginLogout().get());
+            assertEquals(new SessionCoordinator.Logout(true, true, true, identity.id), session.beginLogout().get());
             assertFalse(session.canDisplay(session.generation()));
         }
         try (var ownership = owner(path)) {
@@ -133,6 +133,24 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void malformedVaultRecordRequiresNewSignIn() throws Exception {
+        var store = new FakeStore();
+        var identity = new FakeIdentity();
+        try (var ownership = owner(home.resolve("sessions"))) {
+            var session = new SessionCoordinator(ownership, store, identity, clock);
+            session.login("u", "p", "", false);
+            store.malformed = true;
+            assertThrows(IOException.class, session::resume);
+            assertEquals(SessionOwnership.Phase.PENDING, ownership.read().phase());
+            assertEquals(0, identity.refreshes);
+            assertFalse(session.canDisplay(session.generation()));
+            store.malformed = true;
+            session.login("u", "p", "", false);
+            assertTrue(session.canDisplay(session.generation()));
+        }
+    }
+
+    @Test
     void logoutSeparatelyReportsRemoteAndSecureStoreFailures() throws Exception {
         for (boolean remoteFailure : new boolean[] {true, false}) {
             var store = new FakeStore();
@@ -142,7 +160,8 @@ class SessionCoordinatorTest {
                 session.login("u", "p", "", false);
                 identity.failRevoke = remoteFailure;
                 store.failDelete = !remoteFailure;
-                assertEquals(new SessionCoordinator.Logout(true, !remoteFailure, remoteFailure), session.beginLogout().get());
+                assertEquals(new SessionCoordinator.Logout(true, !remoteFailure, remoteFailure, identity.id),
+                        session.beginLogout().get());
                 assertFalse(session.canDisplay(session.generation()));
             }
         }
@@ -272,14 +291,20 @@ class SessionCoordinatorTest {
         boolean failWrite;
         boolean interruptAfterWrite;
         boolean failDelete;
-        public SessionCoordinator.Stored read() { return stored; }
+        boolean malformed;
+        public SessionCoordinator.Stored read() throws IOException {
+            if (malformed) throw new NativeSessionStore.InvalidRecord();
+            return stored;
+        }
         public void write(SessionCoordinator.Stored value) throws IOException {
             if (failWrite) throw new IOException("write failed");
+            malformed = false;
             stored = value;
             if (interruptAfterWrite) throw new SimulatedExit();
         }
         public void delete() throws IOException {
             if (failDelete) throw new IOException("delete failed");
+            malformed = false;
             stored = null;
         }
     }

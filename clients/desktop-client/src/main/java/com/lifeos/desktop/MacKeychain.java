@@ -34,7 +34,7 @@ final class MacKeychain implements NativeSessionStore.Vault {
             check(status);
             try {
                 if (length.getValue() <= 0 || length.getValue() > NativeSessionStore.MAX_RECORD) {
-                    throw NativeSessionStore.unavailable();
+                    throw new NativeSessionStore.InvalidRecord();
                 }
                 return password.getValue().getByteArray(0, length.getValue());
             } finally {

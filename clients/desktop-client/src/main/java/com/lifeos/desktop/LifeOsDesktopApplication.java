@@ -27,6 +27,8 @@ import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
 import javafx.scene.control.TextField;
 import javafx.scene.control.TextInputDialog;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -93,7 +95,7 @@ public final class LifeOsDesktopApplication extends Application {
             return session;
         }, (coordinator, failure) -> {
             if (failure != null) {
-                showAuthentication(failure.getMessage() + " Restart LifeOS to try again.");
+                showAuthenticationError(failure.getMessage() + " Restart LifeOS to try again.", null);
                 return;
             }
             run(() -> coordinator.resume() ? coordinator.generation() : null, (operation, recovery) -> {
@@ -133,11 +135,15 @@ public final class LifeOsDesktopApplication extends Application {
         status.requestFocus();
     }
 
-    private Label showAuthentication(String message) {
-        return showAuthentication(message, null);
+    private void showAuthentication(String message) {
+        showAuthentication(message, null, null, null);
     }
 
-    private Label showAuthentication(String message, Long retryOperation) {
+    private void showAuthenticationError(String error, Long retryOperation) {
+        showAuthentication(null, error, retryOperation, null);
+    }
+
+    private void showAuthentication(String message, String error, Long retryOperation, UUID reference) {
         maintenance.stop();
         workspace = null;
         if (workspaceDialog != null) workspaceDialog.close();
@@ -158,10 +164,11 @@ public final class LifeOsDesktopApplication extends Application {
         title.setStyle("-fx-font-size: 24px; -fx-font-weight: bold;");
         Label privacy = new Label("LifeOS keeps access tokens in memory and saves your sign-in in your system credential store.");
         privacy.setWrapText(true);
-        Label status = new Label(message == null ? "" : message);
+        Label status = new Label();
         status.setId("authentication-status");
         status.setWrapText(true);
         status.setFocusTraversable(true);
+        setAuthenticationStatus(status, error == null ? message : error, error != null);
         Button submit = new Button("Sign in");
         submit.setDefaultButton(true);
         submit.setAccessibleText("Submit authentication request");
@@ -182,13 +189,13 @@ public final class LifeOsDesktopApplication extends Application {
             String displayNameValue = displayName.getText().strip();
             boolean registering = register.isSelected();
             if (emailValue.isBlank() || passwordValue.isBlank() || (registering && displayNameValue.isBlank())) {
-                status.setText("Enter the required fields and try again.");
+                setAuthenticationStatus(status, "Enter the required fields and try again.", true);
                 status.requestFocus();
                 return;
             }
             password.clear();
             busy.set(true);
-            status.setText("Contacting LifeOS…");
+            setAuthenticationStatus(status, "Contacting LifeOS…", false);
             run(() -> {
                 session.login(emailValue, passwordValue, displayNameValue, registering);
                 return session.generation();
@@ -198,23 +205,31 @@ public final class LifeOsDesktopApplication extends Application {
                 } else if (operation != null) {
                     showRecovery(operation, failure);
                 } else if (retryOperation != null && !(failure instanceof SessionCoordinator.Unchanged)) {
-                    showAuthentication(failure.getMessage());
+                    showAuthenticationError(failure.getMessage(), null);
                 } else {
-                    status.setText(failure.getMessage());
+                    setAuthenticationStatus(status, failure.getMessage(), true);
                     busy.set(false);
                     status.requestFocus();
                 }
             });
         });
 
-        VBox card = new VBox(12, title, privacy, email, displayName, password, register, status, submit);
+        VBox card = new VBox(12, title, privacy, email, displayName, password, register);
+        if (error != null && message != null) {
+            Label localResult = new Label(message);
+            localResult.setId("local-sign-out-result");
+            card.getChildren().add(localResult);
+        }
+        card.getChildren().add(status);
+        if (reference != null) card.getChildren().add(sessionReference(reference));
+        card.getChildren().add(submit);
         if (retryOperation != null) {
             Button retry = new Button("Retry saved sign-in");
             retry.setId("retry-session");
             retry.disableProperty().bind(busy);
             retry.setOnAction(event -> {
                 busy.set(true);
-                status.setText("Checking your saved sign-in…");
+                setAuthenticationStatus(status, "Checking your saved sign-in…", false);
                 run(() -> {
                     session.recover(retryOperation);
                     return retryOperation;
@@ -226,7 +241,11 @@ public final class LifeOsDesktopApplication extends Application {
                     }
                 });
             });
-            card.getChildren().add(retry);
+            Button end = new Button("End saved sign-in");
+            end.setId("end-saved-sign-in");
+            end.disableProperty().bind(busy);
+            end.setOnAction(event -> signOut());
+            card.getChildren().add(new HBox(12, retry, end));
         }
         card.setPadding(new Insets(32));
         card.setMaxWidth(460);
@@ -234,8 +253,30 @@ public final class LifeOsDesktopApplication extends Application {
         centered.setAlignment(Pos.CENTER);
         centered.setPadding(new Insets(24));
         stage.setScene(new Scene(centered, 760, 480));
-        if (message != null) status.requestFocus();
-        return status;
+        if (message != null || error != null) status.requestFocus();
+    }
+
+    private static void setAuthenticationStatus(Label status, String message, boolean error) {
+        status.setText(message == null ? "" : message);
+        Label indicator = error ? new Label("Error") : null;
+        if (indicator != null) indicator.setId("authentication-error");
+        status.setGraphic(indicator);
+    }
+
+    private static HBox sessionReference(UUID reference) {
+        TextField field = new TextField(reference.toString());
+        field.setId("session-reference");
+        field.setEditable(false);
+        field.setAccessibleText("Session reference");
+        Button copy = new Button("Copy session reference");
+        copy.setId("copy-session-reference");
+        copy.setOnAction(event -> {
+            ClipboardContent content = new ClipboardContent();
+            content.putString(field.getText());
+            Clipboard.getSystemClipboard().setContent(content);
+        });
+        HBox.setHgrow(field, Priority.ALWAYS);
+        return new HBox(8, field, copy);
     }
 
     private void showWorkspace(long generation) {
@@ -278,13 +319,19 @@ public final class LifeOsDesktopApplication extends Application {
         run(logout::get, (result, failure) -> {
             signingOut = false;
             if (failure != null || !result.invalidated()) {
-                showAuthentication("Local logout could not be confirmed. Contact your LifeOS administrator for help revoking this desktop session.");
+                showAuthentication(null,
+                        "Local sign-out could not be confirmed. Contact your LifeOS administrator for help revoking this desktop session.",
+                        null, result == null ? null : result.sessionId());
             } else if (!result.revoked()) {
-                showAuthentication("Signed out on this desktop. Remote logout could not be confirmed. "
-                        + "Contact your LifeOS administrator for help revoking this desktop session.")
-                        .getStyleClass().add("remote-revocation-failure");
+                String recovery = result.sessionId() == null
+                        ? "Contact your LifeOS administrator for help revoking this desktop session."
+                        : "Use the session reference to revoke this session from another signed-in client.";
+                if (!result.deleted()) recovery += " Unlock your credential store before signing in again.";
+                showAuthentication("Signed out on this desktop.", "Remote sign-out could not be confirmed. " + recovery,
+                        null, result.sessionId());
             } else if (!result.deleted()) {
-                showAuthentication("Signed out. Unlock your system credential store before signing in again.");
+                showAuthentication("Signed out on this desktop.",
+                        "Unlock your system credential store before signing in again.", null, null);
             } else {
                 showAuthentication("Signed out.");
             }
@@ -322,10 +369,10 @@ public final class LifeOsDesktopApplication extends Application {
 
     private void showRecovery(long operation, IOException failure) {
         if (session.isGenerationCurrent(operation) || failure instanceof SessionCoordinator.Unchanged) {
-            showAuthentication(failure == null ? "Access expired. Retry to resume your saved sign-in."
+            showAuthenticationError(failure == null ? "Access expired. Retry to resume your saved sign-in."
                     : failure.getMessage(), operation);
         } else {
-            showAuthentication(failure == null ? "Session ended. Sign in again." : failure.getMessage());
+            showAuthenticationError(failure == null ? "Session ended. Sign in again." : failure.getMessage(), null);
         }
     }
 

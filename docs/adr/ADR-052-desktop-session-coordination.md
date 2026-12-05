@@ -52,21 +52,30 @@ permits a refresh. A rejected or uncertain rotation requires sign-in again.
 
 Authentication POSTs use HTTP 100 Continue, which adds an acknowledgement
 before the JDK publishes the credential body. If the transport fails before
-publication, or the gateway sends 429 or a server error before accepting the
-body, the client atomically disables publication and restores the previous
-ready marker. Definitive password login rejections
-(HTTP 400, 401, 409, or 429) also restore the previous marker. Once a refresh body may have been sent, the
-marker stays pending on failure. Retry at startup or after access expiry
-preserves a known-unused credential without replaying an uncertain rotation.
+publication, the client atomically disables publication and restores the
+previous ready marker. The gateway's rate-limit problems also establish that
+the request was never forwarded to Identity, even after HTTP 100 Continue.
+Definitive password login rejections (HTTP 400, 401, 409, or 429) restore the
+previous marker. A failed account-creation step also restores it because the
+client has yet to send the password login that could replace the session.
+Once a refresh body may have reached Identity, an uncertain result leaves
+the marker pending and requires sign-in. A vault that cannot be read at
+startup leaves a ready record eligible for retry after access is restored.
+Vault failures while the workspace is visible hide protected content and
+invalidate the session locally.
 
 Logout immediately hides the workspace and fences running callbacks. The
 coordinator serializes durable invalidation, remote revocation, and vault
 cleanup with other session operations. If a refresh returns during logout,
 the coordinator revokes with the successor bearer and reports Identity's
-result. The UI reports a revocation failure separately and directs the user
-to contact the LifeOS administrator. The administrator can guide the account
-holder through [remote logout recovery](../clients.md#remote-logout-recovery)
-using the account holder's authenticated session.
+result. Recovery also offers local sign-out when the workspace is hidden.
+The client uses a bearer when one is available, without rotating just to sign
+out. If remote revocation cannot be confirmed, the UI reports it separately
+from local sign-out. It displays the session ID as a copyable reference when
+available, so the account holder can target that exact session through the
+[remote logout recovery procedure](../clients.md#remote-logout-recovery).
+The reference grants no authorization and the application does not write it
+to ordinary files or logs.
 
 ## Consequences
 

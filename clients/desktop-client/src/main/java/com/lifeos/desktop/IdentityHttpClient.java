@@ -71,8 +71,16 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
     public SessionCoordinator.Tokens login(String email, String password, String displayName, boolean register)
             throws IOException {
         if (register) {
-            requireSuccess(postJson("/api/v1/accounts", Map.of("email", email, "password", password, "displayName", displayName),
-                    Map.of("Idempotency-Key", UUID.randomUUID().toString())).status);
+            try {
+                requireSuccess(postJson("/api/v1/accounts", Map.of("email", email, "password", password, "displayName", displayName),
+                        Map.of("Idempotency-Key", UUID.randomUUID().toString())).status);
+            } catch (SessionCoordinator.Unchanged rejection) {
+                throw rejection;
+            } catch (IOException failure) {
+                // Account creation does not replace a session. Only the subsequent login can do that.
+                throw new SessionCoordinator.Unchanged(
+                        "Account creation could not be confirmed. Check your details or try signing in.");
+            }
         }
         var response = postJson("/api/v1/auth/login", Map.of("email", email, "password", password), Map.of());
         switch (response.status) {
@@ -153,14 +161,25 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
             }
             throw failure;
         }
-        if ((response.status == 429 || response.status >= 500) && payload.disarm()) {
-            if (response.status == 429) {
-                throw new SessionCoordinator.Unchanged("LifeOS is limiting authentication requests. Wait and retry.");
-            }
+        if (response.body.length > MAX_BODY) throw new IOException("Response too large");
+        if (response.status == 429 && (payload.disarm() || hasProblemCode(response, "RATE_LIMIT_EXCEEDED"))) {
+            throw new SessionCoordinator.Unchanged("LifeOS is limiting authentication requests. Wait and retry.");
+        }
+        if (response.status >= 500 && (payload.disarm()
+                || (response.status == 503 && hasProblemCode(response, "RATE_LIMITER_UNAVAILABLE")))) {
             throw notSent();
         }
-        if (response.body.length > MAX_BODY) throw new IOException("Response too large");
         return response;
+    }
+
+    // The gateway emits these problems before forwarding, even if its HTTP server sent 100 Continue.
+    private boolean hasProblemCode(Response response, String code) {
+        try {
+            JsonNode problem = json.readTree(response.body);
+            return problem != null && code.equals(problem.path("code").textValue());
+        } catch (IOException failure) {
+            return false;
+        }
     }
 
     private static IOException notSent() {

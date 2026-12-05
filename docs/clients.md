@@ -125,26 +125,33 @@ recovery. The destination views need their corresponding backend services.
 
 ## Remote logout recovery
 
-If desktop sign-out reports that remote revocation could not be confirmed,
-contact your LifeOS administrator or support contact. Share the approximate
-sign-in and sign-out times to help identify the session.
-Keep your password and tokens in your own trusted client.
+When the desktop hides the workspace and offers **Retry saved sign-in**,
+you can use **End saved sign-in** to stop it from resuming on this desktop.
+The client reports the local result and remote revocation separately.
+If the system credential store is unavailable, unlock it or restore access
+through your operating system before trying again.
 
-Support can guide you through the following steps using the documented
-[Identity session API](api/identity-service.md). Sign in to the same LifeOS
-account through a trusted HTTPS API client and use your own access token:
+If remote sign-out could not be confirmed, select **Copy session reference**
+to identify the exact session. Keep your password and tokens in your own
+trusted client. The reference identifies a session and grants no account
+access. Your LifeOS administrator or support contact can guide you through
+these steps using the [Identity session API](api/identity-service.md).
+Sign in to the same LifeOS account with a trusted HTTPS API client and use
+its access token.
 
 1. Call `GET /api/v1/auth/sessions`. If the response has a `nextCursor`, use
-   it as the URL-encoded `?cursor=` value on the next request. Desktop entries
-   can appear as “Unknown device” with no OS information. Exclude the entry
-   marked `current`. Compare `createdAt` with the desktop sign-in time and
-   use `lastUsedAt` as an additional timing clue. If more than one entry
-   fits, leave them alone unless you want to sign out every other device
-   with `POST /api/v1/auth/sessions/revoke-others`.
+   it as the URL-encoded `?cursor=` value on the next request. Find the
+   `sessionId` that exactly matches the copied reference. Desktop entries
+   can have identical device labels. Leave other session IDs alone,
+   including the entry marked `current`.
 2. For a confirmed match, call `POST /api/v1/auth/sessions/{sessionId}/revoke`
    with that session ID. The API only revokes sessions for the account that
    authenticated. A support agent's own token cannot revoke your session.
 3. List the sessions again and confirm the same `sessionId` reports
-   `revoked: true` or is absent after checking all pages. After bulk revocation, confirm that
-   the current session is the only active entry. A standalone HTTP 204 response
+   `revoked: true` or is absent after checking all pages. Check that any
+   other similar session is still active. A standalone HTTP 204 response
    gives no confirmation about a particular session.
+
+If LifeOS could not read a session reference, contact your administrator or
+support contact. Share the approximate sign-in and sign-out times and only
+revoke a session you can identify confidently.

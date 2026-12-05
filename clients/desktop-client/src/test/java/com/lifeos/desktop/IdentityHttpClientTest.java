@@ -3,9 +3,11 @@ package com.lifeos.desktop;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertThrowsExactly;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.http.HttpRequest;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -74,6 +76,35 @@ class IdentityHttpClientTest {
         });
         assertThrows(SessionCoordinator.Unchanged.class, () -> disconnected.refresh("refresh", "key"));
         assertThrows(java.util.concurrent.ExecutionException.class, () -> body(pending.get()));
+    }
+
+    @Test
+    void aCauseLessIoFailureAfterRefreshBodyPublicationIsUncertain() {
+        var disconnected = new IdentityHttpClient(ApiOrigin.parse("https://example.test"), request -> {
+            consumeRefreshBody(request);
+            throw new IOException("disconnected");
+        });
+        assertThrowsExactly(IOException.class, () -> disconnected.refresh("refresh", "key"));
+    }
+
+    @Test
+    void onlyAPreForwardUnavailableProblemPreservesAPublishedRefresh() {
+        var unavailable = new IdentityHttpClient(ApiOrigin.parse("https://example.test"), request -> {
+            consumeRefreshBody(request);
+            return new IdentityHttpClient.Response(503, response);
+        });
+        response = "{\"code\":\"RATE_LIMITER_UNAVAILABLE\"}".getBytes(StandardCharsets.UTF_8);
+        assertThrows(SessionCoordinator.Unchanged.class, () -> unavailable.refresh("refresh", "key-1"));
+        response = "{}".getBytes(StandardCharsets.UTF_8);
+        assertThrowsExactly(IOException.class, () -> unavailable.refresh("refresh", "key-2"));
+    }
+
+    private static void consumeRefreshBody(HttpRequest request) {
+        try {
+            assertEquals("{\"refreshToken\":\"refresh\"}", body(request));
+        } catch (Exception failure) {
+            throw new AssertionError("Could not consume the request body", failure);
+        }
     }
 
     @Test

@@ -31,7 +31,7 @@ final class WindowsCredentialVault implements NativeSessionStore.Vault {
         try {
             var credential = new Credential(result.getValue());
             if (credential.blobSize <= 0 || credential.blobSize > NativeSessionStore.MAX_RECORD
-                    || credential.blob == null) throw NativeSessionStore.unavailable();
+                    || credential.blob == null) throw new NativeSessionStore.InvalidRecord();
             return credential.blob.getByteArray(0, credential.blobSize);
         } finally {
             api.CredFree(result.getValue());

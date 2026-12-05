@@ -42,7 +42,7 @@ final class LinuxSecretService implements NativeSessionStore.Vault {
             try {
                 int length = 0;
                 while (length <= MAX_ENCODED && result.getByte(length) != 0) length++;
-                if (length == 0 || length > MAX_ENCODED) throw NativeSessionStore.unavailable();
+                if (length == 0 || length > MAX_ENCODED) throw new NativeSessionStore.InvalidRecord();
                 try {
                     byte[] encoded = result.getByteArray(0, length);
                     try {
@@ -51,7 +51,7 @@ final class LinuxSecretService implements NativeSessionStore.Vault {
                         java.util.Arrays.fill(encoded, (byte) 0);
                     }
                 } catch (IllegalArgumentException exception) {
-                    throw NativeSessionStore.unavailable();
+                    throw new NativeSessionStore.InvalidRecord();
                 }
             } finally {
                 secret.secret_password_free(result);

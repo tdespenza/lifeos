@@ -13,6 +13,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 import com.lifeos.trustledger.access.TrustSubject;
@@ -46,7 +47,9 @@ import org.web3j.protocol.core.methods.response.EthCall;
 import org.web3j.protocol.core.methods.response.EthChainId;
 import org.web3j.protocol.core.methods.response.EthGetCode;
 import org.web3j.protocol.core.methods.response.EthGetTransactionCount;
+import org.web3j.protocol.core.methods.response.EthGetTransactionReceipt;
 import org.web3j.protocol.core.methods.response.EthSendTransaction;
+import org.web3j.protocol.core.methods.response.EthTransaction;
 import org.web3j.utils.Numeric;
 
 @SpringBootTest(properties = "spring.datasource.url="
@@ -235,8 +238,9 @@ class TrustRootAnchorWorkIntegrationTest {
         }
     }
 
-    @Test
-    void aMovedReceiptStaysIndeterminateAcrossWorkerScans() throws IOException {
+    @ParameterizedTest(name = "original receipt returns = {0}")
+    @ValueSource(booleans = {true, false})
+    void aMovedReceiptStaysIndeterminateAcrossWorkerScans(boolean recover) throws IOException {
         int depth = 3;
         var owner = owner();
         UUID id = anchors.requestRoot(owner, ROOT, "moved").trackingId();
@@ -255,28 +259,38 @@ class TrustRootAnchorWorkIntegrationTest {
         includedReceipt(rpc, tx, ROOT, moved, "0x1", moved.blockHash());
         head.setResult(quantity(moved.block() + depth - 1L));
         rootAlreadyAnchored(rpc);
+        if (!recover) {
+            leaveTwoAttempts(id);
+        }
         due(id);
         worker.scan();
 
         var status = anchors.rootStatus(owner, id).orElseThrow();
         assertThat(status.state()).isEqualTo(INDETERMINATE);
         assertThat(status.transactionHash()).isEqualTo(tx.hash());
+        if (!recover) {
+            assertRetryScheduled(id, "RECEIPT_CHANGED");
+        }
 
         due(id);
         worker.scan();
         assertThat(anchors.rootStatus(owner, id).orElseThrow().state()).isEqualTo(INDETERMINATE);
 
-        includedReceipt(rpc, tx, ROOT, original, "0x1", original.blockHash());
-        head.setResult(quantity(original.block() + depth - 1L));
-        due(id);
-        worker.scan();
-
-        assertConfirmed(owner, id, tx, original);
+        if (recover) {
+            includedReceipt(rpc, tx, ROOT, original, "0x1", original.blockHash());
+            head.setResult(quantity(original.block() + depth - 1L));
+            due(id);
+            worker.scan();
+            assertConfirmed(owner, id, tx, original);
+        } else {
+            assertRetryExhausted(owner, id, tx.hash());
+        }
         verify(rpc).ethSendRawTransaction(any());
     }
 
-    @Test
-    void knownTransactionConfirmsOnItsScheduledReconciliation() throws IOException {
+    @ParameterizedTest(name = "canonical receipt arrives = {0}")
+    @ValueSource(booleans = {true, false})
+    void knownTransactionReconcilesOnItsSchedule(boolean recover) throws IOException {
         int depth = 3;
         var owner = owner();
         UUID id = anchors.requestRoot(owner, ROOT, "known").trackingId();
@@ -284,6 +298,9 @@ class TrustRootAnchorWorkIntegrationTest {
         var client = client(rpc, depth);
         var worker = poller(client);
         reject(rpc, -32000, "Known transaction");
+        if (!recover) {
+            leaveTwoAttempts(id);
+        }
         due(id);
         worker.scan();
 
@@ -292,15 +309,28 @@ class TrustRootAnchorWorkIntegrationTest {
         var tx = new Prepared(client.account(), CONTRACT, BigInteger.valueOf(NONCE), null,
                 uncertain.transactionHash(), depth, null);
         var canonical = new Evidence(10, "0x" + "c".repeat(64));
-        includedReceipt(rpc, tx, ROOT, canonical, "0x1", canonical.blockHash());
-        tip(rpc, canonical.block() + depth - 1L);
-        rootAlreadyAnchored(rpc);
+        if (recover) {
+            includedReceipt(rpc, tx, ROOT, canonical, "0x1", canonical.blockHash());
+            tip(rpc, canonical.block() + depth - 1L);
+            rootAlreadyAnchored(rpc);
+        } else {
+            assertRetryScheduled(id, "BROADCAST_UNCERTAIN");
+            doReturn(reply(new EthGetTransactionReceipt())).when(rpc).ethGetTransactionReceipt(tx.hash());
+            doReturn(reply(new EthTransaction())).when(rpc).ethGetTransactionByHash(tx.hash());
+        }
 
         due(id);
         worker.scan();
 
-        assertConfirmed(owner, id, tx, canonical);
-        verify(rpc).ethSendRawTransaction(any());
+        if (recover) {
+            assertConfirmed(owner, id, tx, canonical);
+            verify(rpc).ethSendRawTransaction(any());
+        } else {
+            assertRetryExhausted(owner, id, tx.hash());
+            var submissions = ArgumentCaptor.forClass(String.class);
+            verify(rpc, times(2)).ethSendRawTransaction(submissions.capture());
+            assertThat(submissions.getAllValues().getFirst()).isEqualTo(submissions.getValue());
+        }
     }
 
     @Test
@@ -338,6 +368,28 @@ class TrustRootAnchorWorkIntegrationTest {
                 SELECT last_failure_code FROM trust_digest_anchor_request
                 WHERE request_id = :id AND root_due_at IS NULL
                 """).param("id", id).query(String.class).optional()).contains(reason);
+    }
+
+    private void leaveTwoAttempts(UUID id) {
+        db.sql("UPDATE trust_digest_anchor_request SET root_attempts = :attempts WHERE request_id = :id")
+                .param("attempts", MAX_FAILURE_ATTEMPTS - 2).param("id", id).update();
+    }
+
+    private void assertRetryScheduled(UUID id, String reason) {
+        assertThat(db.sql("""
+                SELECT last_failure_code FROM trust_digest_anchor_request
+                WHERE request_id = :id AND root_due_at IS NOT NULL
+                """).param("id", id).query(String.class).optional()).contains(reason);
+    }
+
+    private void assertRetryExhausted(TrustSubject owner, UUID id, String hash) {
+        assertTerminal(id, "RETRY_EXHAUSTED");
+        var status = anchors.rootStatus(owner, id).orElseThrow();
+        assertThat(status.trackingId()).isEqualTo(id);
+        assertThat(status.state()).isEqualTo(INDETERMINATE);
+        assertThat(status.transactionHash()).isEqualTo(hash);
+        assertThat(db.sql("SELECT root_attempts FROM trust_digest_anchor_request WHERE request_id = :id")
+                .param("id", id).query(Integer.class).single()).isEqualTo(MAX_FAILURE_ATTEMPTS);
     }
 
     private void assertConfirmed(TrustSubject owner, UUID id, Prepared tx, Evidence canonical) {

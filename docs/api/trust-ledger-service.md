@@ -83,14 +83,16 @@ status includes `chainId`, `blockNumber`, `blockHash`, and the applied `confirma
 | `FAILED` | Definitive rejection, canonical revert, or pre-submission failure after bounded retry. |
 | `INDETERMINATE` | Chain evidence is missing or inconsistent, or the retry budget or confirmation window expired. |
 
-Poll `PENDING` and `SUBMITTED` with backoff within your application's wait limit.
-Confirmation-depth polling has a one-hour window from the first canonical receipt. If your
-wait expires or the state stays `INDETERMINATE`, give the original tracking ID to the operator.
-An indeterminate status can still be reconciling. The operator can tell whether another attempt
-is due or recovery is required. For `FAILED`, stop automated polling and ask the operator to
-check the recorded failure and signer reservation. If you retry the HTTP POST, use the original
-root and idempotency key to recover its tracking ID and current state. A fresh key creates a
-separate request, even for the same root.
+Keep polling the original `Location` with backoff while the state is `PENDING`, `SUBMITTED`,
+or `INDETERMINATE`, up to your application's wait limit. An `INDETERMINATE` request can still
+confirm while the worker reconciles it. If your wait limit expires, give the original tracking
+ID to the operator so they can check whether another attempt is due or recovery is required.
+The worker allows one hour to reach confirmation depth after it first observes a canonical receipt.
+
+For `FAILED`, stop automated polling and ask the operator to check the recorded failure and
+signer reservation. If you retry the HTTP POST, use the original root and idempotency key to
+recover its tracking ID and current state. A fresh key creates a separate request, even for the
+same root.
 
 Keep the Merkle root with the proof. With authorized Besu RPC access, use the configured chain
 and `AnchorRegistry` contract address to call `isAnchored(bytes32)` with that root through

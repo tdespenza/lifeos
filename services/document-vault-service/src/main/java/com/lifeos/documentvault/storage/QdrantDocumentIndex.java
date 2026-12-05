@@ -11,8 +11,9 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Supplier;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -56,7 +57,7 @@ public class QdrantDocumentIndex {
         return properties.isEnabled();
     }
 
-    public void index(VaultDocument document, Supplier<String> sourceText) {
+    public void index(VaultDocument document, Supplier<String> sourceText, LongSupplier currentVersion) {
         if (!isEnabled()) {
             return;
         }
@@ -67,12 +68,18 @@ public class QdrantDocumentIndex {
                 restClient.put()
                         .uri(uriBuilder -> uriBuilder.path("/collections/{collection}/points")
                                 .queryParam("wait", "true")
+                                .queryParam("ordering", "strong")
                                 .build(properties.getCollection()))
                         .contentType(MediaType.APPLICATION_JSON)
                         .headers(this::addApiKey)
                         .body(Map.of("points", points))
                         .retrieve()
                         .toBodilessEntity();
+            }
+            // Read after the upsert so a late writer also removes its own superseded points.
+            long version = currentVersion.getAsLong();
+            if (version > 0) {
+                deleteSupersededPoints(document, version);
             }
             metrics.record("vector_index", "success");
         } catch (RuntimeException exception) {
@@ -81,6 +88,24 @@ public class QdrantDocumentIndex {
             // document unavailable. Retrieval reports dependency degradation separately.
             metrics.record("vector_index", "unavailable");
         }
+    }
+
+    private void deleteSupersededPoints(VaultDocument document, long currentVersion) {
+        ensureCollection();
+        restClient.post()
+                .uri(uriBuilder -> uriBuilder.path("/collections/{collection}/points/delete")
+                        .queryParam("wait", "true")
+                        .queryParam("ordering", "strong")
+                        .build(properties.getCollection()))
+                .contentType(MediaType.APPLICATION_JSON)
+                .headers(this::addApiKey)
+                .body(Map.of("filter", Map.of("must", List.of(
+                        Map.of("key", "document_id", "match", Map.of("value", document.getId())),
+                        Map.of("key", "owner_account_id", "match", Map.of("value", document.getOwnerAccountId())),
+                        Map.of("key", "tenant_id", "match", Map.of("value", document.getTenantId())),
+                        Map.of("key", "document_version", "range", Map.of("lt", currentVersion))))))
+                .retrieve()
+                .toBodilessEntity();
     }
 
     private void ensureCollection() {

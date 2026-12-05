@@ -9,7 +9,6 @@ import com.lifeos.documentvault.authorization.DocumentVaultSubject;
 import com.lifeos.documentvault.domain.VaultDocument;
 import com.lifeos.documentvault.domain.VaultDocumentRepository;
 import com.lifeos.documentvault.storage.DocumentChunks;
-import com.lifeos.documentvault.storage.DocumentObjectStorageException;
 import com.lifeos.documentvault.storage.DocumentSourceText;
 import com.lifeos.grpc.document.v1.DocumentCandidate;
 import com.lifeos.grpc.document.v1.DocumentEvidenceContract;
@@ -57,30 +56,39 @@ public class DocumentEvidenceService {
     public ResolveCandidatesResponse resolve(String bearer, List<DocumentCandidate> ordered, Deadline deadline) {
         checkTime(deadline);
         DocumentVaultSubject subject = identity("authenticate", () -> access.authenticate(bearer));
+        var ids = new HashSet<UUID>();
+        for (var candidate : ordered) {
+            ids.add(UUID.fromString(candidate.getDocumentId()));
+        }
+        var scopedDocuments = new HashMap<UUID, VaultDocument>();
+        for (var document : load(subject, ids, deadline)) {
+            scopedDocuments.put(document.getId(), document);
+        }
+
+        // Only current coordinates determine the order in which each source can use the byte budget.
         Map<UUID, List<DocumentCandidate>> byDocument = new LinkedHashMap<>();
         for (var candidate : ordered) {
-            byDocument.computeIfAbsent(UUID.fromString(candidate.getDocumentId()), ignored -> new ArrayList<>())
-                    .add(candidate);
+            UUID id = UUID.fromString(candidate.getDocumentId());
+            var document = scopedDocuments.get(id);
+            if (document != null && candidate.getIndexedVersion() == document.getVersion()) {
+                byDocument.computeIfAbsent(id, ignored -> new ArrayList<>()).add(candidate);
+            }
         }
         Map<DocumentCandidate, String> excerpts = new HashMap<>();
         var authorizedSources = new HashMap<UUID, VaultDocument>();
         long remainingBytes = MAX_BATCH_SOURCE_BYTES;
-        for (var document : load(subject, byDocument.keySet(), deadline)) {
-            var candidates = byDocument.get(document.getId()).stream()
-                    .filter(candidate -> candidate.getIndexedVersion() == document.getVersion()).toList();
-            if (candidates.isEmpty() || !allowed(subject, document, deadline)) {
+        for (var entry : byDocument.entrySet()) {
+            var document = scopedDocuments.get(entry.getKey());
+            if (document.getContentLength() > remainingBytes || !allowed(subject, document, deadline)) {
                 continue;
             }
             remainingBytes -= document.getContentLength();
-            if (remainingBytes < 0) {
-                throw new DocumentObjectStorageException();
-            }
             String text = sourceText.read(document, checkTime(deadline));
             Map<String, String> reconstructed = new HashMap<>();
             for (var chunk : chunks.partition(document, text)) {
                 reconstructed.put(chunk.id().toString(), chunk.text());
             }
-            for (var candidate : candidates) {
+            for (var candidate : entry.getValue()) {
                 String excerpt = reconstructed.get(candidate.getChunkId());
                 if (excerpt != null) {
                     excerpts.put(candidate, excerpt);
@@ -118,7 +126,7 @@ public class DocumentEvidenceService {
     private List<VaultDocument> load(DocumentVaultSubject subject, Set<UUID> ids, Deadline deadline) {
         checkTime(deadline);
         return ids.isEmpty() ? List.of()
-                : documents.findByIdInAndOwnerAccountIdAndTenantIdOrderById(ids, subject.accountId(), subject.tenantId());
+                : documents.findByIdInAndOwnerAccountIdAndTenantId(ids, subject.accountId(), subject.tenantId());
     }
 
     private boolean allowed(DocumentVaultSubject subject, VaultDocument document, Deadline deadline) {

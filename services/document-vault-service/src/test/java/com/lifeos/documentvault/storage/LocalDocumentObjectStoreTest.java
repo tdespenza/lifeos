@@ -146,6 +146,42 @@ class LocalDocumentObjectStoreTest {
     }
 
     @Test
+    void preservesTheSameBoundedPrefixOnUploadAndReadForALargeValidPdf() throws Exception {
+        byte[] pdf;
+        try (PDDocument document = new PDDocument(); var output = new java.io.ByteArrayOutputStream()) {
+            var font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+            for (int pageNumber = 0; pageNumber < 100; pageNumber++) {
+                var page = new PDPage();
+                document.addPage(page);
+                try (var pageText = new PDPageContentStream(document, page)) {
+                    pageText.beginText();
+                    pageText.setFont(font, 10);
+                    pageText.newLineAtOffset(50, 720);
+                    for (int line = 0; line < 50; line++) {
+                        pageText.showText(pageNumber == 0 && line == 0
+                                ? "The renewal date is June 15, 2027."
+                                : "abcdefghij".repeat(7));
+                        pageText.newLineAtOffset(0, -12);
+                    }
+                    pageText.endText();
+                }
+            }
+            document.save(output);
+            pdf = output.toByteArray();
+        }
+
+        var store = store(Clock.systemUTC());
+        var staged = store.stage(
+                new ByteArrayInputStream(pdf), DocumentContentType.PDF, 1_024 * 1_024, Duration.ofSeconds(5));
+        var stored = store.promote(staged, UUID.randomUUID());
+
+        assertThat(staged.searchableText()).hasSize(DocumentTextExtractor.MAX_TEXT_CHARS)
+                .startsWith("The renewal date is June 15, 2027. abcdefghij");
+        assertThat(store.readSearchableText(stored.objectReference(), staged.contentType(),
+                staged.contentLength(), staged.checksumSha256(), Duration.ofSeconds(5))).isEqualTo(staged.searchableText());
+    }
+
+    @Test
     void extractsTextFromBoundedDocxAndPptxXmlWithoutUnzippingToDisk() throws Exception {
         byte[] docx = officePackage("word/document.xml", "<w:document xmlns:w=\"urn:word\"><w:p><w:t>private DOCX phrase</w:t></w:p></w:document>");
         byte[] pptx = officePackage("ppt/slides/slide1.xml", "<p:sld xmlns:p=\"urn:ppt\"><a:t xmlns:a=\"urn:drawing\">private PPTX phrase</a:t></p:sld>");

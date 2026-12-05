@@ -230,7 +230,8 @@ For broker delivery, set `LIFEOS_KAFKA_BOOTSTRAP_SERVERS` and
 deployment. Keep the relay disabled when Kafka is intentionally absent.
 
 Vault refreshes its optional Qdrant projection after committed uploads and metadata replacements.
-Retry the matching idempotent command to repair a failed refresh. The current metadata version
+The refresh prunes older points for the same scoped document. Retry the matching idempotent command
+to repair a failed write or prune. The current metadata version
 remains authoritative during a projection outage. The opt-in internal `ResolveCandidates` RPC
 revalidates the user through Identity and returns bounded, authorized extracts from the private
 object. The public metadata and search API continues to return metadata and identifiers.

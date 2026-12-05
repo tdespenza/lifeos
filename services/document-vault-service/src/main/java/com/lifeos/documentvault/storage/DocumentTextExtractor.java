@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -95,24 +96,44 @@ final class DocumentTextExtractor {
             PDFTextStripper stripper = new PDFTextStripper();
             stripper.setStartPage(1);
             stripper.setEndPage(pageCount);
-            StringBuilder text = new StringBuilder();
-            stripper.writeText(document, new java.io.Writer() {
-                @Override
-                public void write(char[] chars, int offset, int length) throws IOException {
-                    if (length > 4 * MAX_TEXT_CHARS - text.length()) {
-                        throw new IOException("PDF text exceeds extraction limit");
-                    }
-                    text.append(chars, offset, length);
-                }
-
-                @Override
-                public void flush() {}
-
-                @Override
-                public void close() {}
-            });
-            return sanitize(text.toString());
+            var prefix = new NormalizedPdfPrefix();
+            stripper.writeText(document, prefix);
+            return prefix.text.toString().stripTrailing();
         }
+    }
+
+    /** Keep the normalized prefix even when PDFBox produces more text, including split whitespace runs. */
+    private static final class NormalizedPdfPrefix extends Writer {
+
+        private final StringBuilder text = new StringBuilder();
+        private boolean pendingSpace;
+
+        @Override
+        public void write(char[] chars, int offset, int length) {
+            for (int index = offset; index < offset + length && text.length() < MAX_TEXT_CHARS; index++) {
+                char character = chars[index];
+                if (character <= ' ' || character == 0x7f) {
+                    pendingSpace = !text.isEmpty();
+                    continue;
+                }
+                if (text.isEmpty() && Character.isWhitespace(character)) {
+                    continue;
+                }
+                if (pendingSpace) {
+                    text.append(' ');
+                    pendingSpace = false;
+                }
+                if (text.length() < MAX_TEXT_CHARS) {
+                    text.append(character);
+                }
+            }
+        }
+
+        @Override
+        public void flush() {}
+
+        @Override
+        public void close() {}
     }
 
     /** Returns bounded, non-sensitive image facts without decoding the raster. */

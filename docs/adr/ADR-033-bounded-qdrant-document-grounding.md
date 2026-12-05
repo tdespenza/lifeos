@@ -19,9 +19,12 @@ By default it indexes at most 64 chunks of 1,600 characters per document. Each p
 owner/tenant scope, document/chunk UUIDs, a numeric row version, and a bounded snippet for the
 summary consumer. A matching idempotent upload or metadata retry rereads the current scoped row and
 tries to refresh its projection. Upload reuses the staged text bound to its verified digest.
-Metadata refresh extracts from the stored object. A failed refresh leaves the committed change intact. Old points
-can still take up places in the top-k results until a collection is rebuilt. Durable reconciliation
-and stale-point cleanup remain operational work.
+Metadata refresh extracts from the stored object. After the upsert, Vault reads the current
+scoped row version and removes older points for that document, owner, and tenant. This also
+cleans up a late writer's own points if the row advanced. The write and prune use Qdrant's
+strong ordering and wait for completion. A failed projection leaves the committed change intact
+and can leave stale points until a matching retry completes. Durable reconciliation remains
+operational work. [Qdrant 1.14 point deletion](https://api.qdrant.tech/v-1-14-x/api-reference/points/delete-points).
 
 For grounded questions, AI Assistant checks Profile `DOCUMENTS` consent, then uses the authenticated
 account and its derived personal tenant to filter Qdrant. Only candidate coordinates travel to Vault.
@@ -39,24 +42,26 @@ can race with release. A later revocation cannot recall excerpts already release
 model has no deletion, ACL, or retention fields. Any future lifecycle operation must commit its
 eligibility change at the authority before reporting success, even if physical cleanup lags.
 
-The assistant labels each excerpt with its source document ID and uses a Unicode-normalized term
-check: each returned excerpt contains every substantive query term. It discloses that the excerpts
-may be insufficient for the full question and leaves `evidenceSufficient=false`. The path uses no
-generation provider or confidence score. The deterministic hash embedding can miss relevant
-documents, and terms alone cannot establish that the excerpts resolve a question. Missing evidence
-returns a content-limited `200`. Unavailable vector search, Identity, Vault, or source storage
-returns the same content-free retryable `503`.
+The assistant labels each excerpt with its source document ID. It selects intact passages using
+Unicode-normalized topic terms, a small set of English wording variants, and date cues. This rule
+establishes relevance only. The assistant discloses that the excerpts may be insufficient and
+leaves `evidenceSufficient=false`. The deterministic hash embedding can miss relevant documents.
+Missing evidence returns an insufficient-evidence `200`. Verified passages that cannot fit with
+their attribution and limitation notice produce a budget-specific `422`. Unavailable vector search,
+Identity, Vault, or source storage returns the same content-free retryable `503`.
 
 The bounded batch uses up to 32 candidate coordinates, two scoped batch reads, two policy decisions
 per contributing document at most, and one extraction per eligible document. Vault caps each
 source at 50 MiB, a batch at 64 MiB of source bytes and 16,384 UTF-16 code units of response text,
-and admits at most eight simultaneous evidence batches. The evidence RPC has a five-second
-deadline, with local copy loops checking the remaining budget. An in-process parser may finish
-after cancellation; its storage admission slot stays occupied until it exits, and the response
-deadline still prevents late evidence release. Work is linear in bounded candidate count, scanned
+and admits at most eight simultaneous evidence batches. Vault reads in retrieval rank order and
+skips sources whose byte size exceeds the remaining budget. If an attempted object read fails,
+Vault discards all excerpts from that batch. The evidence RPC has a five-second deadline. Local
+copy loops check the remaining budget. An in-process parser may finish after cancellation. Its
+storage admission slot stays occupied until it exits, and the deadline prevents late release. Work is linear in bounded candidate count, scanned
 bytes and extracted text, excluding the dependency calls and parser internals. Full-object
 checksum verification adds I/O. Text reads retain only the search prefix in memory, and other formats
-are parsed from a verified private staging snapshot. Production storage adapters must implement
+are parsed from a verified private staging snapshot. PDF extraction retains the first 65,536
+normalized characters across up to 100 pages. Production storage adapters must implement
 the same checksum, size, extraction and deadline contract before enabling this path.
 
 Document summaries additionally require active Profile AI personalization consent with the

@@ -36,6 +36,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -278,12 +279,18 @@ public class DocumentVaultManagementService {
             return;
         }
         try {
-            documentRepository.findByIdAndOwnerAccountIdAndTenantId(documentId, subject.accountId(), subject.tenantId())
-                    .ifPresent(document -> qdrantDocumentIndex.index(
-                            document, () -> projectionText.apply(document)));
+            loadProjectionSource(subject, documentId).ifPresent(document -> qdrantDocumentIndex.index(
+                    document,
+                    () -> projectionText.apply(document),
+                    () -> loadProjectionSource(subject, documentId).map(VaultDocument::getVersion)
+                            .orElse(document.getVersion())));
         } catch (RuntimeException exception) {
             metrics.record("vector_index", "unavailable");
         }
+    }
+
+    private Optional<VaultDocument> loadProjectionSource(DocumentVaultSubject subject, UUID documentId) {
+        return documentRepository.findByIdAndOwnerAccountIdAndTenantId(documentId, subject.accountId(), subject.tenantId());
     }
 
     private DocumentView completeUpload(

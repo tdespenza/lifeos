@@ -20,13 +20,9 @@ import com.lifeos.assistant.provider.AssistantProviderTimeoutException;
 import com.lifeos.assistant.safety.AssistantPromptDisposition;
 import com.lifeos.assistant.safety.AssistantPromptSafetyAssessment;
 import com.lifeos.assistant.safety.AssistantPromptSafetyService;
-import java.text.Normalizer;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
-import java.util.Set;
 import java.util.UUID;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
 
@@ -38,11 +34,6 @@ public class GroundedQuestionService {
             "I could not find enough indexed evidence in your documents to answer that safely.";
     private static final String EXCERPT_LIMITATION =
             "Verified excerpts from your documents follow. There may be insufficient evidence to answer the entire question.";
-    private static final Pattern TERM = Pattern.compile("[\\p{L}\\p{M}\\p{N}]+");
-    private static final Set<String> QUERY_FILLER = Set.of(
-            "a", "an", "the", "what", "which", "who", "when", "where", "why", "how", "is", "was", "are", "were",
-            "do", "does", "did", "can", "could", "would", "you", "please", "tell", "me", "my", "about", "of",
-            "in", "to", "for", "and");
 
     private final QdrantVectorStore vectorStore;
     private final AssistantVaultEvidenceClient vault;
@@ -82,21 +73,23 @@ public class GroundedQuestionService {
             throw new GroundedAnswerUnavailableException();
         }
 
-        Set<String> substantiveTerms = terms(query);
-        substantiveTerms.removeAll(QUERY_FILLER);
+        var question = new GroundedExcerptSelection(query);
         var sources = new LinkedHashSet<UUID>();
         var content = new StringBuilder(EXCERPT_LIMITATION);
+        boolean matched = false;
         try {
             var candidates = vectorStore.search(subject.accountId(), query, limit);
             for (var excerpt : vault.resolve(bearer, candidates)) {
-                if (substantiveTerms.isEmpty() || !terms(excerpt.getText()).containsAll(substantiveTerms)) {
-                    continue;
-                }
                 UUID documentId = UUID.fromString(excerpt.getSource().getDocumentId());
-                String labeled = "\n\n[Source " + documentId + "]\n" + excerpt.getText();
-                if (content.length() + labeled.length() <= outputTokens * 4) {
-                    content.append(labeled);
-                    sources.add(documentId);
+                String label = "\n\n[Source " + documentId + "]\n";
+                for (String passage : question.matchingPassages(excerpt.getText())) {
+                    int labeledLength = label.length() + passage.length();
+                    matched = true;
+                    if (content.length() + labeledLength <= outputTokens * 4) {
+                        content.append(label).append(passage);
+                        sources.add(documentId);
+                        break;
+                    }
                 }
             }
         } catch (GroundedAnswerUnavailableException exception) {
@@ -106,6 +99,11 @@ public class GroundedQuestionService {
         }
         List<UUID> sourceIds = List.copyOf(sources);
         if (sourceIds.isEmpty()) {
+            if (matched) {
+                audit(subject, query, safety, List.of(), AssistantAuditOutcome.OUTPUT_LIMIT_REJECTED,
+                        "EXCERPT_BUDGET_TOO_SMALL", 0, started);
+                throw new GroundedAnswerBudgetTooSmallException();
+            }
             audit(subject, query, safety, List.of(), AssistantAuditOutcome.ALLOWED, "INSUFFICIENT_EVIDENCE", 0, started);
             return new GroundedAnswer(INSUFFICIENT, List.of(), false, true, "NONE", "NONE", null);
         }
@@ -113,12 +111,6 @@ public class GroundedQuestionService {
         audit(subject, query, safety, sourceIds, AssistantAuditOutcome.ALLOWED,
                 "VERIFIED_EXCERPTS", answer.length(), started, answer);
         return new GroundedAnswer(answer, sourceIds, false, false, "NONE", "NONE", null);
-    }
-
-    private static Set<String> terms(String text) {
-        String normalized = Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
-        return TERM.matcher(normalized).results().map(result -> result.group())
-                .collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
     public DocumentSummary summarize(AssistantSubject subject, UUID documentId, Integer requestedOutputTokens) {

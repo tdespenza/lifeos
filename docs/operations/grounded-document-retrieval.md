@@ -37,14 +37,17 @@ The timers and spans use fixed names and low-cardinality outcomes. Avoid capturi
 transport credentials in diagnostic logging.
 
 A valid request with no matching current source returns a `200` with insufficient evidence.
-A dependency failure returns a content-free, retryable `503 GROUNDED_ANSWER_UNAVAILABLE`. Compare
+`422 GROUNDED_ANSWER_BUDGET_TOO_SMALL` means a relevant passage and its attribution could not
+fit. Increase `maxOutputTokens` or omit it for the default. Vault may skip healthy lower-ranked
+sources that cannot fit within its 64 MiB read budget. A dependency failure returns a content-free,
+retryable `503 GROUNDED_ANSWER_UNAVAILABLE`. Compare
 the Assistant and Vault timers to locate the failed hop. After an index outage, retry the original
 upload or metadata command with the same idempotency key and payload. Upload retries reuse their
 verified upload bytes. Metadata retries reread the stored object. Both refresh the current row's
-projection and replay the original command response. The index can contain stale
-points which use top-k slots. If they crowd out current versions, rebuild the collection from
-authorized current source rows and switch the configured collection together on both services.
-There is no built-in durable sweep or rebuild command.
+projection, prune superseded points for that document, and replay the original command response.
+A failed write or prune can leave stale points in the search window until retry. If affected
+documents cannot be repaired by replay, rebuild the collection from authorized current source
+rows and switch the configured collection together on both services. Rebuilds use external tooling.
 
 ## Local bounded benchmark
 
@@ -60,5 +63,5 @@ coordinates from a controlled Qdrant response, and verifies the source ID in the
 response. It uses H2, the local object store, in-process gRPC, and controlled Identity/Qdrant
 adapters. There are 10 warmup requests and 30 measured requests. The Gradle JUnit XML captures
 candidate count, source bytes, p50 and p95. A JDK 25 macOS arm64 run on 2026-12-05 measured
-8.47 ms p50 and 13.31 ms p95 across the 30 samples. This measures bounded application work.
+7.80 ms p50 and 11.87 ms p95 across the 30 samples. This measures bounded application work.
 Network, production storage, TLS handshake, and real Qdrant search latency require a deployed fixture.

@@ -2,6 +2,7 @@ package com.lifeos.assistant.retrieval;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.hamcrest.Matchers.contains;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
@@ -45,7 +46,7 @@ class QdrantVectorStoreTest {
                 .andExpect(jsonPath("$.filter.must[0].match.value").value(OWNER.toString()))
                 .andExpect(jsonPath("$.filter.must[1].key").value("tenant_id"))
                 .andExpect(jsonPath("$.filter.must[1].match.value").value(OWNER.toString()))
-                .andExpect(jsonPath("$.with_payload.length()").value(3))
+                .andExpect(jsonPath("$.with_payload").value(contains("document_id", "chunk_id", "document_version")))
                 .andRespond(withSuccess(payload(", \"document_version\":0, \"snippet\":\"untrusted text\""),
                         MediaType.APPLICATION_JSON));
 

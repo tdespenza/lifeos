@@ -55,12 +55,17 @@ import com.lifeos.documentvault.storage.QdrantDocumentIndex;
 import com.lifeos.grpc.document.v1.DocumentCandidate;
 import com.lifeos.grpc.document.v1.DocumentRetrievalServiceGrpc;
 import com.lifeos.grpc.document.v1.ResolveCandidatesRequest;
+import com.lifeos.grpc.document.v1.ResolveCandidatesResponse;
+import com.lifeos.grpc.document.v1.VerifiedDocumentExcerpt;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
+import io.grpc.ServerInterceptors;
+import io.grpc.ServerServiceDefinition;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
+import io.grpc.stub.StreamObserver;
 import io.micrometer.observation.ObservationRegistry;
 import io.micrometer.tracing.Tracer;
 import java.io.ByteArrayInputStream;
@@ -72,6 +77,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
@@ -131,6 +137,7 @@ class GroundedDocumentAnswerIntegrationTest {
             new DocumentVaultSubject(UUID.randomUUID(), UUID.randomUUID(), "PASSWORD", PROOF);
     private final AssistantGenerationService provider = mock(AssistantGenerationService.class);
     private final List<DocumentCandidate> projected = new ArrayList<>();
+    private final StaticListableBeanFactory evidenceStubs = new StaticListableBeanFactory();
 
     private Server server;
     private ManagedChannel channel;
@@ -143,13 +150,9 @@ class GroundedDocumentAnswerIntegrationTest {
     @BeforeEach
     void startIsolatedFlow() throws IOException {
         var grpc = new DocumentEvidenceGrpcService(WORKLOAD_TOKEN, evidence, observations);
-        String address = InProcessServerBuilder.generateName();
-        server = InProcessServerBuilder.forName(address).addService(grpc).intercept(grpc).build().start();
-        channel = InProcessChannelBuilder.forName(address).build();
-        var beanFactory = new StaticListableBeanFactory();
-        beanFactory.addBean("evidenceStub", DocumentRetrievalServiceGrpc.newBlockingStub(channel));
+        startEvidenceServer(ServerInterceptors.intercept(grpc, grpc));
         var client = new AssistantVaultEvidenceClient(
-                beanFactory.getBeanProvider(DocumentRetrievalServiceGrpc.DocumentRetrievalServiceBlockingStub.class),
+                evidenceStubs.getBeanProvider(DocumentRetrievalServiceGrpc.DocumentRetrievalServiceBlockingStub.class),
                 WORKLOAD_TOKEN, observations);
 
         when(vaultAccess.authenticate(BEARER)).thenAnswer(ignored -> {
@@ -191,9 +194,17 @@ class GroundedDocumentAnswerIntegrationTest {
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             VaultDocument document = invocation.getArgument(0);
             Supplier<String> source = invocation.getArgument(1);
-            writer.index(document, source);
+            LongSupplier currentVersion = invocation.getArgument(2);
+            writer.index(document, source, currentVersion);
             return null;
-        }).when(index).index(any(), any());
+        }).when(index).index(any(), any(), any());
+    }
+
+    private void startEvidenceServer(ServerServiceDefinition service) throws IOException {
+        String address = InProcessServerBuilder.generateName();
+        server = InProcessServerBuilder.forName(address).addService(service).build().start();
+        channel = InProcessChannelBuilder.forName(address).build();
+        evidenceStubs.addBean("evidenceStub", DocumentRetrievalServiceGrpc.newBlockingStub(channel));
     }
 
     private static RestClient.Builder controlled(RestClient rest) {
@@ -210,7 +221,7 @@ class GroundedDocumentAnswerIntegrationTest {
         if (!collectionReady) {
             projection.expect(requestTo(collection)).andRespond(withSuccess());
         }
-        projection.expect(requestTo(collection + "/points?wait=true"))
+        projection.expect(requestTo(collection + "/points?wait=true&ordering=strong"))
                 .andExpect(request -> {
                     if (success) {
                         var body = JsonMapper.builder().build().readTree(((MockClientHttpRequest) request).getBodyAsString());
@@ -224,6 +235,20 @@ class GroundedDocumentAnswerIntegrationTest {
                 })
                 .andRespond(success ? withSuccess() : withServerError());
         collectionReady = success;
+    }
+
+    private void expectPruning(String documentId, long currentVersion) {
+        projection.expect(requestTo("https://projection.test/collections/lifeos_documents_v1"
+                        + "/points/delete?wait=true&ordering=strong"))
+                .andExpect(request -> {
+                    var body = JsonMapper.builder().build().readTree(((MockClientHttpRequest) request).getBodyAsString());
+                    var filters = body.path("filter").path("must");
+                    assertThat(filters.get(0).path("match").path("value").asText()).isEqualTo(documentId);
+                    assertThat(filters.get(3).path("range").path("lt").asLong()).isEqualTo(currentVersion);
+                    projected.removeIf(point -> point.getDocumentId().equals(documentId)
+                            && point.getIndexedVersion() < currentVersion);
+                })
+                .andRespond(withSuccess());
     }
 
     private void checkProjection() {
@@ -261,19 +286,28 @@ class GroundedDocumentAnswerIntegrationTest {
                 .andExpect(jsonPath("$.sourceDocumentIds.length()").value(1))
                 .andExpect(jsonPath("$.evidenceSufficient").value(false))
                 .andExpect(jsonPath("$.providerId").value("NONE"))
-                .andExpect(jsonPath("$.content").value(containsString(TEXT)))
+                .andExpect(jsonPath("$.content").value(containsString("[Source " + own.id() + "]\n" + TEXT)))
                 .andExpect(jsonPath("$.content").value(containsString("insufficient evidence")))
                 .andExpect(content().string(not(containsString("fabricated vector text"))))
                 .andExpect(content().string(not(containsString("999 stolen"))));
 
         search(ownChunk);
+        question("How much money did we set aside for Atlas?", 8, 256).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(own.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString(TEXT)));
+
+        search(ownChunk);
         question("What is the Atlas budget for zebras?").andExpect(status().isOk())
                 .andExpect(jsonPath("$.sourceDocumentIds").isEmpty())
+                .andExpect(jsonPath("$.evidenceSufficient").value(false))
+                .andExpect(jsonPath("$.degraded").value(true))
                 .andExpect(jsonPath("$.content").value(containsString("not find enough")));
 
-        objects.delete(documents.findById(own.id()).orElseThrow().getObjectReference());
-        search(ownChunk);
-        expectUnavailable(question(QUESTION));
+        var missing = upload(owner, "Atlas budget from another authorized source.");
+        objects.delete(documents.findById(missing.id()).orElseThrow().getObjectReference());
+        search(ownChunk, projected.getLast());
+        expectUnavailable(question(QUESTION))
+                .andExpect(content().string(not(containsString(own.id().toString()))));
         String scrape = metrics();
         assertMetric(scrape, "lifeos_document_vault_source_storage", "success");
         assertMetric(scrape, "lifeos_document_vault_source_storage", "unavailable");
@@ -295,15 +329,116 @@ class GroundedDocumentAnswerIntegrationTest {
         question(QUESTION).andExpect(status().isOk()).andExpect(jsonPath("$.sourceDocumentIds").isEmpty());
 
         expectProjection(true);
+        expectPruning(document.id().toString(), 1);
         var replay = vault.updateMetadata(owner, document.id(), 0, metadata("Updated"), "metadata-replay-key");
         checkProjection();
         assertThat(replay.document()).isEqualTo(updated.document());
         assertThat(replay.replayed()).isTrue();
-        var current = projected.getLast();
-        assertThat(current.getIndexedVersion()).isEqualTo(1);
-        search(initial, current);
-        question(QUESTION).andExpect(status().isOk()).andExpect(jsonPath("$.content").value(containsString(TEXT)));
+        assertThat(projected).singleElement().satisfies(current ->
+                assertThat(current.getIndexedVersion()).isEqualTo(1));
+        // The old point was first for the same text and would otherwise use the only search slot.
+        search(1, projected.getFirst());
+        question(QUESTION, 1).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString(TEXT)));
         qdrant.verify();
+    }
+
+    @Test
+    void fitsThePublishedRenewalQuestionAndItsSourceLabelInTheDashboardBudget() throws Exception {
+        String fact = "The agreement renews on June 15, 2027.";
+        String padding = "The appendix contains previous correspondence. ";
+        String text = (padding.repeat(23) + fact + " " + padding.repeat(23)).substring(0, 1600);
+        var document = upload(owner, text);
+
+        String query = "What did I write about the renewal date?";
+        search(projected.getFirst());
+        question(query, 8, 256).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString("[Source " + document.id() + "]\n" + fact)))
+                .andExpect(jsonPath("$.content").value(not(containsString("previous correspondence"))))
+                .andExpect(result -> assertThat(JsonMapper.builder().build()
+                        .readTree(result.getResponse().getContentAsString()).path("content").asText().length())
+                        .isLessThanOrEqualTo(256 * 4));
+
+        search(projected.getFirst());
+        question(query, 8, 8).andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.code").value("GROUNDED_ANSWER_BUDGET_TOO_SMALL"))
+                .andExpect(jsonPath("$.message").value(containsString("Increase maxOutputTokens")))
+                .andExpect(content().string(not(containsString(document.id().toString()))));
+    }
+
+    @Test
+    void returnsRankedEvidenceThatFitsTheSourceReadBudget() throws Exception {
+        byte[] healthy = new byte[9 * 1024 * 1024];
+        Arrays.fill(healthy, (byte) ' ');
+        byte[] fact = TEXT.getBytes(StandardCharsets.UTF_8);
+        System.arraycopy(fact, 0, healthy, 0, fact.length);
+        UUID[] expected = new UUID[7];
+        for (int i = 0; i < 8; i++) {
+            var document = upload(owner, healthy);
+            if (i < expected.length) {
+                expected[i] = document.id();
+            }
+        }
+
+        var last = projected.getLast();
+        var candidates = new ArrayList<>(projected);
+        // A version mismatch for the last source must not give it priority over a current source.
+        candidates.addFirst(last.toBuilder().setIndexedVersion(1).build());
+        search(9, candidates.toArray(DocumentCandidate[]::new));
+        question(QUESTION, 9).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds.length()").value(expected.length))
+                .andExpect(result -> {
+                    var sourceIds = JsonMapper.builder().build().readTree(result.getResponse().getContentAsString())
+                            .path("sourceDocumentIds");
+                    assertThat(sourceIds).extracting(node -> UUID.fromString(node.asText())).containsExactly(expected);
+                });
+    }
+
+    @Test
+    void omitsADeletedSourceEvenWhenItsObjectAndVectorStillExist() throws Exception {
+        var document = upload(owner, TEXT);
+        AtomicInteger reads = new AtomicInteger();
+        doAnswer(ignored -> {
+            if (reads.incrementAndGet() == 2) {
+                documents.deleteById(document.id());
+            }
+            return null;
+        }).when(vaultAccess).authorize(eq(owner), eq("document:read"), any());
+
+        search(projected.getFirst());
+        question(QUESTION).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds").isEmpty())
+                .andExpect(content().string(not(containsString(TEXT))))
+                .andExpect(content().string(not(containsString(document.id().toString()))));
+        assertThat(reads).hasValue(2);
+        assertThat(documents.existsById(document.id())).isFalse();
+    }
+
+    @Test
+    void refusesUnrequestedCoordinatesInAnOtherwiseValidEvidenceReply() throws Exception {
+        upload(owner, TEXT);
+        var requested = projected.getFirst();
+        var unrequested = requested.toBuilder().setDocumentId(UUID.randomUUID().toString()).build();
+        channel.shutdownNow();
+        server.shutdownNow();
+        var substituted = new DocumentRetrievalServiceGrpc.DocumentRetrievalServiceImplBase() {
+            @Override
+            public void resolveCandidates(ResolveCandidatesRequest request,
+                    StreamObserver<ResolveCandidatesResponse> reply) {
+                assertThat(request.getCandidatesList()).containsExactly(requested);
+                reply.onNext(ResolveCandidatesResponse.newBuilder()
+                        .addExcerpts(VerifiedDocumentExcerpt.newBuilder().setSource(unrequested).setText(TEXT))
+                        .build());
+                reply.onCompleted();
+            }
+        };
+        startEvidenceServer(substituted.bindService());
+
+        search(requested);
+        expectUnavailable(question(QUESTION))
+                .andExpect(content().string(not(containsString(unrequested.getDocumentId()))));
     }
 
     @Test
@@ -363,7 +498,7 @@ class GroundedDocumentAnswerIntegrationTest {
         assertThat(candidates).hasSize(32);
         long[] times = new long[30];
         for (int i = -10; i < times.length; i++) {
-            search(candidates);
+            search(32, candidates);
             long started = System.nanoTime();
             question(QUESTION, 32).andExpect(status().isOk())
                     .andExpect(jsonPath("$.sourceDocumentIds.length()").value(1));
@@ -378,12 +513,17 @@ class GroundedDocumentAnswerIntegrationTest {
     }
 
     private void search(DocumentCandidate... candidates) {
+        search(8, candidates);
+    }
+
+    private void search(int limit, DocumentCandidate... candidates) {
         String points = Arrays.stream(candidates).map(candidate -> """
                 {"payload":{"document_id":"%s","chunk_id":"%s","document_version":%d,"snippet":"fabricated vector text"}}
                 """.formatted(candidate.getDocumentId(), candidate.getChunkId(), candidate.getIndexedVersion()))
                 .collect(Collectors.joining(","));
         qdrant.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath("$.filter.must[0].match.value").value(owner.accountId().toString()))
                 .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath("$.filter.must[1].match.value").value(owner.tenantId()))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.jsonPath("$.limit").value(limit))
                 .andRespond(withSuccess("{\"result\":[" + points + "]}", MediaType.APPLICATION_JSON));
     }
 
@@ -392,6 +532,14 @@ class GroundedDocumentAnswerIntegrationTest {
     }
 
     private ResultActions question(String query, int limit) throws Exception {
+        return question(query, limit, null);
+    }
+
+    private ResultActions question(String query, int limit, Integer outputTokens) throws Exception {
+        var body = JsonMapper.builder().build().createObjectNode().put("query", query).put("maxSources", limit);
+        if (outputTokens != null) {
+            body.put("maxOutputTokens", outputTokens);
+        }
         var span = tracer.nextSpan().name("grounding.integration.request").start();
         expectedTrace = span.context().traceId();
         try (var scope = tracer.withSpan(span)) {
@@ -399,7 +547,7 @@ class GroundedDocumentAnswerIntegrationTest {
                     .header(HttpHeaders.AUTHORIZATION, BEARER)
                     .header("X-Correlation-ID", correlation.toString())
                     .contentType(MediaType.APPLICATION_JSON)
-                    .content("{\"query\":\"" + query + "\",\"maxSources\":" + limit + "}"));
+                    .content(body.toString()));
             qdrant.verify();
             qdrant.reset();
             return response;
@@ -418,16 +566,20 @@ class GroundedDocumentAnswerIntegrationTest {
                 && line.contains("outcome=\"" + outcome + "\""));
     }
 
-    private void expectUnavailable(ResultActions response) throws Exception {
-        response.andExpect(status().isServiceUnavailable())
+    private ResultActions expectUnavailable(ResultActions response) throws Exception {
+        return response.andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.code").value("GROUNDED_ANSWER_UNAVAILABLE"))
                 .andExpect(jsonPath("$.retryable").value(true))
                 .andExpect(content().string(not(containsString(TEXT))));
     }
 
     private DocumentView upload(DocumentVaultSubject subject, String text) {
+        return upload(subject, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private DocumentView upload(DocumentVaultSubject subject, byte[] contents) {
         expectProjection(true);
-        var result = vault.upload(subject, new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)),
+        var result = vault.upload(subject, new ByteArrayInputStream(contents),
                 "text/plain", metadata("Uploaded"), UUID.randomUUID().toString());
         checkProjection();
         return result.document();

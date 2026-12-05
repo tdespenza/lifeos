@@ -14,6 +14,7 @@ import com.lifeos.assistant.provider.AssistantProviderBusyException;
 import com.lifeos.assistant.provider.AssistantProviderFailureException;
 import com.lifeos.assistant.provider.AssistantProviderNotConfiguredException;
 import com.lifeos.assistant.provider.AssistantProviderTimeoutException;
+import com.lifeos.assistant.retrieval.GroundedAnswerBudgetTooSmallException;
 import com.lifeos.assistant.retrieval.GroundedAnswerUnavailableException;
 import com.lifeos.assistant.retrieval.GroundedDocumentDeniedException;
 import com.lifeos.assistant.recommendation.AssistantRecommendationDeniedException;
@@ -145,6 +146,15 @@ public class AssistantExceptionHandler {
     public ResponseEntity<AssistantDtos.ErrorResponse> providerBusy(
             AssistantProviderBusyException exception, HttpServletRequest request) {
         return unavailable("AI_PROVIDER_UNAVAILABLE", "AI generation is temporarily unavailable", request);
+    }
+
+    @ExceptionHandler(GroundedAnswerBudgetTooSmallException.class)
+    public ResponseEntity<AssistantDtos.ErrorResponse> groundedAnswerBudgetTooSmall(
+            GroundedAnswerBudgetTooSmallException exception, HttpServletRequest request) {
+        return ResponseEntity.unprocessableEntity()
+                .body(error("GROUNDED_ANSWER_BUDGET_TOO_SMALL",
+                        "Increase maxOutputTokens or omit it to use the service default. "
+                                + "If the excerpt still does not fit, ask a narrower question.", false, request));
     }
 
     @ExceptionHandler(GroundedAnswerUnavailableException.class)

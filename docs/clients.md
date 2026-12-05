@@ -23,8 +23,10 @@ remain follow-up work.
 
 ## Local HTTPS gateway
 
-Follow [Getting started](../CONTRIBUTING.md#getting-started) to configure local
-PostgreSQL credentials. From the repository root, start the backing services
+Follow the PostgreSQL credential-file steps in
+[Getting started](../CONTRIBUTING.md#getting-started) to set
+`LIFEOS_POSTGRES_CREDENTIAL_FILE` and the matching `LIFEOS_POSTGRES_PASSWORD`
+before starting Compose. From the repository root, start the backing services
 and create independent development secrets in a private, ignored file:
 
 ```bash
@@ -125,21 +127,24 @@ recovery. The destination views need their corresponding backend services.
 
 If desktop sign-out reports that remote revocation could not be confirmed,
 contact your LifeOS administrator or support contact. Share the approximate
-sign-in and sign-out times and the desktop OS to help identify the session.
+sign-in and sign-out times to help identify the session.
 Keep your password and tokens in your own trusted client.
 
 Support can guide you through the following steps using the documented
 [Identity session API](api/identity-service.md). Sign in to the same LifeOS
 account through a trusted HTTPS API client and use your own access token:
 
-1. Call `GET /api/v1/auth/sessions`, following the cursor if needed. Match the
-   desktop session by device details and timestamps. Leave the entry marked
-   `current` alone. If you cannot identify one session and want to sign out
-   every other device, use `POST /api/v1/auth/sessions/revoke-others`.
+1. Call `GET /api/v1/auth/sessions`. If the response has a `nextCursor`, use
+   it as the URL-encoded `?cursor=` value on the next request. Desktop entries
+   can appear as “Unknown device” with no OS information. Exclude the entry
+   marked `current`. Compare `createdAt` with the desktop sign-in time and
+   use `lastUsedAt` as an additional timing clue. If more than one entry
+   fits, leave them alone unless you want to sign out every other device
+   with `POST /api/v1/auth/sessions/revoke-others`.
 2. For a confirmed match, call `POST /api/v1/auth/sessions/{sessionId}/revoke`
    with that session ID. The API only revokes sessions for the account that
    authenticated. A support agent's own token cannot revoke your session.
-3. List the sessions again and confirm the matched entry reports `revoked: true`
-   or is absent after checking all pages. After bulk revocation, confirm that
+3. List the sessions again and confirm the same `sessionId` reports
+   `revoked: true` or is absent after checking all pages. After bulk revocation, confirm that
    the current session is the only active entry. A standalone HTTP 204 response
    gives no confirmation about a particular session.

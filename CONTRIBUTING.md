@@ -45,12 +45,25 @@ bound to a private Unix-domain socket.
 # bounded-context databases but not separate service roles, so the template makes each service reuse the
 # LIFEOS_POSTGRES_USER and LIFEOS_POSTGRES_PASSWORD bootstrap login.
 cp infrastructure/docker-compose/.env.example infrastructure/docker-compose/.env
-# Edit infrastructure/docker-compose/.env and fill LIFEOS_POSTGRES_USER and
-# LIFEOS_POSTGRES_PASSWORD. Only replace the derived service credentials after you have explicitly
-# provisioned those database roles and grants.
+# Create the PostgreSQL bootstrap credential file from your chosen local password.
+mkdir -p .gradle
+(
+    umask 077
+    printf 'Local PostgreSQL password: ' >&2
+    IFS= read -rs local_pg_password
+    printf '\n' >&2
+    test -n "$local_pg_password" || exit 1
+    printf '%s\n' "$local_pg_password" > .gradle/postgres-local-password
+)
+chmod 600 .gradle/postgres-local-password
+printf 'LIFEOS_POSTGRES_CREDENTIAL_FILE=%s\n' "$PWD/.gradle/postgres-local-password"
+# Set that path and LIFEOS_POSTGRES_USER in infrastructure/docker-compose/.env.
+# Set LIFEOS_POSTGRES_PASSWORD there to the same password for local JDBC clients.
+# Only replace the derived service credentials after you provision their roles and grants.
 
-# start local Postgres + Redis
-docker compose -f infrastructure/docker-compose/docker-compose.yml up -d
+# Start local PostgreSQL and Redis.
+docker compose --env-file infrastructure/docker-compose/.env \
+    -f infrastructure/docker-compose/docker-compose.yml up -d --wait postgres redis
 
 # Make the same bootstrap-derived datasource values available to bootRun in this shell.
 set -a

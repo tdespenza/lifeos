@@ -120,18 +120,20 @@ The assistant searches Qdrant with mandatory authenticated owner and personal te
 Vault revalidates the end user, checks the current document version and read policy, then
 reconstructs each eligible excerpt from private object storage. The assistant returns excerpts
 labeled with the matching `sourceDocumentIds`. The assistant selects passages using normalized
-topic terms, common wording variants, and date cues for date questions, including slash-delimited
-numeric dates. Adjacent sentences can supply a fact together. An ellipsis marks a word-aligned
-excerpt from longer text. An excerpt may
-still be insufficient to answer the full question, so the response sets `evidenceSufficient=false`,
+topic terms, common English wording variants, and explicit date, location, amount, or field values.
+An adjacent sentence can supply a date when it refers to a matching date statement. Vault uses
+surrounding source text to recover sentences that cross indexed chunk boundaries, within the existing
+excerpt limit. An ellipsis marks omitted trailing text after the complete matched value. An excerpt
+may still be insufficient to answer the full question, so the response sets `evidenceSufficient=false`,
 `providerId=NONE`, `modelName=NONE`, and `confidenceScore=null`. The `maxOutputTokens` field
 bounds the excerpt response at four UTF-16 code units per requested token, including source labels
-and the limitation notice. Without a matching passage the service returns `200` with an
-insufficient-evidence message, `degraded=true`, and an empty source list. If relevant evidence
-exists and no labeled passage fits with enough context, the service returns
+and the limitation notice. If no passage supports the requested fact, the service returns `200`
+with an insufficient-evidence message, `degraded=true`, and an empty source list. If evidence supports
+the fact but no labeled passage fits, the service returns
 `422 GROUNDED_ANSWER_BUDGET_TOO_SMALL`. Increase `maxOutputTokens` or omit it for the service
 default. The web dashboard shows this guidance and offers a retry using the service default.
-A narrower question can help when the default budget is also too small.
+The dashboard discards completions from signed-out sessions. A narrower question can help when
+the default budget is also too small.
 
 Unavailable Qdrant, Vault, downstream Identity or source storage produces a content-free,
 retryable `503 GROUNDED_ANSWER_UNAVAILABLE`. Grounded questions and document summaries require

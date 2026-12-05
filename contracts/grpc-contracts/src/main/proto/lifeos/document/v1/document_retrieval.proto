@@ -56,5 +56,6 @@ message ResolveCandidatesResponse {
 
 message VerifiedDocumentExcerpt {
   DocumentCandidate source = 1;
+  // Verified source text can include neighboring text to preserve sentence boundaries.
   string text = 2;
 }

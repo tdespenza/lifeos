@@ -2,14 +2,12 @@ package com.lifeos.assistant.retrieval;
 
 import java.text.BreakIterator;
 import java.text.Normalizer;
-import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-/** Selects passages from bounded, verified text. Term matches establish relevance only. */
+/** Finds a requested fact in verified text before deciding whether its quotation fits. */
 final class GroundedExcerptSelection {
 
     private static final Pattern WORD = Pattern.compile("[\\p{L}\\p{M}\\p{N}]+");
@@ -17,99 +15,127 @@ final class GroundedExcerptSelection {
             "\\b(?:did i (?:write|note|say)|do my documents say|can i (?:find|locate)|how (?:much(?: money)?|many)|what amount)\\b");
     private static final Pattern BUDGET_PHRASE = Pattern.compile(
             "\\b(?:set aside|spending (?:plan|limit)|cost estimate)\\b");
-    private static final Pattern DATE = Pattern.compile(
-            "\\b(?:(?:january|february|march|april|may|june|july|august|september|october|november|december)"
-                    + "\\s+\\d{1,2}(?:st|nd|rd|th)?|\\d{4}-\\d{2}-\\d{2}"
-                    + "|\\d{1,2}/\\d{1,2}/\\d{4})\\b");
     private static final Set<String> FILLER = Set.of(
             "a", "an", "the", "what", "which", "who", "where", "why", "how", "is", "was", "are", "were",
             "do", "does", "did", "can", "could", "would", "will", "be", "been", "has", "have", "had",
             "you", "please", "tell", "me", "my", "i", "we", "our", "it", "its", "s", "about", "of", "in", "on", "to",
             "for", "and");
+    private static final String DATE_VALUE =
+            "(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
+                    + "|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?\\h+\\d{1,2}"
+                    + "(?:st|nd|rd|th)?(?:(?:,\\h*|\\h+)\\d{4})?+|\\d{4}-\\d{2}-\\d{2}"
+                    + "|\\d{1,2}/\\d{1,2}/\\d{4})(?![\\p{L}\\p{N}/-])";
+    private static final String NUMBER = "\\d+(?:,\\d{3})*(?:\\.\\d+)?";
+    private static final String QUANTITY = "(?:[$€£]\\h*" + NUMBER + "|" + NUMBER
+            + "\\h+(?:US dollars?|credits?|dollars?|euros?|pounds?|yen|cents?|USD|EUR|GBP|JPY|"
+            + "hours?|days?|weeks?|months?|years?|people|items?|units?))(?![\\p{L}\\p{N}]|[.,]\\d)";
+    private static final String FIELD = ":\\s*";
+    private static final String SUBJECT = "^[^:,.!?;]+?";
+    private static final Pattern DATE_ANCHOR = pattern(
+            "(?:\\bis\\s+(?:set|confirmed|scheduled|recorded|documented|fixed)(?:[.!])?$)");
+    private static final Pattern DATE_CONTINUATION = pattern("^(?:it|the date)\\s+is\\s+" + DATE_VALUE);
+    private static final Pattern CLAUSE_JOIN = pattern("\\b(?:and|but|or|while|although)\\b");
+    private static final Pattern QUALIFIER = pattern(
+            "\\b(?:not|never|unconfirmed|unknown|tentative|proposed|estimated|subject to change|"
+                    + "if|unless|instead|rather than|to be confirmed)\\b");
 
-    private static final int MIN_CLIPPED_CONTEXT = 120;
+    private enum Fact {
+        DATE(FIELD + "|\\s+(?:is(?: (?:due|set|scheduled) (?:for|on))?|falls on"
+                + "|(?:will renew|renews|renewed) on)\\s+", DATE_VALUE),
+        LOCATION("\\s+(?:(?:is|are|was|were)(?: (?:located|stored|kept))?|can be found)"
+                + "\\s+(?:in|at|on|inside|under|beside|near)\\s+", "[^.!?;]+"),
+        AMOUNT(FIELD + "|\\s+(?:(?:is|was)(?: set at)?|totals|amounts to)\\s+", QUANTITY),
+        FIELD_VALUE(FIELD, "[^.!?;]+");
+
+        private final Pattern assertion;
+
+        Fact(String relation, String value) {
+            assertion = pattern(SUBJECT + "(?:" + relation + ")(?<value>" + value + ")");
+        }
+    }
 
     private final Set<String> topics;
-    private final boolean requiresDate;
+    private final Fact fact;
 
     GroundedExcerptSelection(String question) {
-        topics = terms(QUESTION_FRAMING.matcher(normalize(question)).replaceAll(" "));
+        String normalized = normalize(question);
+        Set<String> questionTerms = terms(normalized);
+        topics = terms(QUESTION_FRAMING.matcher(normalized).replaceAll(" "));
         topics.removeAll(FILLER);
-        requiresDate = topics.remove("date");
+        boolean date = topics.remove("date");
+        if (questionTerms.contains("where")) {
+            fact = Fact.LOCATION;
+        } else if (date) {
+            fact = Fact.DATE;
+        } else if (topics.contains("budget") || normalized.startsWith("how much ")
+                || normalized.startsWith("how many ")) {
+            fact = Fact.AMOUNT;
+        } else {
+            fact = Fact.FIELD_VALUE;
+        }
     }
 
     Selection select(String text, int maxCharacters) {
-        List<String> matches = matchingPassages(text);
-        for (String passage : matches) {
-            if (passage.length() <= maxCharacters) {
-                return new Selection(passage, true);
-            }
-        }
-        if (maxCharacters >= MIN_CLIPPED_CONTEXT) {
-            for (String passage : matches) {
-                String clipped = clip(passage, maxCharacters);
-                if (clipped != null) {
-                    return new Selection(clipped, true);
-                }
-            }
-        }
-        return new Selection(null, !matches.isEmpty());
-    }
-
-    private List<String> matchingPassages(String text) {
         if (topics.isEmpty()) {
-            return List.of();
+            return new Selection(null, false);
         }
-        var matches = new ArrayList<String>();
         var sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
         sentences.setText(text);
-        int previousStart = -1;
-        boolean previousMatched = false;
+        int anchorStart = -1;
+        boolean supported = false;
         int start = sentences.first();
         for (int end = sentences.next(); end != BreakIterator.DONE; end = sentences.next()) {
-            String passage = text.substring(start, end).strip();
-            boolean matched = matches(passage);
-            if (matched) {
-                matches.add(passage);
-            } else if (previousStart >= 0 && !previousMatched) {
-                String adjacent = text.substring(previousStart, end).strip();
-                if (matches(adjacent)) {
-                    matches.add(adjacent);
-                }
-            }
-            previousStart = start;
-            previousMatched = matched;
+            String leadingTrimmed = text.substring(start, end).stripLeading();
+            int sentenceStart = end - leadingTrimmed.length();
+            String sentence = leadingTrimmed.stripTrailing();
             start = end;
-        }
-        return matches;
-    }
-
-    private String clip(String passage, int maxCharacters) {
-        var words = BreakIterator.getWordInstance(Locale.ROOT);
-        words.setText(passage);
-        int width = maxCharacters - 2; // Leave room for an ellipsis on each clipped edge.
-        for (int start = words.first(); start != BreakIterator.DONE && start < passage.length();
-                start = words.following(start + Math.min(width / 2, passage.length() - start))) {
-            int end = Math.min(start + width, passage.length());
-            if (!words.isBoundary(end)) {
-                end = words.preceding(end);
-            }
-            if (end > start) {
-                String fragment = passage.substring(start, end).strip();
-                if (matches(fragment)) {
-                    return (start > 0 ? "…" : "") + fragment + (end < passage.length() ? "…" : "");
+            String passage = sentence;
+            int factEnd = supportingEnd(sentence);
+            if (factEnd < 0 && anchorStart >= 0 && !QUALIFIER.matcher(sentence).find()) {
+                var continuation = DATE_CONTINUATION.matcher(sentence);
+                if (continuation.find()) {
+                    passage = text.substring(anchorStart, sentenceStart + sentence.length());
+                    factEnd = sentenceStart - anchorStart + continuation.end();
                 }
             }
+            if (factEnd >= 0) {
+                supported = true;
+                if (passage.length() <= maxCharacters) {
+                    return new Selection(passage, true);
+                }
+                // The same match determines the shortest quotation. It includes the complete value.
+                String required = passage.substring(0, factEnd).stripTrailing() + "…";
+                if (required.length() <= maxCharacters) {
+                    return new Selection(required, true);
+                }
+            }
+            anchorStart = fact == Fact.DATE && factEnd < 0 && DATE_ANCHOR.matcher(sentence).find()
+                    && isTopicClause(sentence) && !QUALIFIER.matcher(sentence).find() ? sentenceStart : -1;
         }
-        return null;
+        return new Selection(null, supported);
     }
 
-    private boolean matches(String passage) {
-        String normalized = normalize(passage);
-        return (!requiresDate || DATE.matcher(normalized).find()) && terms(normalized).containsAll(topics);
+    private int supportingEnd(String sentence) {
+        if (QUALIFIER.matcher(sentence).find()) {
+            return -1;
+        }
+        var assertion = fact.assertion.matcher(sentence);
+        if (!assertion.find()) {
+            return -1;
+        }
+        // Renewal verbs can supply the topic themselves, as in "The agreement renews on …".
+        return isTopicClause(sentence.substring(0, assertion.start("value"))) ? assertion.end("value") : -1;
     }
 
-    record Selection(String passage, boolean relevant) {}
+    private boolean isTopicClause(String anchor) {
+        return !CLAUSE_JOIN.matcher(anchor).find() && terms(normalize(anchor)).containsAll(topics);
+    }
+
+    record Selection(String passage, boolean supported) {}
+
+    private static Pattern pattern(String regex) {
+        return Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    }
 
     private static String normalize(String text) {
         return Normalizer.normalize(text, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);

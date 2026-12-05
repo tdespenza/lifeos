@@ -76,14 +76,14 @@ public class GroundedQuestionService {
         var question = new GroundedExcerptSelection(query);
         var sources = new LinkedHashSet<UUID>();
         var content = new StringBuilder(EXCERPT_LIMITATION);
-        boolean matched = false;
+        boolean supported = false;
         try {
             var candidates = vectorStore.search(subject.accountId(), query, limit);
             for (var excerpt : vault.resolve(bearer, candidates)) {
                 UUID documentId = UUID.fromString(excerpt.getSource().getDocumentId());
                 String label = "\n\n[Source " + documentId + "]\n";
                 var selection = question.select(excerpt.getText(), outputTokens * 4 - content.length() - label.length());
-                matched |= selection.relevant();
+                supported |= selection.supported();
                 if (selection.passage() != null) {
                     content.append(label).append(selection.passage());
                     sources.add(documentId);
@@ -96,7 +96,7 @@ public class GroundedQuestionService {
         }
         List<UUID> sourceIds = List.copyOf(sources);
         if (sourceIds.isEmpty()) {
-            if (matched) {
+            if (supported) {
                 audit(subject, query, safety, List.of(), AssistantAuditOutcome.OUTPUT_LIMIT_REJECTED,
                         "EXCERPT_BUDGET_TOO_SMALL", 0, started);
                 throw new GroundedAnswerBudgetTooSmallException();

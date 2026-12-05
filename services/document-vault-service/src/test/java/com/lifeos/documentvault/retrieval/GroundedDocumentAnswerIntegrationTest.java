@@ -374,17 +374,18 @@ class GroundedDocumentAnswerIntegrationTest {
 
     @ParameterizedTest
     @MethodSource("ordinaryDocumentQuestions")
-    void returnsABoundedCitedPassageForOrdinaryQuestions(String query, String text, String expected) throws Exception {
+    void returnsABoundedCitedPassageForOrdinaryQuestions(
+            String query, String text, String expected, int outputTokens) throws Exception {
         var document = upload(owner, text);
         search(projected.getFirst());
 
-        question(query, 8, 256).andExpect(status().isOk())
+        question(query, 8, outputTokens).andExpect(status().isOk())
                 .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
                 .andExpect(jsonPath("$.content").value(containsString("[Source " + document.id() + "]\n" + expected)))
                 .andExpect(jsonPath("$.evidenceSufficient").value(false))
                 .andExpect(result -> assertThat(JsonMapper.builder().build().readTree(
                         result.getResponse().getContentAsString()).path("content").asText().length())
-                        .isLessThanOrEqualTo(256 * 4));
+                        .isLessThanOrEqualTo(outputTokens * 4));
     }
 
     private static Stream<Arguments> ordinaryDocumentQuestions() {
@@ -392,12 +393,84 @@ class GroundedDocumentAnswerIntegrationTest {
         String unpunctuated = ("The renewal date is June 15 2027 " + "archived correspondence ".repeat(80))
                 .substring(0, 1600);
         return Stream.of(
-                Arguments.of(dateQuestion, "Renewal date: 06/15/2027", "Renewal date: 06/15/2027"),
+                Arguments.of(dateQuestion, "Renewal date: 06/15/2027", "Renewal date: 06/15/2027", 256),
                 Arguments.of(dateQuestion, "The renewal date is set. It is June 15, 2027.",
-                        "The renewal date is set. It is June 15, 2027."),
-                Arguments.of("Where is the signed contract?", "The signed contract is in the filing cabinet.",
-                        "The signed contract is in the filing cabinet."),
-                Arguments.of(dateQuestion, unpunctuated, "The renewal date is June 15 2027"));
+                        "The renewal date is set. It is June 15, 2027.", 256),
+                Arguments.of("When is the Atlas renewal?", "The Atlas renewal is scheduled. The date is Jun 15, 2027.",
+                        "The Atlas renewal is scheduled. The date is Jun 15, 2027.", 256),
+                Arguments.of(dateQuestion, "Renewal date: Jun 15, 2027.", "Renewal date: Jun 15, 2027.", 256),
+                Arguments.of("Where is the signed contract?", "The signed contract needs review. "
+                        + "The signed contract is in the filing cabinet.", "The signed contract is in the filing cabinet.",
+                        256),
+                Arguments.of(dateQuestion, unpunctuated, "The renewal date is June 15 2027…", 256),
+                Arguments.of(dateQuestion, unpunctuated, "The renewal date is June 15 2027…", 64));
+    }
+
+    @ParameterizedTest
+    @MethodSource("topicMentions")
+    void topicMentionsAreInsufficientEvenWithATinyBudget(String query, String text) throws Exception {
+        upload(owner, text);
+        search(projected.getFirst());
+        question(query, 8, 8).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds").isEmpty())
+                .andExpect(jsonPath("$.evidenceSufficient").value(false))
+                .andExpect(jsonPath("$.degraded").value(true));
+    }
+
+    private static Stream<Arguments> topicMentions() {
+        return Stream.of(
+                Arguments.of("When is the renewal date?",
+                        "The renewal date is still unknown. The next payment is due June 15, 2027."),
+                Arguments.of("When is the renewal date?",
+                        "The renewal date is set and the next payment is June 15, 2027."),
+                Arguments.of("Where is the signed contract?", "The signed contract needs review."),
+                Arguments.of(QUESTION, "The Atlas budget is pending. Another project has 500 credits."));
+    }
+
+    @Test
+    void retrievesTheCompleteBudgetAmountWhenTheIndexedChunkSplitsADigit() throws Exception {
+        String fact = "The Atlas budget is 500 credits.";
+        String split = "The Atlas budget is 5";
+        String prefix = "X".repeat(1600 - split.length() - 2) + ". ";
+        assertThat(prefix + split).hasSize(1600);
+        var document = upload(owner, prefix + fact);
+        assertThat(projected).hasSize(2);
+        search(1, projected.getFirst());
+
+        question(QUESTION, 1, 64).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString("[Source " + document.id() + "]\n" + fact)));
+    }
+
+    @Test
+    void keepsCompleteEvidenceWhenTheBoundarySentenceExceedsTheExcerptLimit() throws Exception {
+        var document = upload(owner, TEXT + " The Atlas budget is " + "9".repeat(5_000) + " credits.");
+        search(1, projected.getFirst());
+
+        question(QUESTION, 1, 256).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString("[Source " + document.id() + "]\n" + TEXT)))
+                .andExpect(jsonPath("$.content").value(not(containsString("999"))));
+    }
+
+    @Test
+    void sharesOneOutputBudgetAcrossEligiblePassagesAndTheirLabels() throws Exception {
+        var first = upload(owner, TEXT);
+        var second = upload(owner, "Project Atlas budget is 500 credits according to the approved ledger.");
+        int tokens = 64;
+
+        search(projected.getLast());
+        question(QUESTION, 8, tokens).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(second.id().toString()));
+
+        search(projected.getFirst(), projected.getLast());
+        question(QUESTION, 8, tokens).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds.length()").value(1))
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(first.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString("[Source " + first.id() + "]\n" + TEXT)))
+                .andExpect(result -> assertThat(JsonMapper.builder().build().readTree(
+                        result.getResponse().getContentAsString()).path("content").asText().length())
+                        .isLessThanOrEqualTo(tokens * 4));
     }
 
     @Test
@@ -524,7 +597,7 @@ class GroundedDocumentAnswerIntegrationTest {
     void boundedBatchBenchmark() throws Exception {
         // All 32 candidates refer to one object. Distinct source UUIDs are unnecessary to verify
         // per-object deduplication and the aggregate response bound.
-        String content = "atlas budget ".repeat(5_000);
+        String content = (TEXT + " ").repeat(1_756);
         upload(owner, content);
         var candidates = projected.stream().limit(32).toArray(DocumentCandidate[]::new);
         assertThat(candidates).hasSize(32);

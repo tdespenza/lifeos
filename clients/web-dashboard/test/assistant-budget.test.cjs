@@ -5,16 +5,15 @@ const { test } = require('node:test');
 const { runInNewContext } = require('node:vm');
 const ts = require('typescript');
 
-test('shows the budget guidance and retries the same question using the service default', async () => {
-  const guidance = 'Increase maxOutputTokens or omit it to use the service default.';
-  const requests = [];
-  const replies = [
-    Response.json({ code: 'GROUNDED_ANSWER_BUDGET_TOO_SMALL', message: guidance }, { status: 422 }),
-    Response.json({ content: 'Verified passage [Source document-id]' }),
-  ];
-  const { outputText } = ts.transpileModule(readFileSync(join(__dirname, '../src/main.ts'), 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, experimentalDecorators: true },
-  });
+const guidance = 'Increase maxOutputTokens or omit it to use the service default.';
+const budgetError = () =>
+  Response.json({ code: 'GROUNDED_ANSWER_BUDGET_TOO_SMALL', message: guidance }, { status: 422 });
+
+const { outputText } = ts.transpileModule(readFileSync(join(__dirname, '../src/main.ts'), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, experimentalDecorators: true },
+});
+
+function createDashboard(ask) {
   const exports = {};
   const angular = {
     '@angular/core': { Component: () => (component) => component },
@@ -28,13 +27,37 @@ test('shows the budget guidance and retries the same question using the service 
     AbortController,
     window: { setTimeout, clearTimeout },
     fetch: async (path, request) => {
+      const body = JSON.parse(request.body);
+      if (path === '/api/v1/auth/login') return Response.json({ accessToken: body.email });
       assert.equal(path, '/api/v1/assistant/grounded-questions');
-      requests.push(JSON.parse(request.body));
-      return replies.shift();
+      return ask(request.headers.Authorization, body);
     },
   });
 
   const dashboard = new exports.DashboardComponent();
+  dashboard.loadDashboard = () => {};
+  return dashboard;
+}
+
+async function signIn(dashboard, account) {
+  dashboard.email = account;
+  await dashboard.submitAuth();
+  assert.equal(dashboard.authenticated, true);
+}
+
+test('shows the budget guidance and retries the same question using the service default', async () => {
+  const requests = [];
+  const replies = [
+    budgetError(),
+    Response.json({ content: 'Verified passage [Source document-id]' }),
+  ];
+  const dashboard = createDashboard((credential, body) => {
+    assert.equal(credential, 'Bearer first@example.test');
+    requests.push(body);
+    return replies.shift();
+  });
+  await signIn(dashboard, 'first@example.test');
+
   dashboard.assistantQuestion = ' Where is the signed contract? ';
   await dashboard.askAssistant();
 
@@ -52,3 +75,44 @@ test('shows the budget guidance and retries the same question using the service 
   assert.equal(dashboard.actionMessage, 'Verified passage [Source document-id]');
   assert.equal(dashboard.canRetryAssistantWithDefaultBudget, false);
 });
+
+for (const previousReply of [
+  { name: 'a private answer', response: () => Response.json({ content: 'A excerpt [Source A-document]' }) },
+  { name: 'a budget error', response: budgetError },
+]) {
+  test(`discards ${previousReply.name} from a retry started before switching accounts`, async () => {
+    const retryA = Promise.withResolvers();
+    const requestB = Promise.withResolvers();
+    const dashboard = createDashboard((credential, body) => {
+      if (credential === 'Bearer a@example.test') {
+        return body.maxOutputTokens === 256 ? budgetError() : retryA.promise;
+      }
+      assert.equal(credential, 'Bearer b@example.test');
+      return requestB.promise;
+    });
+
+    await signIn(dashboard, 'a@example.test');
+    dashboard.assistantQuestion = 'Where is the signed contract?';
+    await dashboard.askAssistant();
+    assert.equal(dashboard.canRetryAssistantWithDefaultBudget, true);
+    const previous = dashboard.askAssistant(true);
+    assert.equal(dashboard.actionBusy, true);
+
+    dashboard.signOut();
+    await signIn(dashboard, 'b@example.test');
+    assert.equal(dashboard.actionBusy, false);
+    dashboard.assistantQuestion = 'When is the renewal?';
+    const current = dashboard.askAssistant();
+
+    retryA.resolve(previousReply.response());
+    await previous;
+    assert.equal(dashboard.actionBusy, true);
+    assert.equal(dashboard.actionMessage, undefined);
+    assert.equal(dashboard.canRetryAssistantWithDefaultBudget, false);
+
+    requestB.resolve(Response.json({ content: 'B excerpt [Source B-document]' }));
+    await current;
+    assert.equal(dashboard.actionBusy, false);
+    assert.equal(dashboard.actionMessage, 'B excerpt [Source B-document]');
+  });
+}

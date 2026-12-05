@@ -2,9 +2,13 @@ package com.lifeos.documentvault.storage;
 
 import com.lifeos.documentvault.config.QdrantDocumentProperties;
 import com.lifeos.documentvault.domain.VaultDocument;
+import com.lifeos.grpc.document.v1.DocumentEvidenceContract;
 import java.nio.charset.StandardCharsets;
+import java.text.BreakIterator;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.stereotype.Component;
 
@@ -19,20 +23,65 @@ public class DocumentChunks {
     }
 
     public List<Chunk> partition(VaultDocument document, String text) {
+        return coordinates(document, text).stream()
+                .map(range -> new Chunk(range.id(), text.substring(range.start(), range.end()).strip()))
+                .toList();
+    }
+
+    /** Verify complete sentences from the stored text while retaining the indexed coordinates. */
+    public List<Chunk> evidence(VaultDocument document, String text, Set<UUID> requested) {
+        var sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
+        sentences.setText(text);
+        var result = new ArrayList<Chunk>();
+        // Indexed ranges are ordered, so both edges share one forward sentence scan.
+        int boundary = sentences.first();
+        int previous = boundary;
+        for (var range : coordinates(document, text)) {
+            if (!requested.contains(range.id())) {
+                continue;
+            }
+            while (boundary < range.start()) {
+                previous = boundary;
+                boundary = sentences.next();
+            }
+            int innerStart = boundary;
+            int start = boundary == range.start() ? boundary : previous;
+            while (boundary < range.end()) {
+                previous = boundary;
+                boundary = sentences.next();
+            }
+            int end = boundary;
+            if (end - start > DocumentEvidenceContract.MAX_CHUNK_CHARACTERS) {
+                start = innerStart;
+                end = boundary == range.end() ? boundary : previous;
+            }
+            if (start < end) {
+                String excerpt = text.substring(start, end).strip();
+                if (!excerpt.isEmpty()) {
+                    result.add(new Chunk(range.id(), excerpt));
+                }
+            }
+        }
+        return List.copyOf(result);
+    }
+
+    private List<ChunkRange> coordinates(VaultDocument document, String text) {
         int size = properties.getMaxChunkCharacters();
-        List<Chunk> chunks = new ArrayList<>();
+        var ranges = new ArrayList<ChunkRange>();
         for (int offset = 0, number = 0;
                 offset < text.length() && number < properties.getMaxChunksPerDocument();
                 offset += size, number++) {
-            String excerpt = text.substring(offset, Math.min(text.length(), offset + size)).strip();
-            if (!excerpt.isBlank()) {
+            int end = Math.min(text.length(), offset + size);
+            if (!text.substring(offset, end).isBlank()) {
                 UUID id = UUID.nameUUIDFromBytes((document.getId() + ":" + document.getVersion() + ":" + number)
                         .getBytes(StandardCharsets.UTF_8));
-                chunks.add(new Chunk(id, excerpt));
+                ranges.add(new ChunkRange(id, offset, end));
             }
         }
-        return List.copyOf(chunks);
+        return ranges;
     }
+
+    private record ChunkRange(UUID id, int start, int end) {}
 
     public record Chunk(UUID id, String text) {
         @Override

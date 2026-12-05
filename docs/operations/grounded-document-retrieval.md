@@ -58,10 +58,11 @@ LIFEOS_GROUNDING_BENCHMARK=1 ./gradlew --rerun-tasks :services:document-vault-se
   --tests '*GroundedDocumentAnswerIntegrationTest.boundedBatchBenchmark'
 ```
 
-The fixture projects one 65,000-byte text object through the Vault upload path, returns 32 chunk
-coordinates from a controlled Qdrant response, and verifies the source ID in the assistant HTTP
-response. It uses H2, the local object store, in-process gRPC, and controlled Identity/Qdrant
-adapters. There are 10 warmup requests and 30 measured requests. The Gradle JUnit XML captures
+The fixture projects one 64,972-byte text object containing repeated budget statements through
+the Vault upload path, returns 32 chunk coordinates from a controlled Qdrant response, and verifies
+the source ID in the assistant HTTP response. It uses H2, the local object store, in-process gRPC,
+and controlled Identity/Qdrant adapters. There are 10 warmup requests and 30 measured requests.
+The Gradle JUnit XML captures
 candidate count, source bytes, p50 and p95. A JDK 25 macOS arm64 run on 2026-12-05 measured
-6.67 ms p50 and 9.36 ms p95 across the 30 samples. This measures bounded application work.
+8.21 ms p50 and 10.64 ms p95 across the 30 samples. This measures bounded application work.
 Network, production storage, TLS handshake, and real Qdrant search latency require a deployed fixture.

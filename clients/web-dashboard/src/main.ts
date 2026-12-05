@@ -326,7 +326,6 @@ export class DashboardComponent {
   trends: Record<string, Trend> = {};
   error?: string;
   freshness = 'Waiting for source data';
-  authenticated = false;
   authMode: 'login' | 'register' | 'recovery' = 'login';
   authBusy = false;
   authError?: string;
@@ -356,10 +355,14 @@ export class DashboardComponent {
   sessionId = '';
   artifactVersion = 0;
   actionItem = '';
-  private accessToken?: string;
+  private session?: { readonly accessToken: string };
   private workspaceRequestVersion = 0;
 
   constructor() {}
+
+  get authenticated(): boolean {
+    return this.session !== undefined;
+  }
 
   get canRetryAssistantWithDefaultBudget(): boolean {
     return this.assistantBudgetRetryQuery === this.assistantQuestion.trim();
@@ -435,8 +438,7 @@ export class DashboardComponent {
       if (!response.ok) throw new Error('authentication failed');
       const result = await response.json() as { accessToken?: string };
       if (!result.accessToken) throw new Error('authentication response incomplete');
-      this.accessToken = result.accessToken;
-      this.authenticated = true;
+      this.session = { accessToken: result.accessToken };
       this.password = '';
       this.recoveryCode = '';
       this.freshness = 'Waiting for source data';
@@ -489,8 +491,7 @@ export class DashboardComponent {
       if (!assertionResponse.ok) throw new Error('passkey assertion rejected');
       const result = await assertionResponse.json() as { accessToken?: string };
       if (!result.accessToken) throw new Error('passkey response incomplete');
-      this.accessToken = result.accessToken;
-      this.authenticated = true;
+      this.session = { accessToken: result.accessToken };
       this.freshness = 'Waiting for source data';
       this.loadDashboard();
     } catch {
@@ -502,8 +503,7 @@ export class DashboardComponent {
 
   signOut(): void {
     this.workspaceRequestVersion++;
-    this.accessToken = undefined;
-    this.authenticated = false;
+    this.session = undefined;
     this.dashboard = undefined;
     this.trends = {};
     this.freshness = 'Waiting for source data';
@@ -514,6 +514,7 @@ export class DashboardComponent {
     this.workspaceData = undefined;
     this.workspaceError = undefined;
     this.workspaceLoading = false;
+    this.actionBusy = false;
     this.actionMessage = undefined;
     this.taskTitle = '';
     this.eventTitle = '';
@@ -660,8 +661,9 @@ export class DashboardComponent {
   }
 
   async askAssistant(useServiceBudget = false): Promise<void> {
+    const session = this.session;
     const query = this.assistantQuestion.trim();
-    if (!query || this.actionBusy) return;
+    if (!session || !query || this.actionBusy) return;
     this.actionBusy = true;
     this.actionMessage = undefined;
     this.assistantBudgetRetryQuery = undefined;
@@ -671,11 +673,13 @@ export class DashboardComponent {
         maxSources: 4,
         ...(useServiceBudget ? {} : { maxOutputTokens: 256 }),
       });
+      if (this.session !== session) return;
       const answer = this.isRecord(result) && typeof result['content'] === 'string'
         ? result['content']
         : 'The assistant returned a bounded response.';
       this.actionMessage = answer;
     } catch (error) {
+      if (this.session !== session) return;
       if (error instanceof ActionRequestError && error.status === 422 && error.code === 'GROUNDED_ANSWER_BUDGET_TOO_SMALL') {
         this.actionMessage = error.message;
         if (!useServiceBudget) this.assistantBudgetRetryQuery = query;
@@ -683,7 +687,7 @@ export class DashboardComponent {
         this.actionMessage = 'The assistant is temporarily unavailable. Try again.';
       }
     } finally {
-      this.actionBusy = false;
+      if (this.session === session) this.actionBusy = false;
     }
   }
 
@@ -896,8 +900,8 @@ export class DashboardComponent {
   }
 
   private authHeaders(): Record<string, string> {
-    return this.accessToken
-      ? { Accept: 'application/json', Authorization: `Bearer ${this.accessToken}` }
+    return this.session
+      ? { Accept: 'application/json', Authorization: `Bearer ${this.session.accessToken}` }
       : { Accept: 'application/json' };
   }
 }

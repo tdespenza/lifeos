@@ -882,6 +882,28 @@ class AssistantControllerContractTest {
     }
 
     @Test
+    void auditCommitFailureAfterDownstreamConflictLeavesTheDurableAttempt() throws Exception {
+        UUID conversation = createConversation();
+        String key = "downstream-conflict-key";
+        String title = "Conflicting draft";
+        when(taskGoalClient.createTask(subject, title, null, null, key))
+                .thenThrow(AssistantTaskToolException.idempotencyConflict());
+        failAuditCommit(AssistantAuditOutcome.TOOL_REJECTED);
+
+        MvcResult blocked = mockMvc.perform(tool(conversation, key, title))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("ASSISTANT_AUDIT_UNAVAILABLE"))
+                .andReturn();
+
+        assertThat(correlation(blocked)).isNotBlank();
+        assertThat(decision(blocked))
+                .containsEntry("OUTCOME", "TOOL_ATTEMPTED")
+                .containsEntry("TOOL_EXECUTION_STATE", "ATTEMPTED")
+                .containsEntry("TOOL_CONFIRMATION_ID", reservationId(conversation, key));
+        assertThat(outboxCount(blocked)).isEqualTo(1);
+    }
+
+    @Test
     void unavailableConsentAndEmptyEvidenceAreDifferentDecisions() throws Exception {
         var request = post("/api/v1/assistant/grounded-questions")
                 .header(HttpHeaders.AUTHORIZATION, BEARER)

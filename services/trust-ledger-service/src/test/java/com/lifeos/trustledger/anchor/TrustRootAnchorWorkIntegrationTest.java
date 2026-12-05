@@ -230,10 +230,7 @@ class TrustRootAnchorWorkIntegrationTest {
             head.setResult(quantity(confirmationBlock));
             due(id);
             worker.scan();
-            var confirmed = anchors.rootStatus(owner, id).orElseThrow();
-            assertThat(confirmed.state()).isEqualTo(CONFIRMED);
-            assertThat(confirmed.confirmationDepth()).isEqualTo(depth);
-            assertThat(confirmed.blockHash()).isEqualTo(canonical.blockHash());
+            assertConfirmed(owner, id, tx, canonical);
             verify(rpc).ethSendRawTransaction(any());
         }
     }
@@ -268,6 +265,41 @@ class TrustRootAnchorWorkIntegrationTest {
         due(id);
         worker.scan();
         assertThat(anchors.rootStatus(owner, id).orElseThrow().state()).isEqualTo(INDETERMINATE);
+
+        includedReceipt(rpc, tx, ROOT, original, "0x1", original.blockHash());
+        head.setResult(quantity(original.block() + depth - 1L));
+        due(id);
+        worker.scan();
+
+        assertConfirmed(owner, id, tx, original);
+        verify(rpc).ethSendRawTransaction(any());
+    }
+
+    @Test
+    void knownTransactionConfirmsOnItsScheduledReconciliation() throws IOException {
+        int depth = 3;
+        var owner = owner();
+        UUID id = anchors.requestRoot(owner, ROOT, "known").trackingId();
+        var rpc = mock(Web3j.class);
+        var client = client(rpc, depth);
+        var worker = poller(client);
+        reject(rpc, -32000, "Known transaction");
+        due(id);
+        worker.scan();
+
+        var uncertain = anchors.rootStatus(owner, id).orElseThrow();
+        assertThat(uncertain.state()).isEqualTo(INDETERMINATE);
+        var tx = new Prepared(client.account(), CONTRACT, BigInteger.valueOf(NONCE), null,
+                uncertain.transactionHash(), depth, null);
+        var canonical = new Evidence(10, "0x" + "c".repeat(64));
+        includedReceipt(rpc, tx, ROOT, canonical, "0x1", canonical.blockHash());
+        tip(rpc, canonical.block() + depth - 1L);
+        rootAlreadyAnchored(rpc);
+
+        due(id);
+        worker.scan();
+
+        assertConfirmed(owner, id, tx, canonical);
         verify(rpc).ethSendRawTransaction(any());
     }
 
@@ -308,9 +340,21 @@ class TrustRootAnchorWorkIntegrationTest {
                 """).param("id", id).query(String.class).optional()).contains(reason);
     }
 
+    private void assertConfirmed(TrustSubject owner, UUID id, Prepared tx, Evidence canonical) {
+        var status = anchors.rootStatus(owner, id).orElseThrow();
+        assertThat(status.trackingId()).isEqualTo(id);
+        assertThat(status.state()).isEqualTo(CONFIRMED);
+        assertThat(status.transactionHash()).isEqualTo(tx.hash());
+        assertThat(status.blockHash()).isEqualTo(canonical.blockHash());
+        assertThat(status.confirmationDepth()).isEqualTo(tx.depth());
+    }
+
     private void due(UUID id) {
-        db.sql("UPDATE trust_digest_anchor_request SET root_due_at = CURRENT_TIMESTAMP WHERE request_id = :id")
-                .param("id", id).update();
+        int updated = db.sql("""
+                UPDATE trust_digest_anchor_request SET root_due_at = CURRENT_TIMESTAMP
+                WHERE request_id = :id AND root_due_at IS NOT NULL
+                """).param("id", id).update();
+        assertThat(updated).as("Existing scan scheduled for %s", id).isOne();
     }
 
     private TrustRootAnchorWorker.ChainPoller poller(RootTransactions client) {

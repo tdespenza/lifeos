@@ -27,15 +27,16 @@ Each process acquires an exclusive OS lock on an origin-keyed file under
 `~/.lifeos-desktop` before it accesses local credentials or Identity. The
 persistent lock file is separate from the marker and stays in place across
 processes. The marker contains only the format version, origin digest, phase,
-and generation. It is usable only when ready and paired with the corresponding
-vault record. Markers are written through a forced temporary file and replaced
+and generation. It permits refresh only when ready and paired with the
+corresponding vault record. Markers are written through a forced temporary file and replaced
 atomically. On POSIX the containing directory is forced. On Windows the
 coordination directory must be private and on fixed NTFS. Replacement uses
 `MoveFileExW` with write-through and no copy fallback.
 
-Before login, refresh, or logout can change server or vault state, store a
-pending marker. Login and refresh make the replacement resumable only after the
-vault write and matching ready marker. Ambiguous refresh outcomes require a
+Before login or refresh can change server or vault state, store a pending
+marker. Before logout can change that state, persist a marker that blocks
+refresh. Login and refresh make the replacement resumable only after the vault
+write and matching ready marker. Ambiguous refresh outcomes require a
 fresh sign-in. The client sends a new idempotency key for each attempted
 rotation and prevents retransmission of a POST body. It checks generation and
 ready state around protected requests and refreshes when a user request needs
@@ -63,6 +64,9 @@ the marker pending and requires sign-in. A vault that cannot be read at
 startup leaves a ready record eligible for retry after access is restored.
 Vault failures while the workspace is visible hide protected content and
 invalidate the session locally.
+Before looking for a record, the macOS adapter checks that the configured
+Keychain is unlocked, readable and writable. This distinguishes an empty
+locked Keychain from a vault ready to save a new sign-in.
 
 Logout immediately hides the workspace and fences running callbacks. The
 coordinator serializes durable invalidation, remote revocation, and vault
@@ -76,6 +80,11 @@ available, so the account holder can target that exact session through the
 [remote logout recovery procedure](../clients.md#remote-logout-recovery).
 The reference grants no authorization and the application does not write it
 to ordinary files or logs.
+When the vault cannot be read during sign-out and no reference is in memory,
+a durable reference-only marker blocks refresh while retaining the matching
+record in the vault. After unlocking, the user can retrieve the reference.
+This reads only the matching record, attempts to delete it, and sends no
+refresh or revocation request. A subsequent sign-in can replace the record.
 
 ## Consequences
 

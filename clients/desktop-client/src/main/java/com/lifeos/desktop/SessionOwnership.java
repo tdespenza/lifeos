@@ -186,7 +186,7 @@ final class SessionOwnership implements AutoCloseable {
         }
     }
 
-    enum Phase { PENDING, READY }
+    enum Phase { PENDING, READY, REFERENCE_ONLY }
 
     record Marker(Phase phase, UUID generation) { }
 }

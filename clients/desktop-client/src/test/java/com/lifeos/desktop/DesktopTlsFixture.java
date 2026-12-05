@@ -32,6 +32,7 @@ final class DesktopTlsFixture implements AutoCloseable {
     static final String ROTATED = "synthetic-rotated-refresh";
     static final String SESSION = "de305d54-75b4-431b-adb2-eb6b9e546014";
     static final String OTHER_SESSION = "de305d54-75b4-431b-adb2-eb6b9e546015";
+    static final String RECOVERY_SESSION = "de305d54-75b4-431b-adb2-eb6b9e546016";
     static final String RECOVERY_ACCESS = "synthetic-recovery-access";
     static final String KEY_PASSWORD = "synthetic-fixture";
     final AtomicInteger logins = new AtomicInteger();
@@ -41,12 +42,16 @@ final class DesktopTlsFixture implements AutoCloseable {
     final AtomicInteger rejectedLogins = new AtomicInteger();
     final AtomicInteger rejectedRegistrations = new AtomicInteger();
     final AtomicInteger revokes = new AtomicInteger();
+    final AtomicInteger capacityRejections = new AtomicInteger();
+    final AtomicInteger bulkRevokes = new AtomicInteger();
     final AtomicInteger validations = new AtomicInteger();
     final AtomicInteger mutations = new AtomicInteger();
     final AtomicInteger requests = new AtomicInteger();
     final AtomicInteger connections = new AtomicInteger();
     volatile ValidationPause validationPause;
     volatile boolean revoked;
+    private boolean otherRevoked;
+    volatile boolean atCapacity;
     volatile boolean failRevoke;
     volatile boolean unavailable;
     volatile boolean refreshExpired;
@@ -124,7 +129,10 @@ final class DesktopTlsFixture implements AutoCloseable {
                 status = 409;
             }
         } else if ("/api/v1/auth/login".equals(path)) {
-            if (body.contains("synthetic-password")) {
+            if (atCapacity && body.contains("synthetic-password")) {
+                capacityRejections.incrementAndGet();
+                status = 409;
+            } else if (body.contains("synthetic-password")) {
                 logins.incrementAndGet();
                 revoked = false;
                 currentRefresh = REFRESH;
@@ -157,9 +165,18 @@ final class DesktopTlsFixture implements AutoCloseable {
                 revoked = true;
                 status = 204;
             }
+        } else if (path.equals("/api/v1/auth/sessions/" + OTHER_SESSION + "/revoke") && recoveryBearer) {
+            revokes.incrementAndGet();
+            otherRevoked = true;
+            status = 204;
+        } else if (path.equals("/api/v1/auth/sessions/revoke-others") && recoveryBearer) {
+            bulkRevokes.incrementAndGet();
+            revoked = true;
+            otherRevoked = true;
+            status = 204;
         } else if ("/api/v1/auth/sessions".equals(path) && recoveryBearer) {
-            content = "{\"sessions\":[" + device(SESSION, revoked, false) + "," + device(OTHER_SESSION, false, true)
-                    + "],\"nextCursor\":null}";
+            content = "{\"sessions\":[" + device(SESSION, revoked, false) + "," + device(OTHER_SESSION, otherRevoked, false)
+                    + "," + device(RECOVERY_SESSION, false, true) + "],\"nextCursor\":null}";
         } else if ("/api/v1/auth/sessions".equals(path) && bearer) {
             validations.incrementAndGet();
             var pause = validationPause;

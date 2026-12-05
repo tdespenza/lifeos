@@ -22,6 +22,7 @@ import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.CheckBox;
+import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
@@ -39,6 +40,9 @@ import javafx.util.Duration;
 /** JavaFX shell for owner-scoped LifeOS workspaces. */
 public final class LifeOsDesktopApplication extends Application {
     private static final ObjectMapper JSON = new ObjectMapper();
+    // The versioned procedure works for preview builds and remains available after the review branch is removed.
+    private static final String LOGOUT_GUIDE = "https://github.com/tdespenza/lifeos/blob/"
+            + "0bd2871a597e1335d2ff55d4730b09d9e073af63/docs/clients.md#remote-logout-recovery";
     private final ExecutorService worker = Executors.newSingleThreadExecutor(
             Thread.ofPlatform().daemon().name("LifeOS session").factory());
     private final Timeline maintenance = new Timeline(new KeyFrame(Duration.seconds(1), event -> maintainSession()));
@@ -101,6 +105,8 @@ public final class LifeOsDesktopApplication extends Application {
             run(() -> coordinator.resume() ? coordinator.generation() : null, (operation, recovery) -> {
                 if (operation != null && coordinator.canDisplay(operation)) {
                     showWorkspace(operation);
+                } else if (recovery instanceof SessionCoordinator.ReferencePending) {
+                    showLogoutResult(SessionCoordinator.Logout.deferred());
                 } else if (operation != null || recovery != null) {
                     showRecovery(coordinator.generation(), recovery);
                 } else {
@@ -143,7 +149,7 @@ public final class LifeOsDesktopApplication extends Application {
         showAuthentication(null, error, retryOperation, null);
     }
 
-    private void showAuthentication(String message, String error, Long retryOperation, UUID reference) {
+    private void showAuthentication(String message, String error, Long retryOperation, SessionCoordinator.Logout logout) {
         maintenance.stop();
         workspace = null;
         if (workspaceDialog != null) workspaceDialog.close();
@@ -221,7 +227,32 @@ public final class LifeOsDesktopApplication extends Application {
             card.getChildren().add(localResult);
         }
         card.getChildren().add(status);
-        if (reference != null) card.getChildren().add(sessionReference(reference));
+        if (logout != null && !logout.revoked()) {
+            if (logout.sessionId() != null) card.getChildren().add(sessionReference(logout.sessionId()));
+            Hyperlink guide = new Hyperlink("Remote sign-out recovery guide");
+            guide.setId("remote-logout-guide");
+            guide.setOnAction(event -> getHostServices().showDocument(LOGOUT_GUIDE));
+            if (logout.referencePending()) {
+                Button retrieve = new Button("Retrieve session reference");
+                retrieve.setId("retrieve-session-reference");
+                retrieve.disableProperty().bind(busy);
+                retrieve.setOnAction(event -> {
+                    busy.set(true);
+                    run(session::retrieveLogoutReference, (result, failure) -> {
+                        if (failure == null) {
+                            showLogoutResult(result);
+                        } else {
+                            setAuthenticationStatus(status, failure.getMessage(), true);
+                            status.requestFocus();
+                            busy.set(false);
+                        }
+                    });
+                });
+                card.getChildren().add(new HBox(8, retrieve, guide));
+            } else {
+                card.getChildren().add(guide);
+            }
+        }
         card.getChildren().add(submit);
         if (retryOperation != null) {
             Button retry = new Button("Retry saved sign-in");
@@ -318,24 +349,30 @@ public final class LifeOsDesktopApplication extends Application {
         showAuthentication("Signing out…");
         run(logout::get, (result, failure) -> {
             signingOut = false;
-            if (failure != null || !result.invalidated()) {
-                showAuthentication(null,
-                        "Local sign-out could not be confirmed. Contact your LifeOS administrator for help revoking this desktop session.",
-                        null, result == null ? null : result.sessionId());
-            } else if (!result.revoked()) {
-                String recovery = result.sessionId() == null
-                        ? "Contact your LifeOS administrator for help revoking this desktop session."
-                        : "Use the session reference to revoke this session from another signed-in client.";
-                if (!result.deleted()) recovery += " Unlock your credential store before signing in again.";
-                showAuthentication("Signed out on this desktop.", "Remote sign-out could not be confirmed. " + recovery,
-                        null, result.sessionId());
-            } else if (!result.deleted()) {
-                showAuthentication("Signed out on this desktop.",
-                        "Unlock your system credential store before signing in again.", null, null);
-            } else {
-                showAuthentication("Signed out.");
-            }
+            if (failure == null) showLogoutResult(result);
+            else showAuthenticationError("Local sign-out could not be confirmed. Contact your LifeOS administrator.", null);
         });
+    }
+
+    private void showLogoutResult(SessionCoordinator.Logout result) {
+        String local = result.invalidated() ? "Signed out on this desktop." : "Local sign-out could not be confirmed.";
+        if (!result.revoked()) {
+            String recovery = result.referencePending()
+                    ? "Unlock your system credential store, then retrieve the session reference."
+                    : result.sessionId() != null ? "Use the reference with a trusted HTTPS API client."
+                    : "The session reference is unavailable.";
+            if (result.sessionId() != null && !result.deleted()) {
+                recovery += " Restore access to your credential store before signing in again.";
+            }
+            showAuthentication(local, "Remote sign-out could not be confirmed. " + recovery
+                    + " Your LifeOS administrator can help.", null, result);
+        } else if (!result.invalidated()) {
+            showAuthentication("Remote sign-out confirmed.", local, null, null);
+        } else if (!result.deleted()) {
+            showAuthentication(local, "Unlock your system credential store before signing in again.", null, null);
+        } else {
+            showAuthentication("Signed out.");
+        }
     }
 
     private void maintainSession() {

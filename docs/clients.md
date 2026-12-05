@@ -131,6 +131,11 @@ The client reports the local result and remote revocation separately.
 If the system credential store is unavailable, unlock it or restore access
 through your operating system before trying again.
 
+If you end a saved sign-in while its credential store is locked, LifeOS
+blocks local resumption across restarts. Unlock the store and select
+**Retrieve session reference** to display the reference and remove the
+saved credential. Copy the reference before closing LifeOS or signing in again.
+
 If remote sign-out could not be confirmed, select **Copy session reference**
 to identify the exact session. Keep your password and tokens in your own
 trusted client. The reference identifies a session and grants no account

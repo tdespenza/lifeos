@@ -44,7 +44,7 @@ class SessionCoordinatorTest {
             assertTrue(session.resume());
             assertEquals(1, identity.refreshes);
             assertTrue(session.canDisplay(session.generation()));
-            assertEquals(new SessionCoordinator.Logout(true, true, true, identity.id), session.beginLogout().get());
+            assertEquals(new SessionCoordinator.Logout(true, true, true, identity.id, false), session.beginLogout().get());
             assertFalse(session.canDisplay(session.generation()));
         }
         try (var ownership = owner(path)) {
@@ -134,19 +134,54 @@ class SessionCoordinatorTest {
 
     @Test
     void malformedVaultRecordRequiresNewSignIn() throws Exception {
-        var store = new FakeStore();
+        var vault = new MemoryVault();
+        var store = new NativeSessionStore(vault);
         var identity = new FakeIdentity();
         try (var ownership = owner(home.resolve("sessions"))) {
             var session = new SessionCoordinator(ownership, store, identity, clock);
             session.login("u", "p", "", false);
-            store.malformed = true;
-            assertThrows(IOException.class, session::resume);
+            vault.record = new byte[] {1, 2, 3};
+            org.junit.jupiter.api.Assertions.assertThrowsExactly(IOException.class, session::resume);
             assertEquals(SessionOwnership.Phase.PENDING, ownership.read().phase());
             assertEquals(0, identity.refreshes);
             assertFalse(session.canDisplay(session.generation()));
-            store.malformed = true;
+            vault.record = new byte[] {1, 2, 3};
             session.login("u", "p", "", false);
             assertTrue(session.canDisplay(session.generation()));
+            assertEquals(identity.id, store.read().sessionId);
+        }
+    }
+
+    @Test
+    void unavailableStoreBlocksFirstSignInAndCanResumeAfterUnlock() throws Exception {
+        var store = new FakeStore();
+        var identity = new FakeIdentity();
+        Path path = home.resolve("sessions");
+        try (var ownership = owner(path)) {
+            var session = new SessionCoordinator(ownership, store, identity, clock);
+            store.unavailable = true;
+            assertEquals(NativeSessionStore.UNAVAILABLE_GUIDANCE,
+                    assertThrows(IOException.class, session::resume).getMessage());
+            assertEquals(NativeSessionStore.UNAVAILABLE_GUIDANCE,
+                    assertThrows(SessionCoordinator.Unchanged.class, () -> session.login("u", "p", "User", true)).getMessage());
+            assertEquals(0, identity.logins);
+            org.junit.jupiter.api.Assertions.assertNull(ownership.read());
+            store.unavailable = false;
+            session.login("u", "p", "", false);
+        }
+        try (var ownership = owner(path)) {
+            var session = new SessionCoordinator(ownership, store, identity, clock);
+            var saved = ownership.read();
+            store.unavailable = true;
+            assertThrows(SessionCoordinator.Unchanged.class, session::resume);
+            assertEquals(saved, ownership.read());
+            assertFalse(session.canDisplay(session.generation()));
+            assertEquals(0, identity.refreshes);
+            store.unavailable = false;
+            session.recover(session.generation());
+            assertTrue(session.canDisplay(session.generation()));
+            assertEquals(1, identity.logins);
+            assertEquals(1, identity.refreshes);
         }
     }
 
@@ -160,7 +195,7 @@ class SessionCoordinatorTest {
                 session.login("u", "p", "", false);
                 identity.failRevoke = remoteFailure;
                 store.failDelete = !remoteFailure;
-                assertEquals(new SessionCoordinator.Logout(true, !remoteFailure, remoteFailure, identity.id),
+                assertEquals(new SessionCoordinator.Logout(true, !remoteFailure, remoteFailure, identity.id, false),
                         session.beginLogout().get());
                 assertFalse(session.canDisplay(session.generation()));
             }
@@ -291,22 +326,27 @@ class SessionCoordinatorTest {
         boolean failWrite;
         boolean interruptAfterWrite;
         boolean failDelete;
-        boolean malformed;
+        boolean unavailable;
         public SessionCoordinator.Stored read() throws IOException {
-            if (malformed) throw new NativeSessionStore.InvalidRecord();
+            if (unavailable) throw new IOException("store locked");
             return stored;
         }
         public void write(SessionCoordinator.Stored value) throws IOException {
             if (failWrite) throw new IOException("write failed");
-            malformed = false;
             stored = value;
             if (interruptAfterWrite) throw new SimulatedExit();
         }
         public void delete() throws IOException {
             if (failDelete) throw new IOException("delete failed");
-            malformed = false;
             stored = null;
         }
+    }
+
+    private static final class MemoryVault implements NativeSessionStore.Vault {
+        byte[] record;
+        public byte[] read() { return record == null ? null : record.clone(); }
+        public void write(byte[] bytes) { record = bytes.clone(); }
+        public void delete() { record = null; }
     }
 
     private static final class FakeIdentity implements SessionCoordinator.Identity {
@@ -315,6 +355,7 @@ class SessionCoordinatorTest {
         String currentBearer;
         String validatedBearer;
         int refreshes;
+        int logins;
         int status = 200;
         boolean register;
         boolean failRefresh;
@@ -327,6 +368,7 @@ class SessionCoordinatorTest {
         CountDownLatch entered;
         CountDownLatch release;
         public SessionCoordinator.Tokens login(String email, String password, String displayName, boolean register) {
+            logins++;
             this.register = register;
             return tokens("predecessor-access");
         }

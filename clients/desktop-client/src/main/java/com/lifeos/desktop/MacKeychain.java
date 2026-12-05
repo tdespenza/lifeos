@@ -10,6 +10,9 @@ import java.io.IOException;
 /** Uses the user's default file-based Keychain, with interaction disabled for this process. */
 final class MacKeychain implements NativeSessionStore.Vault {
     private static final int NOT_FOUND = -25300;
+    private static final int UNLOCKED = 1;
+    private static final int READABLE = 2;
+    private static final int WRITABLE = 4;
     private static final String SERVICE = "com.lifeos.desktop.session";
     private final String key;
     private final Pointer testKeychain;
@@ -27,6 +30,10 @@ final class MacKeychain implements NativeSessionStore.Vault {
     @Override
     public byte[] read() throws IOException {
         return withKeychain(keychain -> {
+            var state = new IntByReference();
+            check(Security.INSTANCE.SecKeychainGetStatus(keychain, state));
+            int required = UNLOCKED | READABLE | WRITABLE;
+            if ((state.getValue() & required) != required) throw NativeSessionStore.unavailable();
             var length = new IntByReference();
             var password = new PointerByReference();
             int status = find(keychain, length, password, null);
@@ -109,6 +116,7 @@ final class MacKeychain implements NativeSessionStore.Vault {
 
         int SecKeychainSetUserInteractionAllowed(byte allowed);
         int SecKeychainCopyDefault(PointerByReference keychain);
+        int SecKeychainGetStatus(Pointer keychain, IntByReference status);
         int SecKeychainFindGenericPassword(Pointer keychain, int serviceLength, String service, int accountLength,
                 String account, IntByReference length, PointerByReference password, PointerByReference item);
         int SecKeychainAddGenericPassword(Pointer keychain, int serviceLength, String service, int accountLength,

@@ -39,18 +39,28 @@ bound to a private Unix-domain socket.
 
 ## Getting started
 
+If you already have a local database, keep its matching
+`infrastructure/docker-compose/.env` and `.gradle/postgres-local-password`
+and skip the fresh setup below. If only one of these files exists, restore
+the matching configuration before starting the database. The setup block
+leaves both files alone if either is present.
+
 ```bash
-# Configure local-only database coordinates and credentials. This file is gitignored; do not
-# reuse development passwords or commit a populated version. The stock init script creates the
-# bounded-context databases but not separate service roles, so the template makes each service reuse the
-# LIFEOS_POSTGRES_USER and LIFEOS_POSTGRES_PASSWORD bootstrap login.
-cp infrastructure/docker-compose/.env.example infrastructure/docker-compose/.env
-# Generate a new local password for a fresh database.
-mkdir -p .gradle
-(umask 077; openssl rand -hex 32 > .gradle/postgres-local-password)
+if [[ -e infrastructure/docker-compose/.env || -L infrastructure/docker-compose/.env ||
+      -e .gradle/postgres-local-password || -L .gradle/postgres-local-password ]]; then
+    printf '%s\n' 'Keeping existing local database configuration. Use the credentials that match your database.'
+else
+    mkdir -p .gradle &&
+    (
+        umask 077
+        set -o noclobber
+        cat infrastructure/docker-compose/.env.example > infrastructure/docker-compose/.env &&
+        openssl rand -hex 32 > .gradle/postgres-local-password
+    )
+fi
 ```
 
-Edit the existing PostgreSQL assignments in
+For fresh setup, edit the PostgreSQL assignments in
 `infrastructure/docker-compose/.env` to match this example. Replace the
 password placeholder with the single line of hex text in
 `.gradle/postgres-local-password`.
@@ -63,9 +73,9 @@ LIFEOS_POSTGRES_CREDENTIAL_FILE=../../.gradle/postgres-local-password
 
 Compose resolves the relative credential path from the directory containing
 `docker-compose.yml`, including when the checkout path contains spaces. The
-generated hex value can be read unchanged by Compose and Bash. If you already
-have a local database, retain its matching credentials and file. Replace the
-derived service credentials only after provisioning their roles and grants.
+generated hex value can be read unchanged by Compose and Bash. Keep these
+local credentials out of version control. Replace the derived service
+credentials only after provisioning their roles and grants.
 
 ```bash
 # Start local PostgreSQL and Redis.

@@ -84,7 +84,10 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
         }
         var response = postJson("/api/v1/auth/login", Map.of("email", email, "password", password), Map.of());
         switch (response.status) {
-            case 400, 401, 409, 429 -> throw new SessionCoordinator.Unchanged(
+            case 409 -> throw new SessionCoordinator.Unchanged(
+                    "Your account cannot open another session. Sign out on a device you no longer use, then try again. "
+                            + "If you cannot access that device, contact your LifeOS administrator.");
+            case 400, 401, 429 -> throw new SessionCoordinator.Unchanged(
                     "LifeOS rejected that sign-in. Check your details or try again later.");
             default -> { }
         }

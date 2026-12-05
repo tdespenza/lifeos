@@ -33,6 +33,7 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
 import javafx.scene.control.TextField;
+import javafx.scene.input.Clipboard;
 import javafx.stage.Stage;
 import javafx.stage.Window;
 import org.junit.jupiter.api.Test;
@@ -60,10 +61,7 @@ class MacDesktopJourneyTest {
         Path keychainPath = scratch.resolve("fixture.keychain");
         compileInterposer();
         DesktopTlsFixture.createCertificate(scratch.resolve("unrelated.p12"));
-        var reference = new PointerByReference();
-        check(Keychains.INSTANCE.SecKeychainCreate(keychainPath.toString(), KEYCHAIN_PASSWORD.length,
-                KEYCHAIN_PASSWORD, (byte) 0, null, reference));
-        Pointer keychain = reference.getValue();
+        Pointer keychain = createKeychain(keychainPath);
         try (var fixture = new DesktopTlsFixture(socket, keys)) {
             for (String action : new String[] {"untrusted", "wrong-host"}) {
                 int before = fixture.connections.get();
@@ -120,9 +118,17 @@ class MacDesktopJourneyTest {
             bootAndExit("logout");
             assertEquals(1, fixture.revokes.get());
             assertNull(new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), keychain)).read());
+            int logins = fixture.logins.get();
+            fixture.atCapacity = true;
+            bootAndExit("capacity");
+            assertEquals(1, fixture.capacityRejections.get());
+            assertEquals(logins, fixture.logins.get());
+            assertEquals(1, fixture.revokes.get());
+            fixture.atCapacity = false;
             fixture.failRevoke = true;
             bootAndExit("remote-logout");
             assertEquals(2, fixture.revokes.get(), "Only targeted recovery should revoke the session");
+            assertEquals(0, fixture.bulkRevokes.get());
 
             try (var expiry = new Run("expiry")) {
                 expiry.await("retry");
@@ -163,10 +169,22 @@ class MacDesktopJourneyTest {
             assertNull(new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), keychain)).read());
 
             fixture.refreshExpired = false;
+            Path emptyPath = scratch.resolve("empty.keychain");
+            Pointer empty = createKeychain(emptyPath);
+            try {
+                check(Keychains.INSTANCE.SecKeychainLock(empty));
+                requests = fixture.requests.get();
+                try (var startup = new Run("empty-locked", emptyPath)) {
+                    startup.finish();
+                }
+                assertEquals(requests, fixture.requests.get(), "Empty locked storage should block sign-in and registration");
+            } finally {
+                Keychains.INSTANCE.SecKeychainDelete(empty);
+                MacKeychain.CoreFoundation.INSTANCE.CFRelease(empty);
+            }
+
             Path lockedPath = scratch.resolve("locked.keychain");
-            check(Keychains.INSTANCE.SecKeychainCreate(lockedPath.toString(), KEYCHAIN_PASSWORD.length,
-                    KEYCHAIN_PASSWORD, (byte) 0, null, reference));
-            Pointer locked = reference.getValue();
+            Pointer locked = createKeychain(lockedPath);
             try {
                 try (var save = new Run("save-for-locked-startup", lockedPath)) {
                     save.finish();
@@ -176,7 +194,15 @@ class MacDesktopJourneyTest {
                 try (var startup = new Run("locked-startup", lockedPath)) {
                     startup.finish();
                 }
+                try (var reopened = new Run("locked-reopen", lockedPath)) {
+                    reopened.await("signed-out-while-locked");
+                    check(Keychains.INSTANCE.SecKeychainUnlock(locked, KEYCHAIN_PASSWORD.length, KEYCHAIN_PASSWORD, (byte) 1));
+                    reopened.signal("unlocked");
+                    reopened.finish();
+                }
                 assertEquals(requests, fixture.requests.get(), "Locked storage should block authentication");
+                assertNull(new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), locked)).read());
+                assertProfileRedacted();
             } finally {
                 Keychains.INSTANCE.SecKeychainDelete(locked);
                 MacKeychain.CoreFoundation.INSTANCE.CFRelease(locked);
@@ -188,6 +214,13 @@ class MacDesktopJourneyTest {
             Files.deleteIfExists(socket);
             Files.deleteIfExists(socketDirectory);
         }
+    }
+
+    private static Pointer createKeychain(Path path) throws IOException {
+        var reference = new PointerByReference();
+        check(Keychains.INSTANCE.SecKeychainCreate(path.toString(), KEYCHAIN_PASSWORD.length,
+                KEYCHAIN_PASSWORD, (byte) 0, null, reference));
+        return reference.getValue();
     }
 
     private static ApiOrigin origin(String host) {
@@ -216,6 +249,10 @@ class MacDesktopJourneyTest {
     private void assertStored(Pointer keychain, String expected) throws Exception {
         var store = new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), keychain));
         assertEquals(expected, store.read().refreshToken);
+        assertProfileRedacted();
+    }
+
+    private void assertProfileRedacted() throws IOException {
         var sessionId = java.util.UUID.fromString(DesktopTlsFixture.SESSION);
         byte[] binaryId = java.nio.ByteBuffer.allocate(16).putLong(sessionId.getMostSignificantBits())
                 .putLong(sessionId.getLeastSignificantBits()).array();
@@ -251,7 +288,7 @@ class MacDesktopJourneyTest {
             this.action = action;
             events = Files.createDirectory(scratch.resolve(action));
             output = events.resolve("output");
-            Path profile = scratch.resolve("profile");
+            Path profile = scratch.resolve(action.equals("empty-locked") ? "empty-profile" : "profile");
             Files.createDirectories(profile);
             Path tmp = Files.createDirectories(profile.resolve("tmp"));
             Path trust = scratch.resolve(action.equals("untrusted") ? "unrelated.p12" : "tls.p12");
@@ -299,7 +336,7 @@ class MacDesktopJourneyTest {
             String text = output();
             for (String secret : new String[] {DesktopTlsFixture.ACCESS, DesktopTlsFixture.REFRESH,
                     DesktopTlsFixture.ROTATED, DesktopTlsFixture.SESSION, DesktopTlsFixture.RECOVERY_ACCESS,
-                    DesktopTlsFixture.OTHER_SESSION, "synthetic-password"}) {
+                    DesktopTlsFixture.OTHER_SESSION, DesktopTlsFixture.RECOVERY_SESSION, "synthetic-password"}) {
                 assertFalse(text.contains(secret), "Probe output contained session material");
             }
         }
@@ -340,7 +377,7 @@ class MacDesktopJourneyTest {
             });
             try {
                 switch (action) {
-                    case "resume", "end-saved", "signed-out", "locked-startup" -> { }
+                    case "resume", "end-saved", "signed-out", "locked-startup", "empty-locked", "locked-reopen" -> { }
                     default -> signIn(stage, action.equals("register"), "synthetic-password");
                 }
                 switch (action) {
@@ -358,6 +395,14 @@ class MacDesktopJourneyTest {
                     }
                     case "save", "save-for-locked-startup" -> awaitWorkspace(stage);
                     case "signed-out" -> awaitAuthentication(stage, false, false);
+                    case "capacity" -> {
+                        awaitAuthentication(stage, false, true);
+                        if (!fx(() -> {
+                            String status = ((Label) stage.getScene().lookup("#authentication-status")).getText();
+                            return status.contains("another session") && status.contains("Sign out")
+                                    && status.contains("administrator");
+                        })) throw new AssertionError("Session capacity did not explain how to free a slot or get help");
+                    }
                     case "end-saved" -> {
                         awaitAuthentication(stage, true, true);
                         fx(() -> {
@@ -365,14 +410,34 @@ class MacDesktopJourneyTest {
                             return null;
                         });
                         awaitAuthentication(stage, false, true);
-                        sessionReference(stage);
+                        copySessionReference(stage);
                     }
-                    case "locked-startup" -> {
-                        awaitAuthentication(stage, true, true);
+                    case "locked-startup", "empty-locked" -> {
+                        boolean hasSaved = action.equals("locked-startup");
+                        awaitAuthentication(stage, hasSaved, true);
                         assertStoreGuidance(stage);
                         signIn(stage, false, "synthetic-password");
-                        awaitAuthentication(stage, true, true);
+                        awaitAuthentication(stage, hasSaved, true);
                         assertStoreGuidance(stage);
+                        if (hasSaved) {
+                            fire(stage, "#end-saved-sign-in");
+                            awaitDeferredReference(stage);
+                        } else {
+                            signIn(stage, true, "synthetic-password");
+                            awaitAuthentication(stage, false, true);
+                            assertStoreGuidance(stage);
+                        }
+                    }
+                    case "locked-reopen" -> {
+                        awaitDeferredReference(stage);
+                        fire(stage, "#retrieve-session-reference");
+                        await(() -> fx(() -> usableButton(stage.getScene(), "#retrieve-session-reference")));
+                        assertStoreGuidance(stage);
+                        Files.createFile(events.resolve("signed-out-while-locked"));
+                        await(() -> Files.exists(events.resolve("unlocked")));
+                        fire(stage, "#retrieve-session-reference");
+                        await(() -> fx(() -> usableButton(stage.getScene(), "#copy-session-reference")));
+                        copySessionReference(stage);
                     }
                     case "logout", "remote-logout" -> {
                         awaitWorkspace(stage);
@@ -385,7 +450,7 @@ class MacDesktopJourneyTest {
                         });
                         boolean remoteFailed = action.equals("remote-logout");
                         awaitAuthentication(stage, false, remoteFailed);
-                        if (remoteFailed) verifyTargetedRevocation(sessionReference(stage));
+                        if (remoteFailed) verifyTargetedRevocation(copySessionReference(stage));
                     }
                     case "resume", "expiry" -> {
                         if (action.equals("resume")) {
@@ -499,6 +564,21 @@ class MacDesktopJourneyTest {
             return scene.lookup(selector) instanceof Button button && visible(button) && !button.isDisabled();
         }
 
+        private static void fire(Stage stage, String selector) {
+            fx(() -> {
+                ((Button) stage.getScene().lookup(selector)).fire();
+                return null;
+            });
+        }
+
+        private static void awaitDeferredReference(Stage stage) throws InterruptedException {
+            awaitAuthentication(stage, false, true);
+            if (!fx(() -> usableButton(stage.getScene(), "#retrieve-session-reference")
+                    && stage.getScene().lookup("#copy-session-reference") == null)) {
+                throw new AssertionError("Signed-out recovery did not offer to retrieve the reference after unlock");
+            }
+        }
+
         private static void assertStoreGuidance(Stage stage) {
             boolean actionable = fx(() -> {
                 Label status = (Label) stage.getScene().lookup("#authentication-status");
@@ -508,23 +588,43 @@ class MacDesktopJourneyTest {
             if (!actionable) throw new AssertionError("Credential storage error did not identify an unlock action");
         }
 
-        private static java.util.UUID sessionReference(Stage stage) {
+        private static java.util.UUID copySessionReference(Stage stage) {
             return fx(() -> {
                 var scene = stage.getScene();
                 if (!(scene.lookup("#local-sign-out-result") instanceof Label local)
                         || !visible(local) || local.getText().isBlank()
                         || !(scene.lookup("#copy-session-reference") instanceof Button copy)
                         || !visible(copy) || copy.isDisabled()
+                        || !(scene.lookup("#remote-logout-guide") instanceof javafx.scene.control.Hyperlink guide)
+                        || !visible(guide) || guide.getOnAction() == null
                         || !(scene.lookup("#session-reference") instanceof TextField field)
                         || !visible(field) || field.isEditable()) {
                     throw new AssertionError("Local sign-out result and copyable recovery reference must be visible");
                 }
-                field.selectAll();
-                if (!DesktopTlsFixture.SESSION.equals(field.getSelectedText())) {
-                    throw new AssertionError("Recovery reference did not identify the signed-out session");
+                String copied = copyOnLocalClipboard(copy);
+                if (!DesktopTlsFixture.SESSION.equals(copied) || !field.getText().equals(copied)) {
+                    throw new AssertionError("Copy did not put the signed-out session reference on the clipboard");
                 }
-                return java.util.UUID.fromString(field.getSelectedText());
+                return java.util.UUID.fromString(copied);
             });
+        }
+
+        private static String copyOnLocalClipboard(Button copy) throws ReflectiveOperationException {
+            // Route the production handler through JavaFX's in-process clipboard without touching the user's pasteboard.
+            var system = Clipboard.class.getDeclaredField("systemClipboard");
+            var local = Clipboard.class.getDeclaredMethod("getLocalClipboardImpl");
+            system.setAccessible(true);
+            local.setAccessible(true);
+            Object previous = system.get(null);
+            system.set(null, local.invoke(null));
+            try {
+                Clipboard clipboard = Clipboard.getSystemClipboard();
+                clipboard.clear();
+                copy.fire();
+                return clipboard.getString();
+            } finally {
+                system.set(null, previous);
+            }
         }
 
         private static void verifyTargetedRevocation(java.util.UUID reference) throws IOException {
@@ -541,9 +641,13 @@ class MacDesktopJourneyTest {
             var sessions = new com.fasterxml.jackson.databind.ObjectMapper().readTree(result.body()).path("sessions");
             var target = sessions.get(0);
             var other = sessions.get(1);
-            if (result.status() != 200 || sessions.size() != 2 || !reference.toString().equals(target.path("sessionId").asText())
+            var caller = sessions.get(2);
+            if (result.status() != 200 || sessions.size() != 3 || !reference.toString().equals(target.path("sessionId").asText())
                     || target.path("revoked").asBoolean() != revoked || !DesktopTlsFixture.OTHER_SESSION.equals(other.path("sessionId").asText())
-                    || other.path("revoked").asBoolean() || !target.path("deviceLabel").equals(other.path("deviceLabel"))) {
+                    || other.path("revoked").asBoolean() || other.path("current").asBoolean()
+                    || !target.path("deviceLabel").equals(other.path("deviceLabel"))
+                    || !DesktopTlsFixture.RECOVERY_SESSION.equals(caller.path("sessionId").asText())
+                    || !caller.path("current").asBoolean()) {
                 throw new AssertionError("Account recovery did not isolate the referenced session");
             }
         }
@@ -650,6 +754,7 @@ class MacDesktopJourneyTest {
         Keychains INSTANCE = Native.load("Security", Keychains.class);
         int SecKeychainCreate(String path, int length, byte[] password, byte prompt, Pointer access, PointerByReference keychain);
         int SecKeychainLock(Pointer keychain);
+        int SecKeychainUnlock(Pointer keychain, int length, byte[] password, byte usePassword);
         int SecKeychainDelete(Pointer keychain);
     }
 }

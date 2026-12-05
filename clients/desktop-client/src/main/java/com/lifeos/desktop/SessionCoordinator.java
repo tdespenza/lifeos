@@ -47,16 +47,18 @@ final class SessionCoordinator implements AutoCloseable {
                 checkStoreAvailable();
                 return false;
             }
-            if (marker.phase() != SessionOwnership.Phase.READY) {
-                // An interrupted operation may have left its predecessor in the vault.
-                try {
-                    store.delete();
-                } catch (IOException failure) {
-                    throw new StorageUnavailable();
+            stored = switch (marker.phase()) {
+                case READY -> matchingRecord(marker);
+                case REFERENCE_ONLY -> throw new ReferencePending();
+                case PENDING -> {
+                    // An interrupted operation may have left its predecessor in the vault.
+                    checkStoreAvailable();
+                    if (!deleteCredential()) throw new StorageUnavailable();
+                    yield null;
                 }
-                return false;
-            }
-            stored = matchingRecord(marker);
+            };
+        } catch (ReferencePending pending) {
+            throw pending;
         } catch (StorageUnavailable exception) {
             // Nothing was sent to Identity. A locked vault can be retried after it is unlocked.
             if (marker != null && marker.phase() == SessionOwnership.Phase.READY) {
@@ -66,6 +68,7 @@ final class SessionCoordinator implements AutoCloseable {
         } catch (IOException exception) {
             throw new IOException(message(invalidate(operation), "Saved session unavailable. Sign in again."));
         }
+        if (stored == null) return false;
         rotate(stored, operation);
         return true;
     }
@@ -165,14 +168,29 @@ final class SessionCoordinator implements AutoCloseable {
     private synchronized Logout finishLogout(PendingLogout pending) {
         synchronized (stateGuard) {
             if (logout != pending || generation.get() != pending.previousOperation + 1) {
-                return new Logout(false, false, false, null);
+                return new Logout(false, false, false, null, false);
             }
             logout = null;
         }
         boolean invalidated = false;
         boolean revoked = false;
-        boolean deleted = false;
-        UUID sessionId = pending.bearer == null ? savedSessionId() : pending.bearer.sessionId;
+        UUID sessionId = pending.bearer == null ? null : pending.bearer.sessionId;
+        if (sessionId == null) {
+            try {
+                SessionOwnership.Marker marker = ownership.read();
+                if (marker != null && marker.phase() == SessionOwnership.Phase.READY) {
+                    try {
+                        sessionId = matchingRecord(marker).sessionId;
+                    } catch (StorageUnavailable unavailable) {
+                        // Keep the vault record only so its ID can be read after unlocking.
+                        ownership.write(SessionOwnership.Phase.REFERENCE_ONLY, marker.generation());
+                        return Logout.deferred();
+                    }
+                }
+            } catch (IOException ignored) {
+                // Try ordinary invalidation even if the saved reference cannot be recovered.
+            }
+        }
         try {
             ownership.write(SessionOwnership.Phase.PENDING, UUID.randomUUID());
             invalidated = true;
@@ -180,26 +198,41 @@ final class SessionCoordinator implements AutoCloseable {
             // Still try both cleanup operations; the result must expose this failure.
         }
         if (pending.bearer != null) revoked = revokeQuietly(pending.bearer.sessionId, pending.bearer.accessToken);
+        return new Logout(invalidated, revoked, deleteCredential(), sessionId, false);
+    }
+
+    synchronized Logout retrieveLogoutReference() throws IOException {
+        SessionOwnership.Marker marker = ownership.read();
+        if (marker == null || marker.phase() != SessionOwnership.Phase.REFERENCE_ONLY) {
+            throw new IOException("No signed-out session reference is available.");
+        }
+        UUID reference;
+        try {
+            reference = matchingRecord(marker).sessionId;
+        } catch (StorageUnavailable unavailable) {
+            throw new IOException(UNAVAILABLE_GUIDANCE);
+        } catch (IOException invalidRecord) {
+            throw new IOException("No signed-out session reference is available in the credential store.");
+        }
+        boolean deleted = deleteCredential();
+        if (deleted) {
+            try {
+                ownership.write(SessionOwnership.Phase.PENDING, UUID.randomUUID());
+            } catch (IOException ignored) {
+                // Either phase prohibits resumption. The reference is available to the caller.
+            }
+        }
+        return new Logout(true, false, deleted, reference, false);
+    }
+
+    private boolean deleteCredential() {
         try {
             ownership.requireLock();
             store.delete();
-            deleted = true;
-        } catch (IOException ignored) {
-            // The pending marker blocks resumption if it was persisted.
+            return true;
+        } catch (IOException failure) {
+            return false;
         }
-        return new Logout(invalidated, revoked, deleted, sessionId);
-    }
-
-    private UUID savedSessionId() {
-        try {
-            SessionOwnership.Marker marker = ownership.read();
-            if (marker != null && marker.phase() == SessionOwnership.Phase.READY) {
-                return matchingRecord(marker).sessionId;
-            }
-        } catch (IOException ignored) {
-            // Local invalidation can still proceed without a session reference.
-        }
-        return null;
     }
 
     /** Nonblocking check used before showing protected UI. */
@@ -247,7 +280,7 @@ final class SessionCoordinator implements AutoCloseable {
             tokens = request.send();
             commit(tokens, next, operation, startedAt, replacing);
         } catch (Unchanged rejection) {
-            if (previous != null && previous.phase() == SessionOwnership.Phase.READY) {
+            if (previous != null && previous.phase() != SessionOwnership.Phase.PENDING) {
                 try {
                     requireGeneration(operation);
                     ownership.write(previous.phase(), previous.generation());
@@ -383,20 +416,13 @@ final class SessionCoordinator implements AutoCloseable {
         }
         if (invalidated) {
             boolean marked = false;
-            boolean deleted = false;
             try {
                 ownership.write(SessionOwnership.Phase.PENDING, UUID.randomUUID());
                 marked = true;
             } catch (IOException ignored) {
                 // Try removing the credential even if marker persistence failed.
             }
-            try {
-                ownership.requireLock();
-                store.delete();
-                deleted = true;
-            } catch (IOException ignored) {
-                // A durable pending marker still blocks this record from resuming.
-            }
+            boolean deleted = deleteCredential();
             return marked || deleted;
         }
         return true;
@@ -415,6 +441,8 @@ final class SessionCoordinator implements AutoCloseable {
     }
 
     static final class Rejected extends IOException { }
+
+    static final class ReferencePending extends IOException { }
 
     private static final class StorageUnavailable extends IOException { }
 
@@ -489,7 +517,8 @@ final class SessionCoordinator implements AutoCloseable {
     record Result(int status, String body) {
         @Override public String toString() { return "Result[status=" + status + ", body=[redacted]]"; }
     }
-    record Logout(boolean invalidated, boolean revoked, boolean deleted, UUID sessionId) {
+    record Logout(boolean invalidated, boolean revoked, boolean deleted, UUID sessionId, boolean referencePending) {
+        static Logout deferred() { return new Logout(true, false, false, null, true); }
         @Override public String toString() { return "Logout[redacted]"; }
     }
     private record Active(UUID sessionId, String accessToken, UUID generation, Instant expiresAt, Instant refreshAt) {

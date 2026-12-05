@@ -2,7 +2,6 @@ package com.lifeos.taskgoal.task;
 
 import com.lifeos.taskgoal.authorization.TaskAccessService;
 import com.lifeos.taskgoal.authorization.TaskSubject;
-import com.lifeos.taskgoal.authorization.TaskSubject;
 import com.lifeos.taskgoal.task.dto.CreateTaskRequest;
 import com.lifeos.taskgoal.task.dto.TaskResponse;
 import com.lifeos.taskgoal.task.dto.UpdateTaskRequest;
@@ -14,10 +13,13 @@ import com.lifeos.taskgoal.task.idempotency.TaskIdempotencyUnavailableException;
 import com.lifeos.taskgoal.task.idempotency.TaskVersionPrecondition;
 import com.lifeos.taskgoal.task.idempotency.TaskVersionPreconditionRequiredException;
 import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.data.domain.Limit;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -27,6 +29,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /** HTTP boundary for the owner-scoped versioned Task lifecycle. */
@@ -58,8 +61,10 @@ public class TaskController {
 
     @GetMapping("/api/v1/tasks")
     public List<TaskResponse> listAll(
-            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorizationHeader) {
-        return service.listAll(authenticate(authorizationHeader)).stream().map(TaskResponse::from).toList();
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorizationHeader,
+            @RequestParam(name = "limit", required = false) @Min(1) @Max(100) Integer limit) {
+        return service.listAll(authenticate(authorizationHeader), limit == null ? Limit.unlimited() : Limit.of(limit))
+                .stream().map(TaskResponse::from).toList();
     }
 
     @GetMapping("/api/v1/tasks/{taskId}")

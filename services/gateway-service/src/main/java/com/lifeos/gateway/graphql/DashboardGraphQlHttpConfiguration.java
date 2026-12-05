@@ -38,7 +38,6 @@ class DashboardGraphQlHttpConfiguration {
     private static final int MAX_BYTES = 64 * 1024;
     private static final int MAX_BUFFERS = 64;
     private static final String DASHBOARD_V1 = "DashboardV1";
-    private static final String INVALID_REQUEST = "Invalid GraphQL request";
 
     @Bean
     GraphQlHttpHandler graphQlHttpHandler(WebGraphQlHandler handler, ObjectMapper mapper) throws IOException {
@@ -52,7 +51,7 @@ class DashboardGraphQlHttpConfiguration {
                 } catch (RequestRejected exception) {
                     return ServerResponse.status(exception.status)
                             .contentType(MediaType.APPLICATION_JSON)
-                            .body(error(exception.getMessage()));
+                            .body(Map.of("errors", List.of(exception.error.asError().toSpecification())));
                 }
             }
         };
@@ -100,7 +99,7 @@ class DashboardGraphQlHttpConfiguration {
                 throw requestTooLarge();
             }
             if (!requestBuffers.tryAcquire()) {
-                throw new RequestRejected(HttpStatus.SERVICE_UNAVAILABLE, "GraphQL request capacity exceeded");
+                throw new RequestRejected(HttpStatus.SERVICE_UNAVAILABLE, DashboardGraphQlError.REQUEST_CAPACITY_EXCEEDED);
             }
             try {
                 byte[] bytes = input.getBody().readNBytes(MAX_BYTES + 1);
@@ -130,7 +129,7 @@ class DashboardGraphQlHttpConfiguration {
             if (body.has("operationId")) {
                 if (!DASHBOARD_V1.equals(text(body, "operationId"))
                         || body.has("query") || (name != null && !DASHBOARD_V1.equals(name))) {
-                    throw invalidRequest();
+                    throw new RequestRejected(HttpStatus.BAD_REQUEST, DashboardGraphQlError.INVALID_OPERATION);
                 }
                 query = dashboardV1;
                 name = DASHBOARD_V1;
@@ -192,20 +191,22 @@ class DashboardGraphQlHttpConfiguration {
     }
 
     private static RequestRejected invalidRequest() {
-        return new RequestRejected(HttpStatus.BAD_REQUEST, INVALID_REQUEST);
+        return new RequestRejected(HttpStatus.BAD_REQUEST, DashboardGraphQlError.INVALID_REQUEST);
     }
 
     private static RequestRejected requestTooLarge() {
-        return new RequestRejected(HttpStatus.PAYLOAD_TOO_LARGE, "GraphQL request exceeds the size limit");
+        return new RequestRejected(HttpStatus.PAYLOAD_TOO_LARGE, DashboardGraphQlError.REQUEST_TOO_LARGE);
     }
 
     private static final class RequestRejected extends RuntimeException {
 
         private final HttpStatus status;
 
-        RequestRejected(HttpStatus status, String message) {
-            super(message);
+        private final DashboardGraphQlError error;
+
+        RequestRejected(HttpStatus status, DashboardGraphQlError error) {
             this.status = status;
+            this.error = error;
         }
     }
 

@@ -22,7 +22,9 @@ import com.lifeos.taskgoal.authorization.TaskAuthorizationActions;
 import com.lifeos.taskgoal.authorization.TaskAuthorizationDenied;
 import com.lifeos.taskgoal.authorization.TaskSubject;
 import com.lifeos.taskgoal.task.idempotency.TaskCommandIdempotencyRepository;
+import java.util.List;
 import java.util.UUID;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -116,6 +118,35 @@ class TaskLifecycleIntegrationTest {
                 .authorize(eq(subject), eq(TaskAuthorizationActions.CREATE), org.mockito.ArgumentMatchers.any());
         verify(accessService).authorize(eq(subject), eq(TaskAuthorizationActions.LIST), org.mockito.ArgumentMatchers.any());
         verify(accessService).authorize(eq(subject), eq(TaskAuthorizationActions.READ), org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void limitedListReturnsOnlyTheFirstPageOfTheAuthenticatedScope() throws Exception {
+        var history = IntStream.range(0, 102)
+                .mapToObj(index -> new Task(UUID.randomUUID(), "Task " + index, subject.accountId(), subject.tenantId()))
+                .toList();
+        taskRepository.saveAll(history);
+        taskRepository.saveAllAndFlush(List.of(
+                new Task(UUID.randomUUID(), "Other account", UUID.randomUUID(), subject.tenantId()),
+                new Task(UUID.randomUUID(), "Other tenant", subject.accountId(), "another-tenant")));
+
+        var all = mockMvc.perform(get("/api/v1/tasks").header("Authorization", BEARER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(102))
+                .andReturn();
+        var page = mockMvc.perform(get("/api/v1/tasks").param("limit", "100").header("Authorization", BEARER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(100))
+                .andReturn();
+        var allRows = objectMapper.readTree(all.getResponse().getContentAsByteArray());
+        var pageRows = objectMapper.readTree(page.getResponse().getContentAsByteArray());
+        assertThat(pageRows).containsExactlyElementsOf(IntStream.range(0, 100).mapToObj(allRows::get).toList());
+        assertThat(all.getResponse().getContentAsString()).doesNotContain("Other account", "Other tenant");
+
+        for (String invalid : List.of("0", "101")) {
+            mockMvc.perform(get("/api/v1/tasks").param("limit", invalid).header("Authorization", BEARER))
+                    .andExpect(status().isBadRequest());
+        }
     }
 
     @Test

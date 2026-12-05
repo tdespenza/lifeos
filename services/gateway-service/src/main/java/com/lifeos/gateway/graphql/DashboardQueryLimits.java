@@ -2,8 +2,10 @@ package com.lifeos.gateway.graphql;
 
 import graphql.ExecutionResult;
 import graphql.ExecutionResultImpl;
-import graphql.GraphqlErrorBuilder;
+import graphql.GraphQLError;
 import graphql.execution.AbortExecutionException;
+import graphql.execution.NonNullableValueCoercedAsNullException;
+import graphql.execution.UnknownOperationException;
 import graphql.execution.instrumentation.InstrumentationContext;
 import graphql.execution.instrumentation.InstrumentationState;
 import graphql.execution.instrumentation.SimplePerformantInstrumentation;
@@ -16,7 +18,9 @@ import graphql.language.InlineFragment;
 import graphql.language.NodeUtil;
 import graphql.language.OperationDefinition;
 import graphql.language.SelectionSet;
+import graphql.schema.CoercingParseValueException;
 import graphql.validation.ValidationError;
+import graphql.validation.ValidationErrorType;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -47,12 +51,36 @@ class DashboardQueryLimits extends SimplePerformantInstrumentation {
         if (result.getErrors().isEmpty()) {
             return CompletableFuture.completedFuture(result);
         }
-        var error = GraphqlErrorBuilder.newError()
-                .message(result.isDataPresent() ? "GraphQL execution failed" : "Invalid GraphQL request")
-                .build();
-        return CompletableFuture.completedFuture(result.isDataPresent()
-                ? new ExecutionResultImpl(result.getData(), List.of(error))
-                : new ExecutionResultImpl(error));
+        if (result.isDataPresent()) {
+            return CompletableFuture.completedFuture(new ExecutionResultImpl(
+                    result.getData(), List.of(DashboardGraphQlError.EXECUTION_FAILED.asError())));
+        }
+        var error = requestError(result.getErrors().getFirst());
+        return CompletableFuture.completedFuture(new ExecutionResultImpl(error.asError()));
+    }
+
+    private static DashboardGraphQlError requestError(GraphQLError error) {
+        if (error.getExtensions() != null && DashboardGraphQlError.QUERY_LIMIT_EXCEEDED.name()
+                .equals(error.getExtensions().get("code"))) {
+            return DashboardGraphQlError.QUERY_LIMIT_EXCEEDED;
+        }
+        if (error instanceof UnknownOperationException) {
+            return DashboardGraphQlError.INVALID_OPERATION;
+        }
+        if (error instanceof CoercingParseValueException || error instanceof NonNullableValueCoercedAsNullException) {
+            return DashboardGraphQlError.INVALID_INPUT;
+        }
+        if (error instanceof ValidationError validation
+                && validation.getValidationErrorType() instanceof ValidationErrorType type) {
+            return switch (type) {
+                case UnknownOperation, DuplicateOperationName, LoneAnonymousOperationViolation ->
+                        DashboardGraphQlError.INVALID_OPERATION;
+                case WrongType, VariableTypeMismatch, BadValueForDefaultArg, NullValueForNonNullArgument ->
+                        DashboardGraphQlError.INVALID_INPUT;
+                default -> DashboardGraphQlError.INVALID_REQUEST;
+            };
+        }
+        return DashboardGraphQlError.INVALID_REQUEST;
     }
 
     private static final class Budget {
@@ -60,7 +88,7 @@ class DashboardQueryLimits extends SimplePerformantInstrumentation {
         private final Map<String, FragmentDefinition> fragments;
         private int remainingSelections = MAX_EXPANDED_SELECTIONS;
         private int remainingFields = MAX_COMPLEXITY;
-        private boolean dashboardSelected;
+        private String dashboardKey;
 
         Budget(Map<String, FragmentDefinition> fragments) {
             this.fragments = fragments;
@@ -80,10 +108,10 @@ class DashboardQueryLimits extends SimplePerformantInstrumentation {
                             throw rejected();
                         }
                         if (depth == 1 && field.getName().equals("dashboard")) {
-                            if (dashboardSelected) {
+                            if (dashboardKey != null && !dashboardKey.equals(field.getResultKey())) {
                                 throw rejected();
                             }
-                            dashboardSelected = true;
+                            dashboardKey = field.getResultKey();
                         }
                         visit(field.getSelectionSet(), depth + 1);
                     }
@@ -100,7 +128,7 @@ class DashboardQueryLimits extends SimplePerformantInstrumentation {
         }
 
         private static AbortExecutionException rejected() {
-            return new AbortExecutionException("Invalid GraphQL request");
+            return new AbortExecutionException(List.of(DashboardGraphQlError.QUERY_LIMIT_EXCEEDED.asError()));
         }
     }
 }

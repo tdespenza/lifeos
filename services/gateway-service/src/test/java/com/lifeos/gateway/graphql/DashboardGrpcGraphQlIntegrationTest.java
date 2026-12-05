@@ -1,9 +1,13 @@
 package com.lifeos.gateway.graphql;
 
 import static com.lifeos.gateway.graphql.DashboardGraphQlContractTest.CORRELATION;
+import static com.lifeos.gateway.graphql.DashboardGraphQlContractTest.OTHER_ACCOUNT;
+import static com.lifeos.gateway.graphql.DashboardGraphQlContractTest.OTHER_TOKEN;
 import static com.lifeos.gateway.graphql.DashboardGraphQlContractTest.SUBJECT;
 import static com.lifeos.gateway.graphql.DashboardGraphQlContractTest.TOKEN;
 import static com.lifeos.gateway.graphql.DashboardGraphQlContractTest.V1;
+import static com.lifeos.gateway.graphql.DashboardGraphQlContractTest.assertAvailability;
+import static com.lifeos.gateway.graphql.DashboardGraphQlContractTest.source;
 import static com.lifeos.gateway.graphql.DashboardGraphQlContractTest.subject;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
@@ -22,6 +26,7 @@ import com.lifeos.grpc.v1.FinanceMetricsServiceGrpc;
 import com.lifeos.grpc.v1.ScopedDashboardRequest;
 import com.lifeos.grpc.v1.TaskMetrics;
 import com.lifeos.grpc.v1.TaskMetricsServiceGrpc;
+import io.grpc.BindableService;
 import io.grpc.Context;
 import io.grpc.Contexts;
 import io.grpc.ManagedChannel;
@@ -35,6 +40,8 @@ import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import java.io.IOException;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -62,14 +69,12 @@ import org.springframework.test.web.servlet.MockMvc;
 @AutoConfigureMockMvc
 class DashboardGrpcGraphQlIntegrationTest {
 
-    private static final String OTHER_TOKEN = "Bearer another-dashboard-token-synthetic";
     private static final String WORKLOAD = "synthetic-workload-credential";
-    private static final String OTHER_ACCOUNT = "00000000-0000-4000-8000-000000000002";
     private static final Timestamp OBSERVED = Timestamp.newBuilder().setSeconds(1_700_000_000L).build();
     private static final Context.Key<Metadata> HEADERS = Context.key("test-source-headers");
     private static final ConcurrentLinkedQueue<SourceRequest> CALLS = new ConcurrentLinkedQueue<>();
 
-    private static Server server;
+    private static final List<Server> SERVERS = new ArrayList<>();
     private static volatile CountDownLatch financeCancelled;
 
     @Autowired
@@ -88,46 +93,42 @@ class DashboardGrpcGraphQlIntegrationTest {
     private GatewayRateLimiter rateLimiter;
 
     static DashboardGrpcClient dashboardGrpcClient() throws IOException {
-        String name = InProcessServerBuilder.generateName();
-        server = InProcessServerBuilder.forName(name).directExecutor()
-                .intercept(new CaptureMetadata())
-                .addService(new TaskMetricsServiceGrpc.TaskMetricsServiceImplBase() {
-                    @Override
-                    public void getMetrics(ScopedDashboardRequest request, StreamObserver<TaskMetrics> response) {
-                        capture("tasks", request);
-                        int count = request.getAccountId().equals(OTHER_ACCOUNT) ? 8 : 5;
-                        response.onNext(TaskMetrics.newBuilder().setTotal(count).setObservedAt(OBSERVED).build());
-                        response.onCompleted();
-                    }
-                })
-                .addService(new CalendarMetricsServiceGrpc.CalendarMetricsServiceImplBase() {
-                    @Override
-                    public void getMetrics(ScopedDashboardRequest request, StreamObserver<CalendarMetrics> response) {
-                        capture("calendar", request);
-                        response.onNext(CalendarMetrics.newBuilder().setEventCount(4)
-                                .setObservedAt(OBSERVED.toBuilder().setNanos(-1)).build());
-                        response.onCompleted();
-                    }
-                })
-                .addService(new FinanceMetricsServiceGrpc.FinanceMetricsServiceImplBase() {
-                    @Override
-                    public void getMetrics(ScopedDashboardRequest request, StreamObserver<FinanceMetrics> response) {
-                        capture("finance", request);
-                        var cancelled = financeCancelled;
-                        if (cancelled != null) {
-                            ((ServerCallStreamObserver<FinanceMetrics>) response).setOnCancelHandler(cancelled::countDown);
-                            return;
-                        }
-                        response.onNext(FinanceMetrics.newBuilder().setBudgetCount(3).build());
-                        response.onCompleted();
-                    }
-                })
-                .build().start();
+        var task = startSource(new TaskMetricsServiceGrpc.TaskMetricsServiceImplBase() {
+            @Override
+            public void getMetrics(ScopedDashboardRequest request, StreamObserver<TaskMetrics> response) {
+                capture("tasks", request);
+                int count = request.getAccountId().equals(OTHER_ACCOUNT) ? 8 : 5;
+                response.onNext(TaskMetrics.newBuilder().setTotal(count).setObservedAt(OBSERVED).build());
+                response.onCompleted();
+            }
+        });
+        var calendar = startSource(new CalendarMetricsServiceGrpc.CalendarMetricsServiceImplBase() {
+            @Override
+            public void getMetrics(ScopedDashboardRequest request, StreamObserver<CalendarMetrics> response) {
+                capture("calendar", request);
+                response.onNext(CalendarMetrics.newBuilder().setEventCount(4)
+                        .setObservedAt(OBSERVED.toBuilder().setNanos(-1)).build());
+                response.onCompleted();
+            }
+        });
+        var finance = startSource(new FinanceMetricsServiceGrpc.FinanceMetricsServiceImplBase() {
+            @Override
+            public void getMetrics(ScopedDashboardRequest request, StreamObserver<FinanceMetrics> response) {
+                capture("finance", request);
+                var cancelled = financeCancelled;
+                if (cancelled != null) {
+                    ((ServerCallStreamObserver<FinanceMetrics>) response).setOnCancelHandler(cancelled::countDown);
+                    return;
+                }
+                response.onNext(FinanceMetrics.newBuilder().setBudgetCount(3).setTransactionCount(7).build());
+                response.onCompleted();
+            }
+        });
         var properties = new DashboardGrpcProperties();
         for (var service : List.of(properties.getTask(), properties.getCalendar(), properties.getFinance())) {
             service.setWorkloadToken(WORKLOAD);
         }
-        return new DashboardGrpcClient(properties, channel(name), channel(name), channel(name));
+        return new DashboardGrpcClient(properties, task, calendar, finance);
     }
 
     @BeforeEach
@@ -139,8 +140,9 @@ class DashboardGrpcGraphQlIntegrationTest {
 
     @AfterAll
     static void stop() throws InterruptedException {
-        if (server != null) {
-            server.shutdownNow().awaitTermination(2, TimeUnit.SECONDS);
+        SERVERS.forEach(Server::shutdownNow);
+        for (Server server : SERVERS) {
+            assertThat(server.awaitTermination(2, TimeUnit.SECONDS)).isTrue();
         }
     }
 
@@ -152,9 +154,12 @@ class DashboardGrpcGraphQlIntegrationTest {
         assertThat(second.path("status").asText()).isEqualTo("COMPLETE");
         assertThat(first.path("tasks").path("total").asInt()).isEqualTo(5);
         assertThat(second.path("tasks").path("total").asInt()).isEqualTo(8);
-        assertThat(first.path("sources").get(0).path("observedAt").asText()).isEqualTo("2023-11-14T22:13:20Z");
-        assertThat(first.path("sources").get(1).path("observedAt").isNull()).isTrue();
-        assertThat(first.path("sources").get(2).path("observedAt").isNull()).isTrue();
+        assertThat(first.at("/finance/transactionCount").asInt()).isEqualTo(7);
+        assertAvailability(first);
+        assertAvailability(second);
+        assertThat(source(first, "tasks").path("observedAt").asText()).isEqualTo("2023-11-14T22:13:20Z");
+        assertThat(source(first, "calendar").path("observedAt").isNull()).isTrue();
+        assertThat(source(first, "finance").path("observedAt").isNull()).isTrue();
         assertThat(CALLS).hasSize(6);
         for (String account : List.of(SUBJECT.accountId().toString(), OTHER_ACCOUNT)) {
             assertThat(CALLS.stream().filter(call -> call.request().getAccountId().equals(account)))
@@ -179,9 +184,12 @@ class DashboardGrpcGraphQlIntegrationTest {
             assertThat(partial.path("status").asText()).isEqualTo("PARTIAL");
             assertThat(partial.path("tasks").path("total").asInt()).isEqualTo(5);
             assertThat(partial.path("calendar").path("eventCount").asInt()).isEqualTo(4);
-            assertThat(partial.path("sources").get(2).path("status").asText()).isEqualTo("UNAVAILABLE");
+            assertAvailability(partial, "finance");
             assertThat(cancellation.await(2, TimeUnit.SECONDS)).isTrue();
             assertThat(CALLS).hasSize(3);
+            assertThat(CALLS).filteredOn(call -> call.source().equals("finance")).singleElement()
+                    .satisfies(call -> assertThat(call.deadlineRemaining())
+                            .isNotNull().isPositive().isLessThanOrEqualTo(Duration.ofMillis(800)));
         } finally {
             financeCancelled = null;
         }
@@ -197,14 +205,19 @@ class DashboardGrpcGraphQlIntegrationTest {
         return json.readTree(body).path("data").path("dashboard");
     }
 
-    private static ManagedChannel channel(String name) {
+    private static ManagedChannel startSource(BindableService service) throws IOException {
+        String name = InProcessServerBuilder.generateName();
+        SERVERS.add(InProcessServerBuilder.forName(name).directExecutor().intercept(new CaptureMetadata())
+                .addService(service).build().start());
         return InProcessChannelBuilder.forName(name).directExecutor().disableRetry().build();
     }
 
     private static void capture(String source, ScopedDashboardRequest request) {
         Metadata headers = HEADERS.get();
+        var deadline = Context.current().getDeadline();
         CALLS.add(new SourceRequest(source, request, headers.get(metadataKey("x-lifeos-workload-token")),
-                headers.get(metadataKey("authorization")), headers.get(metadataKey("traceparent"))));
+                headers.get(metadataKey("authorization")), headers.get(metadataKey("traceparent")),
+                deadline == null ? null : Duration.ofNanos(deadline.timeRemaining(TimeUnit.NANOSECONDS))));
     }
 
     private static Metadata.Key<String> metadataKey(String key) {
@@ -221,5 +234,5 @@ class DashboardGrpcGraphQlIntegrationTest {
     }
 
     private record SourceRequest(String source, ScopedDashboardRequest request, String workload,
-                                 String authorization, String traceparent) {}
+                                 String authorization, String traceparent, Duration deadlineRemaining) {}
 }

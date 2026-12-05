@@ -10,6 +10,7 @@ import com.lifeos.taskgoal.task.idempotency.TaskCommandOperation;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.data.domain.Limit;
 import org.springframework.stereotype.Service;
 
 /** Task lifecycle application service; public ownership facts are never accepted from a caller. */
@@ -54,11 +55,11 @@ public class TaskService {
         }
     }
 
-    public List<Task> listAll(TaskSubject subject) {
+    public List<Task> listAll(TaskSubject subject, Limit limit) {
         accessService.authorize(
                 subject, TaskAuthorizationActions.LIST, TaskAuthorizationResource.forCollection(subject.tenantId()));
         return repository.findAllByOwnerAccountIdAndTenantIdOrderByCreatedAtAscIdAsc(
-                subject.accountId(), subject.tenantId());
+                subject.accountId(), subject.tenantId(), limit);
     }
 
     public Task get(TaskSubject subject, UUID taskId) {

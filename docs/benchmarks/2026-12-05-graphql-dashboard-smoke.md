@@ -6,13 +6,15 @@ through a temporary Unix socket. Every sample opens a new socket and measures th
 connection through receipt of the full response. Payload sizes count JSON body bytes only.
 Authentication and rate-limit decisions use controlled doubles. The default REST adapter builds
 the actual requests and consumes synthetic source responses through the JDK body handler.
+The Task fixture serves the first 100 rows of a 2,500-row history. Finance uses the producers'
+`items` envelope for both pages.
 
 Run with a Java 25 toolchain. The fixture uses four concurrent HTTP callers, eight permits per
 source, and a circuit failure threshold of 100 so every measured stall exercises the deadline.
 It warms up with 20 complete requests, then measures 120 complete requests and 24 requests with a
 stalled Finance transaction read. The fixture configures a 500 ms aggregate deadline and a 1,200 ms
-source budget. It checks the response status and completion state on every request. Percentiles are
-nearest rank.
+source budget. It checks the response status and completion state on every request. The median
+stalled-response latency must fall between 400 ms and 900 ms. Percentiles are nearest rank.
 
 ```bash
 LIFEOS_DASHBOARD_BENCHMARK=1 \
@@ -24,8 +26,8 @@ LIFEOS_GATEWAY_UPSTREAM_FAILURE_THRESHOLD=100 \
 
 | Scenario | Samples | p50 | p95 | p99 | JSON payload |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| All sources available | 120 | 5.78 ms | 10.94 ms | 12.83 ms | 513 bytes |
-| Finance transaction read stalled | 24 | 507.67 ms | 511.25 ms | 511.31 ms | 518 bytes |
+| All sources available | 120 | 5.06 ms | 10.69 ms | 12.67 ms | 518 bytes |
+| Finance transaction read stalled | 24 | 507.80 ms | 517.99 ms | 518.10 ms | 523 bytes |
 
 Every forced stall returned `PARTIAL`. The measurements cover gateway HTTP, GraphQL execution,
 composition, and response serialization with synthetic dependency timing. Deployment latency,

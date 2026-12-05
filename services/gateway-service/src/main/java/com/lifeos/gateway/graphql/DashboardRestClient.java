@@ -49,15 +49,15 @@ class DashboardRestClient implements AutoCloseable {
     DashboardRestClient(HttpClient client, ObjectMapper mapper, URI taskUpstream, URI calendarUpstream, URI financeUpstream) {
         this.client = client;
         this.reader = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-        this.tasks = taskUpstream.resolve("/api/v1/tasks");
+        this.tasks = taskUpstream.resolve("/api/v1/tasks?limit=" + MAX_SOURCE_ROWS);
         this.calendar = calendarUpstream.resolve("/api/v1/calendar/events?limit=" + MAX_SOURCE_ROWS);
-        this.budgets = financeUpstream.resolve("/api/v1/finance/budgets?page=0&size=" + MAX_SOURCE_ROWS);
-        this.transactions = financeUpstream.resolve("/api/v1/finance/transactions?page=0&size=" + MAX_SOURCE_ROWS);
+        this.budgets = financeUpstream.resolve("/api/v1/finance/budgets?page=0&pageSize=" + MAX_SOURCE_ROWS);
+        this.transactions = financeUpstream.resolve("/api/v1/finance/transactions?page=0&pageSize=" + MAX_SOURCE_ROWS);
     }
 
     Observed<DashboardSnapshot.TaskMetrics> tasks(String authorization, String correlationId, long deadline)
             throws Exception {
-        JsonNode rows = rows(tasks, authorization, correlationId, deadline);
+        JsonNode rows = read(tasks, authorization, correlationId, deadline);
         int count = count(rows);
         int active = 0;
         int completed = 0;
@@ -78,18 +78,18 @@ class DashboardRestClient implements AutoCloseable {
 
     Observed<DashboardSnapshot.CalendarMetrics> calendar(String authorization, String correlationId, long deadline)
             throws Exception {
-        int count = count(rows(calendar, authorization, correlationId, deadline));
+        int count = count(read(calendar, authorization, correlationId, deadline));
         return new Observed<>(new DashboardSnapshot.CalendarMetrics(count, "AVAILABLE"), null);
     }
 
     Observed<DashboardSnapshot.FinanceMetrics> finance(String authorization, String correlationId, long deadline)
             throws Exception {
-        int budgetCount = count(rows(budgets, authorization, correlationId, deadline));
-        int transactionCount = count(rows(transactions, authorization, correlationId, deadline));
+        int budgetCount = count(read(budgets, authorization, correlationId, deadline).path("items"));
+        int transactionCount = count(read(transactions, authorization, correlationId, deadline).path("items"));
         return new Observed<>(new DashboardSnapshot.FinanceMetrics(budgetCount, transactionCount, "AVAILABLE"), null);
     }
 
-    private JsonNode rows(URI uri, String authorization, String correlationId, long deadline) throws Exception {
+    private JsonNode read(URI uri, String authorization, String correlationId, long deadline) throws Exception {
         var request = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofNanos(DashboardAggregationService.remainingNanos(deadline)))
                 .header(HttpHeaders.AUTHORIZATION, authorization)
@@ -105,12 +105,7 @@ class DashboardRestClient implements AutoCloseable {
             if (response.statusCode() != 200) {
                 throw new IOException("Dashboard source rejected the read");
             }
-            JsonNode body = reader.readTree(response.body());
-            JsonNode rows = body.isArray() ? body : body.path("content");
-            if (!rows.isArray()) {
-                throw new IOException("Invalid dashboard source response");
-            }
-            return rows;
+            return reader.readTree(response.body());
         } catch (ExecutionException exception) {
             if (exception.getCause() instanceof HttpTimeoutException timeout) {
                 throw timeout;
@@ -122,6 +117,9 @@ class DashboardRestClient implements AutoCloseable {
     }
 
     private static int count(JsonNode rows) throws IOException {
+        if (!rows.isArray()) {
+            throw new IOException("Invalid dashboard source response");
+        }
         int count = Math.min(MAX_SOURCE_ROWS, rows.size());
         for (int index = 0; index < count; index++) {
             if (!rows.get(index).isObject()) {

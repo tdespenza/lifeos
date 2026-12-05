@@ -1,11 +1,13 @@
 package com.lifeos.gateway.graphql;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.ArgumentMatchers.notNull;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
@@ -18,7 +20,9 @@ import com.lifeos.gateway.auth.GatewayAuthenticationClient;
 import com.lifeos.gateway.auth.GatewayAuthenticationFailureException;
 import com.lifeos.gateway.ratelimit.GatewayRateLimitExceededException;
 import com.lifeos.gateway.ratelimit.GatewayRateLimiter;
+import com.lifeos.gateway.routing.GatewayUpstreamResilience;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.observation.ObservationRegistry;
 import java.io.IOException;
 import java.net.StandardProtocolFamily;
 import java.net.URI;
@@ -32,7 +36,9 @@ import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,6 +60,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -67,6 +74,7 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.core.env.MapPropertySource;
+import org.springframework.graphql.MediaTypes;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ContextConfiguration;
@@ -93,6 +101,8 @@ import org.springframework.test.web.servlet.MvcResult;
 class DashboardGraphQlContractTest {
 
     static final String TOKEN = "Bearer dashboard-token-synthetic";
+    static final String OTHER_TOKEN = "Bearer another-dashboard-token-synthetic";
+    static final String OTHER_ACCOUNT = "00000000-0000-4000-8000-000000000002";
     static final String CORRELATION = "00000000-0000-4000-8000-000000000123";
     static final String V1 = """
             {"operationId":"DashboardV1","variables":{"periodDays":999}}""";
@@ -101,6 +111,9 @@ class DashboardGraphQlContractTest {
     private static final String EVENTS = "/api/v1/calendar/events";
     private static final String BUDGETS = "/api/v1/finance/budgets";
     private static final String TRANSACTIONS = "/api/v1/finance/transactions";
+    private static final URI TASK_ORIGIN = URI.create("http://dashboard-task.invalid");
+    private static final URI CALENDAR_ORIGIN = URI.create("http://dashboard-calendar.invalid");
+    private static final URI FINANCE_ORIGIN = URI.create("http://dashboard-finance.invalid");
     private static final String SOURCE_DETAIL = "synthetic-private-source-detail";
     private static final RestFixture SOURCES = new RestFixture();
 
@@ -117,7 +130,13 @@ class DashboardGraphQlContractTest {
     private SocketDirectory socket;
 
     @Autowired
-    private DashboardAggregationService aggregation;
+    private GatewayUpstreamResilience resilience;
+
+    @Autowired
+    private ObservationRegistry observations;
+
+    @Autowired
+    private ObjectProvider<DashboardGrpcClient> grpc;
 
     @TestBean
     private DashboardRestClient dashboardRestClient;
@@ -129,13 +148,14 @@ class DashboardGraphQlContractTest {
     private GatewayRateLimiter rateLimiter;
 
     static DashboardRestClient dashboardRestClient() {
-        URI upstream = URI.create("http://dashboard-private.invalid");
-        return new DashboardRestClient(SOURCES.client(), new ObjectMapper(), upstream, upstream, upstream);
+        return new DashboardRestClient(SOURCES.client(), new ObjectMapper(),
+                TASK_ORIGIN, CALENDAR_ORIGIN, FINANCE_ORIGIN);
     }
 
     @BeforeEach
     void authenticate() {
         when(authenticationClient.authenticate(TOKEN)).thenReturn(SUBJECT);
+        when(authenticationClient.authenticate(OTHER_TOKEN)).thenReturn(subject(OTHER_ACCOUNT));
         when(authenticationClient.authenticate(null)).thenThrow(new GatewayAuthenticationFailureException());
     }
 
@@ -147,42 +167,60 @@ class DashboardGraphQlContractTest {
 
     @Test
     void persistedPostPreservesScopeAndReturnsAllSources() throws Exception {
-        var reply = postDashboard(V1, TOKEN);
-        assertThat(reply.getResponse().getStatus()).isEqualTo(200);
-        assertThat(reply.getResponse().getHeader("X-Correlation-ID")).isEqualTo(CORRELATION);
-        var result = dashboard(reply);
-        assertThat(result.path("periodDays").asInt()).isEqualTo(90);
-        assertThat(result.path("status").asText()).isEqualTo("COMPLETE");
-        assertThat(result.path("tasks").path("completed").asInt()).isEqualTo(1);
-        assertThat(result.path("calendar").path("eventCount").asInt()).isEqualTo(1);
-        assertThat(result.path("finance").path("budgetCount").asInt()).isEqualTo(1);
-        assertThat(result.path("finance").path("transactionCount").asInt()).isEqualTo(1);
-        assertThat(result.path("sources")).hasSize(3);
-        for (var source : result.path("sources")) {
-            assertThat(source.path("status").asText()).isEqualTo("AVAILABLE");
-            assertThat(source.get("observedAt").isNull()).isTrue();
-        }
-        assertThat(SOURCES.calls).extracting(request -> request.uri().getPath())
-                .containsExactlyInAnyOrder(TASKS, EVENTS, BUDGETS, TRANSACTIONS);
-        assertThat(SOURCES.calls).allSatisfy(request -> {
-            assertThat(request.headers().firstValue("Authorization")).contains(TOKEN);
-            assertThat(request.headers().firstValue("X-Correlation-ID")).contains(CORRELATION);
-        });
-        verify(rateLimiter).check(any(), any(), isNull());
-        verify(rateLimiter).check(any(), any(), notNull());
+        var firstReply = postDashboard(V1, TOKEN);
+        assertThat(firstReply.getResponse().getStatus()).isEqualTo(200);
+        assertThat(firstReply.getResponse().getHeader("X-Correlation-ID")).isEqualTo(CORRELATION);
+        var first = dashboard(firstReply);
+        assertThat(first.path("periodDays").asInt()).isEqualTo(90);
+        assertThat(first.path("status").asText()).isEqualTo("COMPLETE");
+        assertThat(first.at("/tasks/total").asInt()).isEqualTo(100);
+        assertThat(first.at("/tasks/active").asInt()).isEqualTo(99);
+        assertThat(first.at("/tasks/completed").asInt()).isEqualTo(1);
+        assertThat(first.at("/calendar/eventCount").asInt()).isEqualTo(100);
+        assertThat(first.at("/finance/budgetCount").asInt()).isEqualTo(2);
+        assertThat(first.at("/finance/transactionCount").asInt()).isEqualTo(3);
+        assertAvailability(first);
+        assertThat(first.path("sources")).allSatisfy(source -> assertThat(source.path("observedAt").isNull()).isTrue());
+        assertRestReads(TOKEN);
+
+        SOURCES.calls.clear();
+        var secondReply = postDashboard(V1.replace("999", "0"), OTHER_TOKEN);
+        assertThat(secondReply.getResponse().getStatus()).isEqualTo(200);
+        var second = dashboard(secondReply);
+        assertThat(second.path("periodDays").asInt()).isEqualTo(1);
+        assertThat(second.path("status").asText()).isEqualTo("COMPLETE");
+        assertThat(second.at("/tasks/total").asInt()).isEqualTo(2);
+        assertThat(second.at("/tasks/active").asInt()).isEqualTo(2);
+        assertThat(second.at("/tasks/completed").asInt()).isZero();
+        assertThat(second.at("/calendar/eventCount").asInt()).isEqualTo(4);
+        assertThat(second.at("/finance/budgetCount").asInt()).isEqualTo(5);
+        assertThat(second.at("/finance/transactionCount").asInt()).isEqualTo(6);
+        assertRestReads(OTHER_TOKEN);
+        verify(rateLimiter, times(2)).check(any(), any(), isNull());
+        verify(rateLimiter, times(2)).check(any(), any(), notNull());
     }
 
     @Test
     void validationAuthenticatesAndRejectsBeforeSourceCalls(CapturedOutput output) throws Exception {
         assertThat(postDashboard(V1, null).getResponse().getStatus()).isEqualTo(401);
-        assertThat(postDashboard("{\"operationId\":\"unknown\"}", TOKEN).getResponse().getStatus()).isEqualTo(400);
-        assertThat(postDashboard("{\"query\":", TOKEN).getResponse().getStatus()).isEqualTo(400);
+        assertRequestError(postDashboard("{\"operationId\":\"unknown\"}", TOKEN), 400, "INVALID_OPERATION");
+        assertRequestError(postDashboard("{\"query\":", TOKEN), 400, "INVALID_REQUEST");
+        assertRequestError(postDashboard(V1.replace("999", "\"untrusted\""), TOKEN), 200, "INVALID_INPUT");
+        assertRequestError(postDashboard(V1.replace("999", "\"untrusted\""), TOKEN,
+                MediaTypes.APPLICATION_GRAPHQL_RESPONSE), 400, "INVALID_INPUT");
+        var unknownOperation = Map.of("query", "query Known { dashboard { status } }", "operationName", "unknown");
+        assertRequestError(postDashboard(json.writeValueAsString(unknownOperation), TOKEN), 200, "INVALID_OPERATION");
 
-        String expensive = IntStream.range(0, 101).mapToObj(index -> "n" + index + ":status")
-                .collect(Collectors.joining(" ", "{ dashboard { ", " } }"));
-        var invalidQueries = List.of(
+        var invalidSelections = List.of(
                 "{ dashboard { " + SOURCE_DETAIL.replace('-', '_') + " } }",
                 "{ dashboard(accountId: \"untrusted\") { status } }",
+                "{ dashboard(periodDays: 10) { status } dashboard(periodDays: 20) { status } }");
+        for (String invalid : invalidSelections) {
+            assertRequestError(raw(invalid), 200, "INVALID_REQUEST");
+        }
+        String expensive = IntStream.range(0, 101).mapToObj(index -> "n" + index + ":status")
+                .collect(Collectors.joining(" ", "{ dashboard { ", " } }"));
+        var overLimit = List.of(
                 "{ left: dashboard { status } right: dashboard { status } }",
                 "query { ...First ...Second } fragment First on Query { dashboard {status} } "
                         + "fragment Second on Query { other: dashboard {status} }",
@@ -192,16 +230,60 @@ class DashboardGraphQlContractTest {
                 "query { dashboard { ...Cycle } } fragment Cycle on Dashboard { ...Cycle }",
                 "{ __schema { types { fields { type { ofType { ofType { ofType { ofType { name } } } } } } } } }",
                 expensive);
-        for (String invalid : invalidQueries) {
-            assertThat(raw(invalid).getResponse().getContentAsString())
-                    .contains("Invalid GraphQL request").doesNotContain(invalid, "accountId", "untrusted");
+        for (String invalid : overLimit) {
+            assertRequestError(raw(invalid), 200, "QUERY_LIMIT_EXCEEDED");
         }
         assertThat(SOURCES.calls).isEmpty();
         assertThat(output.getAll()).doesNotContain(TOKEN, SOURCE_DETAIL.replace('-', '_'));
-        var aliased = raw("query { ...View } fragment View on Query { dash: dashboard { status } }");
-        assertThat(json.readTree(aliased.getResponse().getContentAsByteArray()).at("/data/dash/status").asText())
-                .isEqualTo("COMPLETE");
-        assertThat(SOURCES.calls).hasSize(4);
+
+        var merged = raw("""
+                query { ...Tasks ...Calendar }
+                fragment Tasks on Query { view: dashboard { tasks { total } } }
+                fragment Calendar on Query { view: dashboard { calendar { eventCount } } }
+                """);
+        var result = json.readTree(merged.getResponse().getContentAsByteArray()).at("/data/view");
+        assertThat(result.at("/tasks/total").asInt()).isEqualTo(100);
+        assertThat(result.at("/calendar/eventCount").asInt()).isEqualTo(100);
+        assertRestReads(TOKEN);
+    }
+
+    private void assertRequestError(MvcResult reply, int status, String code) throws IOException {
+        assertThat(reply.getResponse().getStatus()).isEqualTo(status);
+        var body = reply.getResponse().getContentAsString();
+        assertThat(body).doesNotContain("accountId", "untrusted", SOURCE_DETAIL.replace('-', '_'));
+        var result = json.readTree(body);
+        assertThat(result.has("data")).isFalse();
+        assertThat(result.at("/errors/0/extensions/code").asText()).isEqualTo(code);
+        assertThat(result.at("/errors/0/extensions/classification").asText()).isEqualTo("ValidationError");
+    }
+
+    private static void assertRestReads(String token) {
+        assertThat(SOURCES.calls).extracting(request -> request.uri().toString()).containsExactlyInAnyOrder(
+                TASK_ORIGIN + TASKS + "?limit=100",
+                CALENDAR_ORIGIN + EVENTS + "?limit=100",
+                FINANCE_ORIGIN + BUDGETS + "?page=0&pageSize=100",
+                FINANCE_ORIGIN + TRANSACTIONS + "?page=0&pageSize=100");
+        assertThat(SOURCES.calls).allSatisfy(request -> {
+            assertThat(request.headers().firstValue("Authorization")).contains(token);
+            assertThat(request.headers().firstValue("X-Correlation-ID")).contains(CORRELATION);
+        });
+    }
+
+    static JsonNode source(JsonNode dashboard, String identifier) {
+        for (var source : dashboard.path("sources")) {
+            if (source.path("source").asText().equals(identifier)) {
+                return source;
+            }
+        }
+        throw new AssertionError("Missing dashboard source " + identifier);
+    }
+
+    static void assertAvailability(JsonNode dashboard, String... unavailable) {
+        assertThat(dashboard.path("sources")).hasSize(3);
+        for (String id : List.of("tasks", "calendar", "finance")) {
+            assertThat(source(dashboard, id).path("status").asText())
+                    .isEqualTo(List.of(unavailable).contains(id) ? "UNAVAILABLE" : "AVAILABLE");
+        }
     }
 
     @Test
@@ -226,29 +308,54 @@ class DashboardGraphQlContractTest {
         SOURCES.behaviors.put(TRANSACTIONS, blocked);
         var result = dashboard(postDashboard(V1, TOKEN));
         assertThat(result.path("status").asText()).isEqualTo("PARTIAL");
-        assertThat(result.path("tasks").path("total").asInt()).isEqualTo(1);
+        assertThat(result.path("tasks").path("total").asInt()).isEqualTo(100);
         assertThat(result.path("finance").path("budgetCount").asInt()).isZero();
-        assertThat(result.path("sources").get(2).path("status").asText()).isEqualTo("UNAVAILABLE");
+        assertAvailability(result, "finance");
+        assertRestDeadline(BUDGETS, Duration.ofMillis(500));
+        assertRestDeadline(TRANSACTIONS, Duration.ofMillis(500));
         assertThat(blocked.isCancelled()).isTrue();
         assertThat(meters.find("gateway.dashboard.source").tags("source", "finance", "outcome", "timeout")
                 .timer().count()).isPositive();
-        assertThat(output.getAll()).doesNotContain(TOKEN, SOURCE_DETAIL, "dashboard-private.invalid");
+        assertThat(output.getAll()).doesNotContain(TOKEN, SOURCE_DETAIL, FINANCE_ORIGIN.getHost());
+    }
+
+    @Test
+    void shorterSourceDeadlineBoundsTheOutgoingReadAndCancelsIt() throws Exception {
+        var sourceTimeout = Duration.ofMillis(200);
+        var bounded = aggregator(sourceTimeout, Duration.ofSeconds(2));
+        var blocked = new CompletableFuture<HttpResponse<byte[]>>();
+        SOURCES.behaviors.put(BUDGETS, blocked);
+        var result = bounded.aggregate(30, TOKEN, SUBJECT, CORRELATION);
+        assertThat(result.status()).isEqualTo(DashboardSnapshot.AggregateStatus.PARTIAL);
+        assertAvailability(json.valueToTree(result), "finance");
+        assertRestDeadline(BUDGETS, sourceTimeout);
+        assertThat(blocked.isCancelled()).isTrue();
+        assertThat(SOURCES.calls).noneMatch(request -> request.uri().getPath().equals(TRANSACTIONS));
+    }
+
+    private static void assertRestDeadline(String path, Duration maximum) {
+        assertThat(SOURCES.calls).filteredOn(request -> request.uri().getPath().equals(path))
+                .singleElement().satisfies(request ->
+                        assertThat(request.timeout().orElseThrow()).isPositive().isLessThanOrEqualTo(maximum));
     }
 
     @Test
     void invalidAndOversizedRestPayloadsProduceUnavailableSources(CapturedOutput output) throws Exception {
-        SOURCES.behaviors.put(TASKS, SOURCE_DETAIL);
+        String rejectedBody = "[{\"status\":\"ACTIVE\",\"title\":\"" + SOURCE_DETAIL + "\"}]";
+        SOURCES.behaviors.put(TASKS, new RestReply(403, rejectedBody));
         var partial = dashboard(postDashboard(V1, TOKEN));
         assertThat(partial.path("status").asText()).isEqualTo("PARTIAL");
-        assertThat(partial.at("/sources/0/status").asText()).isEqualTo("UNAVAILABLE");
-        assertThat(partial.at("/sources/1/status").asText()).isEqualTo("AVAILABLE");
+        assertAvailability(partial, "tasks");
+        assertRestReads(TOKEN);
 
-        SOURCES.behaviors.put(EVENTS, "[" + " ".repeat(512 * 1024) + "]");
-        SOURCES.behaviors.put(BUDGETS, "{\"content\":[42]}");
+        SOURCES.behaviors.put(TASKS, new RestReply(200, SOURCE_DETAIL));
+        SOURCES.behaviors.put(EVENTS, new RestReply(200, "[" + " ".repeat(512 * 1024) + "]"));
+        SOURCES.behaviors.put(BUDGETS, new RestReply(200, "{\"items\":[42]}"));
         var response = postDashboard(V1, TOKEN);
         assertThat(dashboard(response).path("status").asText()).isEqualTo("UNAVAILABLE");
-        assertThat(response.getResponse().getContentAsString()).doesNotContain(SOURCE_DETAIL, TOKEN, "dashboard-private.invalid");
-        assertThat(output.getAll()).doesNotContain(SOURCE_DETAIL, TOKEN, "dashboard-private.invalid");
+        assertAvailability(dashboard(response), "tasks", "calendar", "finance");
+        assertThat(response.getResponse().getContentAsString()).doesNotContain(SOURCE_DETAIL, TOKEN, TASK_ORIGIN.getHost());
+        assertThat(output.getAll()).doesNotContain(SOURCE_DETAIL, TOKEN, TASK_ORIGIN.getHost());
     }
 
     @Test
@@ -257,12 +364,18 @@ class DashboardGraphQlContractTest {
         var entered = new CountDownLatch(1);
         SOURCES.behaviors.put(TASKS, blocked);
         SOURCES.entered = entered;
+        long calendarCalls = successfulCalls("calendar");
+        long financeCalls = successfulCalls("finance");
+        var ownerBudget = Duration.ofSeconds(5);
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var owner = executor.submit(() -> aggregation.aggregate(30, TOKEN, SUBJECT, CORRELATION));
+            var owner = executor.submit(() -> aggregator(ownerBudget, ownerBudget)
+                    .aggregate(30, TOKEN, SUBJECT, CORRELATION));
             assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+            await().atMost(Duration.ofSeconds(2)).until(() ->
+                    successfulCalls("calendar") > calendarCalls && successfulCalls("finance") > financeCalls);
             var concurrent = dashboard(postDashboard(V1, TOKEN));
             assertThat(concurrent.path("status").asText()).isEqualTo("PARTIAL");
-            assertThat(concurrent.path("sources").get(0).path("status").asText()).isEqualTo("UNAVAILABLE");
+            assertAvailability(concurrent, "tasks");
             assertThat(meters.find("gateway.dashboard.source").tags("source", "tasks", "outcome", "bulkhead_rejected")
                     .timer().count()).isPositive();
             owner.cancel(true);
@@ -272,6 +385,16 @@ class DashboardGraphQlContractTest {
         assertThat(blocked.isCancelled()).isTrue();
         SOURCES.behaviors.remove(TASKS);
         assertThat(dashboard(postDashboard(V1, TOKEN)).path("status").asText()).isEqualTo("COMPLETE");
+    }
+
+    private DashboardAggregationService aggregator(Duration sourceTimeout, Duration overallTimeout) {
+        return new DashboardAggregationService(
+                dashboardRestClient, grpc, resilience, observations, sourceTimeout, overallTimeout);
+    }
+
+    private long successfulCalls(String source) {
+        var timer = meters.find("gateway.dashboard.source").tags("source", source, "outcome", "available").timer();
+        return timer == null ? 0 : timer.count();
     }
 
     @Test
@@ -290,10 +413,10 @@ class DashboardGraphQlContractTest {
         measure("warmup", 20, "COMPLETE");
         measure("complete", 120, "COMPLETE");
         SOURCES.behaviors.put(TRANSACTIONS, (Supplier<?>) CompletableFuture::new);
-        measure("timeout", 24, "PARTIAL");
+        assertThat(measure("timeout", 24, "PARTIAL")).isBetween(400.0, 900.0);
     }
 
-    private void measure(String label, int requests, String expectedStatus) throws Exception {
+    private double measure(String label, int requests, String expectedStatus) throws Exception {
         try (var workers = Executors.newFixedThreadPool(4, Thread.ofVirtual().factory())) {
             List<Callable<Measurement>> jobs = new ArrayList<>();
             for (int index = 0; index < requests; index++) {
@@ -315,6 +438,7 @@ class DashboardGraphQlContractTest {
             System.out.printf("%s n=%d p50=%.2fms p95=%.2fms p99=%.2fms payload=%d–%d bytes%n",
                     label, requests, percentile(times, 0.50), percentile(times, 0.95), percentile(times, 0.99),
                     sizes.getFirst(), sizes.getLast());
+            return percentile(times, 0.50);
         }
     }
 
@@ -404,7 +528,11 @@ class DashboardGraphQlContractTest {
     }
 
     private MvcResult postDashboard(String body, String token) throws Exception {
-        var request = post("/graphql").contentType(MediaType.APPLICATION_JSON)
+        return postDashboard(body, token, MediaType.APPLICATION_JSON);
+    }
+
+    private MvcResult postDashboard(String body, String token, MediaType accept) throws Exception {
+        var request = post("/graphql").contentType(MediaType.APPLICATION_JSON).accept(accept)
                 .header("X-Correlation-ID", CORRELATION).content(body);
         if (token != null) {
             request.header(HttpHeaders.AUTHORIZATION, token);
@@ -424,7 +552,18 @@ class DashboardGraphQlContractTest {
         return new GatewayAuthenticatedSubject(UUID.fromString(account), UUID.randomUUID(), "PASSWORD");
     }
 
+    private record RestReply(int status, String body) {}
+
     private static final class RestFixture {
+
+        private static final List<String> TASK_HISTORY = IntStream.range(0, 2500)
+                .mapToObj(index -> """
+                        {"status":"%s","title":"%s"}""".formatted(
+                        index == 0 ? "COMPLETED" : "ACTIVE", "t".repeat(255)))
+                .toList();
+        private static final String FULL_TASK_LIST = rows(TASK_HISTORY);
+        private static final String FIRST_TASK_PAGE = rows(TASK_HISTORY.subList(0, 100));
+        private static final String OTHER_TASKS = "[{\"status\":\"ACTIVE\"},{\"status\":\"ACTIVE\"}]";
 
         final ConcurrentLinkedQueue<HttpRequest> calls = new ConcurrentLinkedQueue<>();
         final Map<String, Object> behaviors = new ConcurrentHashMap<>();
@@ -438,8 +577,7 @@ class DashboardGraphQlContractTest {
                 HttpResponse.BodyHandler<byte[]> handler = invocation.getArgument(1);
                 calls.add(request);
                 String path = request.uri().getPath();
-                Object behavior = behaviors.getOrDefault(path,
-                        path.equals(TASKS) ? "[{\"status\":\"COMPLETED\"}]" : "{\"content\":[{}]}");
+                Object behavior = behaviors.get(path);
                 if (behavior instanceof Supplier<?> supplier) {
                     return supplier.get();
                 }
@@ -449,8 +587,9 @@ class DashboardGraphQlContractTest {
                     }
                     return blocked;
                 }
+                var reply = behavior instanceof RestReply override ? override : defaultReply(request);
                 HttpResponse.ResponseInfo info = mock(HttpResponse.ResponseInfo.class);
-                when(info.statusCode()).thenReturn(200);
+                when(info.statusCode()).thenReturn(reply.status());
                 var subscriber = handler.apply(info);
                 var cancelled = new AtomicBoolean();
                 subscriber.onSubscribe(new Flow.Subscription() {
@@ -462,7 +601,7 @@ class DashboardGraphQlContractTest {
                         cancelled.set(true);
                     }
                 });
-                byte[] bytes = ((String) behavior).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                byte[] bytes = reply.body().getBytes(StandardCharsets.UTF_8);
                 for (int offset = 0; offset < bytes.length && !cancelled.get(); offset += 4096) {
                     subscriber.onNext(List.of(ByteBuffer.wrap(bytes, offset, Math.min(4096, bytes.length - offset))));
                 }
@@ -471,12 +610,34 @@ class DashboardGraphQlContractTest {
                 }
                 return subscriber.getBody().toCompletableFuture().thenApply(body -> {
                     HttpResponse<byte[]> response = mock(HttpResponse.class);
-                    when(response.statusCode()).thenReturn(200);
+                    when(response.statusCode()).thenReturn(reply.status());
                     when(response.body()).thenReturn(body);
                     return response;
                 });
             });
             return client;
+        }
+
+        private static RestReply defaultReply(HttpRequest request) {
+            boolean other = request.headers().firstValue("Authorization").filter(OTHER_TOKEN::equals).isPresent();
+            String body = switch (request.uri().getPath()) {
+                case TASKS -> other ? OTHER_TASKS
+                        : "limit=100".equals(request.uri().getQuery()) ? FIRST_TASK_PAGE : FULL_TASK_LIST;
+                case EVENTS -> rows(Collections.nCopies(other ? 4 : 101, "{}"));
+                case BUDGETS -> financePage(other ? 5 : 2);
+                case TRANSACTIONS -> financePage(other ? 6 : 3);
+                default -> throw new AssertionError("Unexpected dashboard source");
+            };
+            return new RestReply(200, body);
+        }
+
+        private static String rows(List<String> rows) {
+            return "[" + String.join(",", rows) + "]";
+        }
+
+        private static String financePage(int count) {
+            return "{\"items\":" + rows(Collections.nCopies(count, "{}"))
+                    + ",\"page\":0,\"pageSize\":100,\"hasNext\":false}";
         }
     }
 }

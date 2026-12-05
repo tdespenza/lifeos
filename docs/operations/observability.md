@@ -122,11 +122,33 @@ Both timeout settings allow 1ms–10s. The former `LIFEOS_GATEWAY_DASHBOARD_GRPC
 still supplies the source budget when the new setting is absent. The default REST transport forwards
 the authenticated bearer only to the configured owner-scoped Task, Calendar, and Finance endpoints.
 It limits connects to 500ms, reads to the remaining source budget, and each upstream response to
-512 KiB. Finance Budget and Transaction reads share one permit and one deadline. Ingress and
-response serialization each admit up to 64 concurrent bounded buffers per gateway.
+512 KiB. Finance Budget and Transaction reads share one permit and one deadline. Deploy the
+Task service with `GET /api/v1/tasks?limit=100` support before rolling out the REST adapter so large
+histories are bounded at the producer. Ingress and response serialization each admit up to 64
+concurrent bounded buffers per gateway.
 
 Before enabling gRPC, provision the three service hosts, trust roots, client certificates, and
-workload tokens. Each generated v1 request includes the validated account UUID, the `personal`
+workload tokens. Enable dashboard gRPC and TLS on all three client channels before startup.
+
+```dotenv
+LIFEOS_GATEWAY_DASHBOARD_GRPC_ENABLED=true
+LIFEOS_GATEWAY_TASK_GRPC_TLS_ENABLED=true
+LIFEOS_GATEWAY_CALENDAR_GRPC_TLS_ENABLED=true
+LIFEOS_GATEWAY_FINANCE_GRPC_TLS_ENABLED=true
+```
+
+Configure each variable below for `<SOURCE>` values `TASK`, `CALENDAR`, and `FINANCE`.
+
+| Gateway variable | Value |
+| --- | --- |
+| `LIFEOS_GATEWAY_<SOURCE>_GRPC_HOST` | Service DNS name that matches the server certificate |
+| `LIFEOS_GATEWAY_<SOURCE>_GRPC_PORT` | Service gRPC port (Task 10082, Calendar 10085, Finance 10086 by default) |
+| `LIFEOS_GATEWAY_<SOURCE>_GRPC_CERTIFICATE_CHAIN` | Path to the gateway client certificate chain |
+| `LIFEOS_GATEWAY_<SOURCE>_GRPC_PRIVATE_KEY` | Path to the matching client private key |
+| `LIFEOS_GATEWAY_<SOURCE>_GRPC_TRUST_CERTIFICATE_COLLECTION` | Path to the trusted server CA certificates |
+| `LIFEOS_GATEWAY_<SOURCE>_GRPC_WORKLOAD_TOKEN` | Separate workload credential supplied through secret management |
+
+Each generated v1 request includes the validated account UUID, the `personal`
 tenant, the lookback period, and correlation metadata. Its authentication uses mTLS and the
 separate workload credential. A failing gRPC source remains unavailable in that response, and the
 gateway continues to report the other sources' results.

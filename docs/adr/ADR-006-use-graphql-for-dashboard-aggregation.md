@@ -21,7 +21,8 @@ Use a GraphQL gateway as the aggregation layer for dashboard and client-specific
 
 `DashboardV1` is a versioned, server-owned operation. Raw operations remain supported during the
 client transition and go through the same governance. Both forms use the authorized schema and
-allow one dashboard root selection per operation, including aliases and fragment expansions.
+allow one resolved dashboard response key per operation. Compatible selections under the same
+key merge. Query costing still counts every field occurrence across aliases and fragment expansions.
 Each operation has a field depth of 8, a complexity budget of 100 expanded fields, and a separate
 200-selection traversal work limit. The gateway limits actual request bytes and serialized
 response bytes to 64 KiB and uses separate no-wait buffer admission. It replaces an oversized
@@ -31,9 +32,12 @@ The gateway issues one unary gRPC request to each of three sources. This fixed f
 per-source call budget. DataLoader batching would apply if future operations fetch repeated
 per-entity data. During mTLS and workload credential provisioning, the default REST adapter
 uses the same three dedicated source bulkheads and deadlines and groups both Finance reads under
-one permit. The fixed call budget uses zero gateway retries so a failing source cannot amplify
-load. Completed results survive an aggregate timeout. Both transports preserve the public
-non-null metric fields and report availability separately so clients can identify zero placeholders.
+one permit. The REST adapter requests a bounded first page at each producer. Task uses its
+existing owner, tenant, creation time, and ID index for the ordered fetch, so the dashboard reads
+and serializes at most 100 Task rows even for a large history. The gateway makes one attempt per
+read, which bounds load when a source fails. Completed results survive an aggregate timeout. Both
+transports preserve the public non-null metric fields and report availability separately so clients
+can identify zero placeholders.
 
 ## Why
 

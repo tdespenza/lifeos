@@ -388,17 +388,31 @@ response.
 - `UNAVAILABLE` means all three sources are unavailable.
 
 Check each source's status before displaying its metrics. Zero values for an unavailable source are
-compatibility placeholders. The REST adapter counts up to the first 100 rows for each read and uses
-the downstream list endpoints' time coverage. The gateway sends the bounded period to the gRPC
+compatibility placeholders. The REST adapter requests up to 100 Task and Calendar rows and page 0
+with `pageSize=100` from each Finance endpoint. It counts up to 100 rows per read and uses the
+downstream endpoints' time coverage. The gateway sends the bounded period to the gRPC
 sources, whose current v1 implementations return account- and tenant-scoped counts over stored rows.
 
-Each operation may select the dashboard root once, with a maximum field depth of 8 and a maximum of
-100 expanded fields. The gateway counts aliases and fragment expansions, including selections
-under conditional directives. Fragment traversal has a 200-selection work limit per operation.
+Each operation may resolve the dashboard under one response key. Compatible selections under the
+same key merge and independently named aliases exceed the limit. The maximum field depth is 8
+and the maximum complexity is 100 expanded fields. The gateway counts aliases and fragment
+expansions, including selections under conditional directives. Fragment traversal has a 200-selection work limit per operation.
 Request and serialized response bodies each have a 64 KiB ceiling. The gateway returns HTTP 413
 for an oversized request, including chunked uploads, and a complete GraphQL error object if the
-serialized result exceeds the response limit. The GraphQL HTTP endpoint serves JSON. Validation
-errors use a generic message. Source failures are expressed through availability, and the gateway
+serialized result exceeds the response limit. The GraphQL HTTP endpoint serves JSON.
+
+Inspect the GraphQL `errors` array even on HTTP 200 when using `application/json`. Request
+validation errors carry a safe `extensions.code`. With `Accept: application/graphql-response+json`,
+GraphQL execution-time request validation failures use HTTP 400.
+
+| Code | Client action |
+| --- | --- |
+| `INVALID_OPERATION` | Use `DashboardV1` as the persisted ID or select an operation by its name in the raw document. |
+| `INVALID_INPUT` | Match the schema's input types. Supply `periodDays` as a JSON integer, or omit it for the default. |
+| `QUERY_LIMIT_EXCEEDED` | Reduce nesting, expanded fields, or fragment selections. Use one dashboard response key. |
+| `INVALID_REQUEST` | Check the JSON and GraphQL syntax and use fields and arguments in the published schema. |
+
+For a successful execution, inspect source availability for dependency failures. The gateway
 returns the ingress correlation ID for diagnosis.
 
 See [dashboard operations](../operations/observability.md#operate-the-graphql-dashboard) for

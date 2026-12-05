@@ -37,7 +37,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import org.springframework.data.domain.PageRequest;
@@ -219,7 +218,7 @@ public class DocumentVaultManagementService {
                 qdrantDocumentIndex.search(subject.accountId(), subject.tenantId(), query.value());
         Map<UUID, Double> scores = new HashMap<>();
         if (!vector.candidates().isEmpty()) {
-            Set<UUID> ids = new HashSet<>();
+            var ids = new HashSet<UUID>();
             vector.candidates().forEach(candidate -> ids.add(candidate.documentId()));
             Map<UUID, VaultDocument> authoritative = new HashMap<>();
             documentRepository.findByIdInAndOwnerAccountIdAndTenantId(

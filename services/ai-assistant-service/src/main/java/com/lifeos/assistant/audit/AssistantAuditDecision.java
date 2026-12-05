@@ -210,7 +210,7 @@ public final class AssistantAuditDecision {
             case AssistantToolConfirmationConflictException ignored -> AssistantAuditOutcome.CONFIRMATION_CONFLICT;
             case AssistantToolConfirmationUnavailableException ignored -> AssistantAuditOutcome.CONFIRMATION_UNAVAILABLE;
             case AssistantTaskToolException toolFailure -> switch (toolFailure.disposition()) {
-                case REJECTED, DENIED -> AssistantAuditOutcome.TOOL_REJECTED;
+                case REJECTED, DENIED, IDEMPOTENCY_CONFLICT -> AssistantAuditOutcome.TOOL_REJECTED;
                 default -> AssistantAuditOutcome.TOOL_FAILED;
             };
             default -> classifyDependency(exception);

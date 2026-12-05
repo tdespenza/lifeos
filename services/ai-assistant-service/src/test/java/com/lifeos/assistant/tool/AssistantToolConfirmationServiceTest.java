@@ -10,12 +10,13 @@ import static org.mockito.Mockito.when;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
-import org.junit.jupiter.api.BeforeEach;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DataIntegrityViolationException;
 
 @ExtendWith(MockitoExtension.class)
 class AssistantToolConfirmationServiceTest {
@@ -23,14 +24,14 @@ class AssistantToolConfirmationServiceTest {
     @Mock
     private AssistantToolConfirmationRepository repository;
 
-    @BeforeEach
-    void returnSavedConfirmation() {
+    private void returnSavedConfirmation() {
         when(repository.saveAndFlush(any(AssistantToolConfirmation.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
     }
 
     @Test
     void storesOnlyKeyedConfirmationMetadata() {
+        returnSavedConfirmation();
         var service = new AssistantToolConfirmationService(repository);
         UUID conversationId = UUID.randomUUID();
         UUID ownerAccountId = UUID.randomUUID();
@@ -52,6 +53,7 @@ class AssistantToolConfirmationServiceTest {
 
     @Test
     void matchingRetryDoesNotInsertAnotherLedgerRow() {
+        returnSavedConfirmation();
         var service = new AssistantToolConfirmationService(repository);
         UUID conversationId = UUID.randomUUID();
         UUID ownerAccountId = UUID.randomUUID();
@@ -71,6 +73,7 @@ class AssistantToolConfirmationServiceTest {
 
     @Test
     void rejectsSameKeyWithDifferentPayload() {
+        returnSavedConfirmation();
         var service = new AssistantToolConfirmationService(repository);
         UUID conversationId = UUID.randomUUID();
         UUID ownerAccountId = UUID.randomUUID();
@@ -85,6 +88,29 @@ class AssistantToolConfirmationServiceTest {
         assertThatThrownBy(() -> service.confirm(
                         conversationId, ownerAccountId, AssistantToolOperation.DRAFT_GOAL, "Book vacation", 3, null, key))
                 .isInstanceOf(AssistantToolConfirmationConflictException.class);
+    }
+
+    @Test
+    void duplicateInsertReturnsThePersistedWinningReservationId() {
+        var service = new AssistantToolConfirmationService(repository);
+        UUID conversation = UUID.randomUUID();
+        UUID owner = UUID.randomUUID();
+        var operation = AssistantToolOperation.DRAFT_TASK;
+        String key = "racing-confirmation-key";
+        var winner = new AtomicReference<AssistantToolConfirmation>();
+        when(repository.findByConversationIdAndOwnerAccountIdAndIdempotencyKeyHash(conversation, owner, hash(key)))
+                .thenReturn(Optional.empty())
+                .thenAnswer(invocation -> Optional.of(winner.get()));
+        when(repository.saveAndFlush(any(AssistantToolConfirmation.class))).thenAnswer(invocation -> {
+            AssistantToolConfirmation attempted = invocation.getArgument(0);
+            winner.set(new AssistantToolConfirmation(
+                    conversation, owner, operation, hash(key), attempted.getRequestFingerprint()));
+            throw new DataIntegrityViolationException("A competing insert won the reservation");
+        });
+
+        UUID confirmationId = service.confirm(conversation, owner, operation, "Write plan", 2, null, key);
+
+        assertThat(confirmationId).isEqualTo(winner.get().getId());
     }
 
     private static String hash(String value) {

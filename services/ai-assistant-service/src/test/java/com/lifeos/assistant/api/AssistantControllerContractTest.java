@@ -411,6 +411,38 @@ class AssistantControllerContractTest {
     }
 
     @Test
+    void keyReservedInAnotherConversationReceivesADefinitiveDownstreamConflict() throws Exception {
+        UUID original = createConversation();
+        UUID edited = createConversation();
+        UUID task = UUID.randomUUID();
+        String key = "cross-conversation-key";
+        when(taskGoalClient.createTask(subject, "Original draft", null, null, key))
+                .thenReturn(new AssistantTaskGoalClient.TaskCreationResult(
+                        task, "Original draft", "ACTIVE", 0, Instant.EPOCH, Instant.EPOCH, null, null, 3, null));
+        when(taskGoalClient.createTask(subject, "Edited draft", null, null, key))
+                .thenThrow(AssistantTaskToolException.idempotencyConflict());
+        mockMvc.perform(tool(original, key, "Original draft")).andExpect(status().isCreated());
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            MvcResult conflict = mockMvc.perform(tool(edited, key, "Edited draft"))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.code").value("TOOL_IDEMPOTENCY_CONFLICT"))
+                    .andExpect(jsonPath("$.retryable").value(false))
+                    .andExpect(header().doesNotExist("Retry-After")).andReturn();
+
+            assertThat(conflict.getResponse().getContentAsString())
+                    .doesNotContain("may have happened", "Replay", key, "Edited draft");
+            var rows = investigate(correlation(conflict), subject.accountId());
+            assertThat(rows).extracting(row -> row.get("TOOL_EXECUTION_STATE"))
+                    .containsExactly("ATTEMPTED", "IDEMPOTENCY_CONFLICT");
+            assertThat(rows.getLast()).containsEntry("OUTCOME", "TOOL_REJECTED")
+                    .containsEntry("TOOL_CONFIRMATION_ID", reservationId(edited, key))
+                    .containsEntry("TOOL_RESULT_ID", null);
+        }
+        assertThat(reservationId(edited, key)).isNotEqualTo(reservationId(original, key));
+    }
+
+    @Test
     void returnsOwnerScopedGoalPlanningRecommendations() throws Exception {
         UUID taskId = UUID.randomUUID();
         UUID alternative = UUID.randomUUID();

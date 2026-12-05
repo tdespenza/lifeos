@@ -296,8 +296,9 @@ the database query to incident responders with read access to this audit table.
 
 An audit write failure before the tool adapter yields `503 ASSISTANT_AUDIT_UNAVAILABLE`.
 `NOT_DISPATCHED` indicates the local adapter blocked the call, such as when all permits were in
-use. `REJECTED` identifies a downstream request validation failure, and `DENIED` identifies an
-authorization failure. `INDETERMINATE` indicates that the write might have happened. If terminal
+use. `REJECTED` identifies a downstream request validation failure, `DENIED` identifies an
+authorization failure, and `IDEMPOTENCY_CONFLICT` identifies a downstream key bound to a different
+request. `INDETERMINATE` indicates that the write might have happened. If terminal
 audit persistence also fails after a possible dispatch, the response is
 `503 TOOL_AUDIT_INDETERMINATE` and the original
 correlation can show only `ATTEMPTED`. Use the associated diagnostic and the bounded
@@ -357,7 +358,9 @@ performs its own `task:create` Identity decision and ownership checks before wri
 Unconfirmed requests return `409 TOOL_CONFIRMATION_REQUIRED`. Unsupported operations return
 `422 TOOL_OPERATION_NOT_ALLOWED`. A malformed key returns `400 INVALID_REQUEST`. Downstream
 validation rejection returns `400 TOOL_REJECTED`, and downstream authorization denial returns
-`403 TOOL_REJECTED`. Both downstream rejections have `retryable: false`. A local dispatch rejection
+`403 TOOL_REJECTED`. A key already bound to a different downstream request, including one in
+another conversation, returns `409 TOOL_IDEMPOTENCY_CONFLICT`. These downstream rejections have
+`retryable: false`. A local dispatch rejection
 returns `503 TOOL_UNAVAILABLE` with `Retry-After: 1`. If the downstream action may already have
 happened, the assistant returns `503 TOOL_OUTCOME_INDETERMINATE` or, when the terminal audit cannot
 commit, `503 TOOL_AUDIT_INDETERMINATE`. Replay the identical confirmed
@@ -371,8 +374,9 @@ and authorization descriptor.
 
 For confirmed task/goal calls, the assistant also records a confirmation-ledger row containing only
 the conversation/owner, operation, a SHA-256 idempotency-key hash, and a SHA-256 request fingerprint.
-Reusing a key for a different operation or payload returns `409 TOOL_CONFIRMATION_CONFLICT`; matching
-retries reuse the same ledger entry and continue through Task/Goal's durable mutation idempotency.
+Within the same conversation, reusing a key for a different operation or payload returns
+`409 TOOL_CONFIRMATION_CONFLICT`. Matching retries reuse the same ledger entry and continue
+through Task/Goal's durable mutation idempotency.
 
 ## Goal-planning recommendations
 

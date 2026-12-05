@@ -135,6 +135,9 @@ public class AssistantExceptionHandler {
                     .body(error("TOOL_REJECTED", "Task/Goal rejected the request", false, request));
             case DENIED -> ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(error("TOOL_REJECTED", "The requested tool action is not authorized", false, request));
+            case IDEMPOTENCY_CONFLICT -> ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(error("TOOL_IDEMPOTENCY_CONFLICT",
+                            "The key is already bound to a different Task/Goal request", false, request));
             case NOT_DISPATCHED -> unavailable("TOOL_UNAVAILABLE", "The task tool is temporarily unavailable", request);
             case INDETERMINATE -> unavailable("TOOL_OUTCOME_INDETERMINATE", TOOL_REPLAY, request);
             default -> throw new IllegalStateException("Invalid tool failure disposition");

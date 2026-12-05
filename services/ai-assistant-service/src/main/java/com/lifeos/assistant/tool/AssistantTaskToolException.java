@@ -20,6 +20,10 @@ public final class AssistantTaskToolException extends RuntimeException {
         return new AssistantTaskToolException(ToolState.REJECTED, null);
     }
 
+    public static AssistantTaskToolException idempotencyConflict() {
+        return new AssistantTaskToolException(ToolState.IDEMPOTENCY_CONFLICT, null);
+    }
+
     public static AssistantTaskToolException denied() {
         return new AssistantTaskToolException(ToolState.DENIED, null);
     }

@@ -90,10 +90,11 @@ final class RestClientAssistantTaskGoalClient implements AssistantTaskGoalClient
     }
 
     private static AssistantTaskToolException taskGoalRejection(RestClientResponseException exception) {
-        // The internal mutation endpoints validate the request and authorize before mutation.
+        // Internal mutation endpoints reject invalid requests, denied subjects and key conflicts before writing.
         return switch (exception.getStatusCode().value()) {
             case 400 -> AssistantTaskToolException.rejected();
             case 401, 403 -> AssistantTaskToolException.denied();
+            case 409 -> AssistantTaskToolException.idempotencyConflict();
             default -> AssistantTaskToolException.indeterminate(exception);
         };
     }

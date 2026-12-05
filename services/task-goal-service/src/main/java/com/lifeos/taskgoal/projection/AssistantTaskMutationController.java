@@ -5,6 +5,7 @@ import com.lifeos.taskgoal.config.TaskGoalAssistantToolProperties;
 import com.lifeos.taskgoal.task.TaskLifecycleResult;
 import com.lifeos.taskgoal.task.TaskService;
 import com.lifeos.taskgoal.task.dto.TaskResponse;
+import com.lifeos.taskgoal.task.idempotency.TaskIdempotencyConflictException;
 import com.lifeos.taskgoal.task.idempotency.TaskIdempotencyKey;
 import com.lifeos.taskgoal.task.idempotency.InvalidTaskIdempotencyKeyException;
 import jakarta.validation.Valid;
@@ -77,6 +78,12 @@ public class AssistantTaskMutationController {
     @ExceptionHandler(InvalidTaskIdempotencyKeyException.class)
     public ResponseEntity<Map<String, String>> invalidIdempotencyKey(InvalidTaskIdempotencyKeyException exception) {
         return ResponseEntity.badRequest().body(Map.of("error", "A valid Idempotency-Key header is required"));
+    }
+
+    @ExceptionHandler(TaskIdempotencyConflictException.class)
+    public ResponseEntity<Map<String, String>> idempotencyConflict() {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(Map.of("error", "Idempotency key conflicts with an existing request"));
     }
 
     private void requireWorkload(String workloadIdentity, String workloadToken) {

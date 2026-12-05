@@ -1,5 +1,12 @@
 package com.lifeos.assistant.api;
 
+import com.lifeos.assistant.analytics.AssistantAnalyticsDeniedException;
+import com.lifeos.assistant.analytics.AssistantAnalyticsUnavailableException;
+import com.lifeos.assistant.audit.AssistantAuditDecision;
+import com.lifeos.assistant.audit.AssistantAuditOutcome;
+import com.lifeos.assistant.audit.AssistantAuditRecord.Template;
+import com.lifeos.assistant.audit.AssistantAuditRequestKind;
+import com.lifeos.assistant.audit.AssistantAuditService;
 import com.lifeos.assistant.audit.AssistantAuditUnavailableException;
 import com.lifeos.assistant.authorization.AssistantAuthenticationFailure;
 import com.lifeos.assistant.authorization.AssistantIdentityDependencyUnavailable;
@@ -8,42 +15,47 @@ import com.lifeos.assistant.conversation.AssistantConversationNotFoundException;
 import com.lifeos.assistant.conversation.AssistantInputLimitExceededException;
 import com.lifeos.assistant.conversation.AssistantOutputLimitExceededException;
 import com.lifeos.assistant.conversation.AssistantPromptRejectedException;
+import com.lifeos.assistant.finance.AssistantFinanceDeniedException;
+import com.lifeos.assistant.finance.AssistantFinanceUnavailableException;
 import com.lifeos.assistant.history.ConversationHistoryUnavailableException;
+import com.lifeos.assistant.journal.AssistantJournalDeniedException;
+import com.lifeos.assistant.journal.AssistantJournalUnavailableException;
 import com.lifeos.assistant.observability.CorrelationIdSupport;
 import com.lifeos.assistant.provider.AssistantProviderBusyException;
 import com.lifeos.assistant.provider.AssistantProviderFailureException;
 import com.lifeos.assistant.provider.AssistantProviderNotConfiguredException;
 import com.lifeos.assistant.provider.AssistantProviderTimeoutException;
-import com.lifeos.assistant.retrieval.GroundedAnswerUnavailableException;
-import com.lifeos.assistant.retrieval.GroundedDocumentDeniedException;
 import com.lifeos.assistant.recommendation.AssistantRecommendationDeniedException;
 import com.lifeos.assistant.recommendation.AssistantRecommendationUnavailableException;
-import com.lifeos.assistant.finance.AssistantFinanceDeniedException;
-import com.lifeos.assistant.finance.AssistantFinanceUnavailableException;
-import com.lifeos.assistant.journal.AssistantJournalDeniedException;
-import com.lifeos.assistant.journal.AssistantJournalUnavailableException;
-import com.lifeos.assistant.analytics.AssistantAnalyticsDeniedException;
-import com.lifeos.assistant.analytics.AssistantAnalyticsUnavailableException;
-import com.lifeos.assistant.tool.AssistantToolOperationNotAllowedException;
+import com.lifeos.assistant.retrieval.GroundedAnswerUnavailableException;
+import com.lifeos.assistant.retrieval.GroundedDocumentDeniedException;
 import com.lifeos.assistant.tool.AssistantTaskToolDeniedException;
 import com.lifeos.assistant.tool.AssistantTaskToolUnavailableException;
-import com.lifeos.assistant.tool.AssistantToolConfirmationRequiredException;
 import com.lifeos.assistant.tool.AssistantToolConfirmationConflictException;
+import com.lifeos.assistant.tool.AssistantToolConfirmationRequiredException;
 import com.lifeos.assistant.tool.AssistantToolConfirmationUnavailableException;
+import com.lifeos.assistant.tool.AssistantToolOperationNotAllowedException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.ConstraintViolationException;
-import java.util.Map;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 /** Stable error envelope that never returns prompt text, output text, tokens, or provider exceptions. */
 @RestControllerAdvice
 public class AssistantExceptionHandler {
+
+    private final AssistantAuditService auditService;
+
+    public AssistantExceptionHandler(AssistantAuditService auditService) {
+        this.auditService = auditService;
+    }
 
     @ExceptionHandler(AssistantAuthenticationFailure.class)
     public ResponseEntity<AssistantDtos.ErrorResponse> authenticationFailure(
@@ -227,25 +239,64 @@ public class AssistantExceptionHandler {
                 request);
     }
 
-    @ExceptionHandler({AssistantProviderFailureException.class, AssistantAuditUnavailableException.class})
+    @ExceptionHandler(AssistantProviderFailureException.class)
     public ResponseEntity<AssistantDtos.ErrorResponse> providerFailure(
             RuntimeException exception, HttpServletRequest request) {
         return unavailable("AI_REQUEST_UNAVAILABLE", "The assistant request is temporarily unavailable", request);
+    }
+
+    @ExceptionHandler(AssistantAuditUnavailableException.class)
+    public ResponseEntity<AssistantDtos.ErrorResponse> auditUnavailable(
+            AssistantAuditUnavailableException exception, HttpServletRequest request) {
+        if (exception.toolIndeterminate()) {
+            return unavailable("TOOL_AUDIT_INDETERMINATE",
+                    "The tool outcome could not be confirmed. Retry using the original confirmation key.", request);
+        }
+        return unavailable("ASSISTANT_AUDIT_UNAVAILABLE", "The assistant decision could not be recorded", request);
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<AssistantDtos.ErrorResponse> unreadableRequest(
             HttpMessageNotReadableException exception, HttpServletRequest request) {
         if (hasCause(exception, AssistantPayloadTooLargeException.class)) {
-            return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE)
-                    .body(error("PAYLOAD_TOO_LARGE", "Request payload too large", false, request));
+            return auditInvalidRequest(request, HttpStatus.PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE",
+                    "Request payload too large");
         }
+        return auditInvalidRequest(request, HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "Invalid request");
+    }
+
+    @ExceptionHandler({MethodArgumentNotValidException.class, MethodArgumentTypeMismatchException.class,
+            ConstraintViolationException.class})
+    public ResponseEntity<AssistantDtos.ErrorResponse> invalidRequest(Exception exception, HttpServletRequest request) {
+        return auditInvalidRequest(request, HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "Invalid request");
+    }
+
+    @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+    public ResponseEntity<AssistantDtos.ErrorResponse> unsupportedContentType(HttpServletRequest request) {
+        return auditInvalidRequest(request, HttpStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE",
+                "Unsupported request content type");
+    }
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<AssistantDtos.ErrorResponse> invalidArgument(HttpServletRequest request) {
         return ResponseEntity.badRequest().body(error("INVALID_REQUEST", "Invalid request", false, request));
     }
 
-    @ExceptionHandler({MethodArgumentNotValidException.class, ConstraintViolationException.class, IllegalArgumentException.class})
-    public ResponseEntity<AssistantDtos.ErrorResponse> invalidRequest(Exception exception, HttpServletRequest request) {
-        return ResponseEntity.badRequest().body(error("INVALID_REQUEST", "Invalid request", false, request));
+    @ExceptionHandler(RuntimeException.class)
+    public ResponseEntity<AssistantDtos.ErrorResponse> unexpectedFailure(HttpServletRequest request) {
+        return ResponseEntity.internalServerError()
+                .body(error("ASSISTANT_INTERNAL_FAILURE", "The assistant request failed", false, request));
+    }
+
+    private ResponseEntity<AssistantDtos.ErrorResponse> auditInvalidRequest(
+            HttpServletRequest request, HttpStatus status, String code, String message) {
+        try {
+            new AssistantAuditDecision(auditService, AssistantAuditRequestKind.REQUEST_VALIDATION,
+                    Template.NOT_APPLICABLE, null, null).append(AssistantAuditOutcome.INVALID_REQUEST);
+        } catch (AssistantAuditUnavailableException exception) {
+            return auditUnavailable(exception, request);
+        }
+        return ResponseEntity.status(status).body(error(code, message, false, request));
     }
 
     private static ResponseEntity<AssistantDtos.ErrorResponse> unavailable(

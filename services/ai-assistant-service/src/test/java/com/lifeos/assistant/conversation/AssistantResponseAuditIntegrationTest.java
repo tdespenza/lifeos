@@ -77,7 +77,7 @@ class AssistantResponseAuditIntegrationTest {
                 .orElseThrow();
         assertThat(result.content()).isEqualTo("A private completion returned only to this caller");
         assertThat(result.confidenceScore()).isEqualByComparingTo("0.8200");
-        assertThat(auditEvent.getOutputSummary()).isEqualTo("OUTPUT_RETURNED_ONCE");
+        assertThat(auditEvent.getOutputSummary()).isEqualTo("CONVERSATION_RESPONSE");
         assertThat(auditEvent.getOutputFingerprint()).matches("[0-9a-f]{64}");
         assertThat(auditEvent.getAuditHashSha256()).matches("[0-9a-f]{64}");
         AiAuditHashOutboxEvent outboxEvent = auditOutboxRepository.findById(auditEvent.getId()).orElseThrow();

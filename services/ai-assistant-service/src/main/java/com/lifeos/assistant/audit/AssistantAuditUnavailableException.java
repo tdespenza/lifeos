@@ -1,9 +1,16 @@
 package com.lifeos.assistant.audit;
 
-/** Fails a security-relevant assistant decision closed when it cannot be durably audited. */
+/** Fails an assistant decision closed when it cannot be durably audited. */
 public class AssistantAuditUnavailableException extends RuntimeException {
 
-    public AssistantAuditUnavailableException(Throwable cause) {
-        super(cause);
+    private final boolean toolIndeterminate;
+
+    public AssistantAuditUnavailableException(boolean toolIndeterminate) {
+        super("Assistant audit unavailable");
+        this.toolIndeterminate = toolIndeterminate;
+    }
+
+    public boolean toolIndeterminate() {
+        return toolIndeterminate;
     }
 }

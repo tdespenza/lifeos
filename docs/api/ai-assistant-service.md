@@ -59,16 +59,7 @@ The response is `201 Created`, with `Location` and `ETag` headers:
 The conversation row contains only owner/purpose/state/timestamp metadata. It never stores a raw
 prompt, completion, bearer token, account profile value, or retrieved document context.
 
-Every safety/provider/tool decision also stores a deterministic `audit_hash_sha256` commitment over
-the bounded redacted metadata and keyed fingerprints (never raw prompt, completion, bearer, or
-address content). The field is nullable only for legacy rows created before migration V3; newly
-written events always contain a lowercase 64-character SHA-256 value. This is an anchor-ready
-commitment, not a claim that a blockchain provider is configured. The same transaction writes a
-privacy-minimized `ai_audit_hash_outbox_event` envelope to the service-owned database. With
-`AI_ASSISTANT_AUDIT_OUTBOX_RELAY_ENABLED=true`, a bounded leased relay publishes only that hash
-envelope to `lifeos.ai.audit.hash.requested.v1`; broker failures are retried with capped backoff
-and then retained in a local dead-letter table. The relay and Trust Ledger consumer are disabled by
-default, and neither reports a blockchain receipt.
+See [Audit model](#audit-model) for decision metadata, fail-closed behavior, and investigation.
 
 ### Read metadata
 
@@ -242,15 +233,71 @@ responses with safe error codes and no provider exception body.
 
 ## Audit model
 
-Each authentication, conversation, safety, tool-policy, and provider decision writes an immutable
-`assistant_request_audit_event` row. It contains only bounded classifications, purpose/template
-metadata, bounded source document IDs (or an explicit `NONE` marker), input character/token counts, safety flags,
-provider/model identifiers, a fixed output-summary classification, optional bounded confidence,
-tool state, latency, correlation ID, and keyed HMAC fingerprints. It does not contain prompt text,
-output text, bearer credentials, document context, personal financial data, or raw client addresses.
+The assistant writes one terminal `assistant_request_audit_event` row for each conversation,
+generation, summary, recommendation, and tool decision. Authentication and MVC validation
+failures use their own classifications. The row captures the phases reached by the decision.
+Transport and capacity rejections before MVC processing are handled by the inbound controls.
 
-If the audit store cannot persist a safety-relevant decision, the service returns a fail-closed
-`503 AI_REQUEST_UNAVAILABLE` response.
+`outcome` is the terminal decision. `output_summary` classifies the result or model response,
+including a response generated before a later failure. The row carries the selected prompt-template
+ID, requested token budget, provider/model as available, safety flags, latency, and optional model
+confidence in the range zero to one. `not-invoked` indicates no provider or local algorithm was selected.
+`unavailable` replaces an invalid provider/model identifier. `NOT_APPLICABLE` marks an operation
+without a prompt template or retrieval, as appropriate for the column.
+
+`retrieved_context_ids` contains sorted UUID entries. Grounded calls list one
+`documentId/chunkId` pair per selected chunk. The same bounded selection supplies generation.
+Other context markers are `NOT_REACHED` before retrieval, `UNAVAILABLE` when retrieval failed,
+`EMPTY` when there was no evidence, and `AGGREGATE` for evidence without source UUIDs. Historical
+rows can contain `NONE`. Safety flags use `NOT_ASSESSED` before safety runs and `NONE` when it finds
+no flags. Keyed HMAC fingerprints support linkage while keeping prompt and completion bodies and
+raw client addresses out of the audit row.
+
+Each write stores a versioned SHA-256 commitment. Rows with both owner and conversation identifiers
+also write the hash-only outbox envelope in the same transaction. The opt-in relay publishes to
+`lifeos.ai.audit.hash.requested.v1` with bounded retries and dead-letter storage.
+
+### Investigate a decision
+
+Obtain the response `X-Correlation-ID` from the affected user. Verify the account and request time
+through the support case. Correlation IDs can be supplied by clients, so a match alone does not
+establish ownership. Use authorized read-only access to the assistant PostgreSQL database. Bind
+the canonical correlation UUID as text, the verified account UUID as `uuid`, and the incident
+start time as `timestamptz`.
+
+```sql
+SELECT occurred_at, request_kind, outcome, prompt_template_id, requested_output_tokens,
+       retrieved_context_ids, provider_id, model_name, output_summary, confidence_score,
+       safety_flags, tool_operation, tool_execution_state, commitment_version
+FROM assistant_request_audit_event
+WHERE correlation_id = $1 AND owner_account_id = $2 AND occurred_at >= $3
+ORDER BY occurred_at, id
+LIMIT 100;
+```
+
+For pre-authentication and MVC validation failures, use the same time-bounded query with
+`owner_account_id IS NULL` and bind the incident start time as `$2`. Treat these rows as unattributed.
+Share the relevant classification and explanation with the verified user through support. Limit
+the database query to incident responders with read access to this audit table.
+
+A failure to persist yields `503 ASSISTANT_AUDIT_UNAVAILABLE`. If a mutating tool already ran and its
+terminal audit write fails, the response is `503 TOOL_AUDIT_INDETERMINATE`. Match the correlation ID
+with the audit-blocked diagnostic and look for an `ATTEMPTED` row or a terminal `INDETERMINATE` row.
+Either can indicate a completed downstream mutation. Retry the identical confirmed action with its
+original idempotency key. Task/Goal can return its original snapshot, and the assistant records
+the outcome under the retry response's correlation ID. An unavailable dependency can also return
+`TOOL_UNAVAILABLE` with a durable indeterminate outcome. Operators can monitor transaction failures
+with `assistant.audit.blocked` and its bounded `phase` tag.
+
+Ordinary decisions add one synchronous database transaction. Confirmed Task/Goal mutations add
+a second audit transaction before the outbound call. Context serialization sorts at most 32 UUID
+entries and uses at most 2,367 characters. The correlation/time index adds one entry per audit row
+and supports the time-ordered, limited investigation query. V6 uses transactional DDL, which
+holds a write-blocking table lock during index creation. Measure migration time against a
+deployment-sized clone before rollout. Existing rows keep their original hashes and payloads.
+In a scratch PostgreSQL 17 run with 100,000 synthetic background rows, one response-linked lookup
+used the index and four shared-buffer hits, with 0.028 ms of execution time. This was a warm
+query-plan check for a single match.
 
 ## Confirmed task tool execution
 
@@ -282,7 +329,7 @@ is supplied through `TASK_GOAL_AI_ASSISTANT_WORKLOAD_TOKEN` and is blank/fail-cl
 `DRAFT_GOAL` uses the same explicit confirmation, workload-authenticated Task/Goal authorization,
 durable idempotency, and versioned snapshot semantics as `DRAFT_TASK`; its response `Location` points
 to `/api/v1/goals/{id}`. `DRAFT_FINANCIAL_NOTE` is a confirmed, non-mutating proposal: it records
-only the keyed confirmation fingerprint, returns `202 Accepted` with `status: PROPOSED`, and
+the confirmation reservation and an audit classification, returns `202 Accepted` with `status: PROPOSED`, and
 performs no Finance write until a destination resource and authorization descriptor are approved.
 
 For confirmed task/goal calls, the assistant also records a confirmation-ledger row containing only

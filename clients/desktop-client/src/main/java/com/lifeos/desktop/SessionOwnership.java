@@ -1,16 +1,19 @@
 package com.lifeos.desktop;
 
+import com.sun.security.auth.module.UnixSystem;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
@@ -26,13 +29,16 @@ final class SessionOwnership implements AutoCloseable {
     private final Path directory;
     private final Path marker;
     private final String namespace;
+    private final WindowsSessionFiles windows;
     private final FileChannel channel;
     private final FileLock lock;
 
-    private SessionOwnership(Path directory, String namespace, FileChannel channel, FileLock lock) {
+    private SessionOwnership(Path directory, String namespace, WindowsSessionFiles windows,
+            FileChannel channel, FileLock lock) {
         this.directory = directory;
         this.marker = directory.resolve(namespace + ".state");
         this.namespace = namespace;
+        this.windows = windows;
         this.channel = channel;
         this.lock = lock;
     }
@@ -43,28 +49,38 @@ final class SessionOwnership implements AutoCloseable {
         if (parent == null || Files.isSymbolicLink(parent) || !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("Session directory parent is unavailable");
         }
-        try {
-            Files.createDirectory(directory, PosixFilePermissions.asFileAttribute(DIRECTORY_MODE));
-        } catch (java.nio.file.FileAlreadyExistsException ignored) {
-            // Validate the existing directory below.
-        } catch (UnsupportedOperationException exception) {
-            throw new IOException("Secure session directory permissions are unavailable", exception);
+        WindowsSessionFiles windows = com.sun.jna.Platform.isWindows() ? new WindowsSessionFiles(parent) : null;
+        if (windows == null) {
+            if (!Files.getFileStore(parent).supportsFileAttributeView("posix")) {
+                throw new IOException("Secure session directory permissions are unavailable");
+            }
+            Set<PosixFilePermission> mode = Files.getPosixFilePermissions(parent, LinkOption.NOFOLLOW_LINKS);
+            long owner = ((Number) Files.getAttribute(parent, "unix:uid", LinkOption.NOFOLLOW_LINKS)).longValue();
+            if (owner != new UnixSystem().getUid() || mode.contains(PosixFilePermission.GROUP_WRITE)
+                    || mode.contains(PosixFilePermission.OTHERS_WRITE)) {
+                throw new IOException("Session directory requires a user-owned home that other users cannot write.");
+            }
         }
-        validate(directory, parent, DIRECTORY_MODE, true);
+        try {
+            Files.createDirectory(directory, permissions(windows, true));
+        } catch (FileAlreadyExistsException ignored) {
+            // Validate the existing directory below.
+        }
+        validate(directory, parent, windows, true);
         String namespace = namespace(origin);
         Path lockPath = directory.resolve(namespace + ".lock");
         FileChannel channel = null;
         try {
             try {
-                Files.createFile(lockPath, PosixFilePermissions.asFileAttribute(FILE_MODE));
-            } catch (java.nio.file.FileAlreadyExistsException ignored) {
+                Files.createFile(lockPath, permissions(windows, false));
+            } catch (FileAlreadyExistsException ignored) {
                 // Lock files are deliberately retained between runs.
             }
-            validate(lockPath, parent, FILE_MODE, false);
+            validate(lockPath, parent, windows, false);
             channel = FileChannel.open(lockPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
             FileLock lock = channel.tryLock();
             if (lock == null) throw new IOException("Another LifeOS instance owns this origin");
-            return new SessionOwnership(directory, namespace, channel, lock);
+            return new SessionOwnership(directory, namespace, windows, channel, lock);
         } catch (IOException | RuntimeException exception) {
             if (channel != null) channel.close();
             if (exception instanceof OverlappingFileLockException) {
@@ -74,14 +90,23 @@ final class SessionOwnership implements AutoCloseable {
         }
     }
 
-    private static void validate(Path path, Path parent, Set<PosixFilePermission> permissions, boolean directory)
+    private static FileAttribute<?> permissions(WindowsSessionFiles windows, boolean directory) {
+        return windows == null ? PosixFilePermissions.asFileAttribute(directory ? DIRECTORY_MODE : FILE_MODE)
+                : windows.permissions();
+    }
+
+    private static void validate(Path path, Path parent, WindowsSessionFiles windows, boolean directory)
             throws IOException {
+        if (windows != null) {
+            windows.validate(path, directory);
+            return;
+        }
         try {
             if (Files.isSymbolicLink(path)
                     || !(directory ? Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)
                                    : Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
                     || !Files.getOwner(path, LinkOption.NOFOLLOW_LINKS).equals(Files.getOwner(parent))
-                    || !Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS).equals(permissions)
+                    || !Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS).equals(directory ? DIRECTORY_MODE : FILE_MODE)
                     || (!directory && ((Number) Files.getAttribute(path, "unix:nlink", LinkOption.NOFOLLOW_LINKS))
                             .longValue() != 1)) {
                 throw new IOException("Unsafe session coordination permissions");
@@ -91,7 +116,7 @@ final class SessionOwnership implements AutoCloseable {
         }
     }
 
-    private static String namespace(ApiOrigin origin) {
+    static String namespace(ApiOrigin origin) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                     .digest(origin.uri().toASCIIString().getBytes(StandardCharsets.UTF_8)));
@@ -103,14 +128,20 @@ final class SessionOwnership implements AutoCloseable {
     /** Returns null for a missing marker; malformed markers are errors, never valid sessions. */
     Marker read() throws IOException {
         requireLock();
-        if (!Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) return null;
-        validate(marker, directory.getParent(), FILE_MODE, false);
-        if (Files.size(marker) > 256) throw new IOException("Invalid session marker");
-        String[] fields = Files.readString(marker, StandardCharsets.US_ASCII).split("\\n", -1);
+        if (Files.notExists(marker, LinkOption.NOFOLLOW_LINKS)) return null;
+        validate(marker, directory.getParent(), windows, false);
+        byte[] bytes;
+        try (var input = Files.newInputStream(marker, LinkOption.NOFOLLOW_LINKS)) {
+            bytes = input.readNBytes(257);
+        }
+        if (bytes.length > 256) throw new IOException("Invalid session marker");
+        String[] fields = new String(bytes, StandardCharsets.US_ASCII).split("\n", -1);
         try {
             if (fields.length != 5 || !"1".equals(fields[0]) || !namespace.equals(fields[1])
                     || !fields[4].isEmpty()) throw new IllegalArgumentException();
-            return new Marker(Phase.valueOf(fields[2]), UUID.fromString(fields[3]));
+            UUID generation = UUID.fromString(fields[3]);
+            if (!generation.toString().equals(fields[3])) throw new IllegalArgumentException();
+            return new Marker(Phase.valueOf(fields[2]), generation);
         } catch (IllegalArgumentException exception) {
             throw new IOException("Invalid session marker", exception);
         }
@@ -121,8 +152,7 @@ final class SessionOwnership implements AutoCloseable {
         requireLock();
         byte[] bytes = ("1\n" + namespace + "\n" + phase + "\n" + generation + "\n")
                 .getBytes(StandardCharsets.US_ASCII);
-        Path temporary = Files.createTempFile(directory, ".marker-", ".tmp",
-                PosixFilePermissions.asFileAttribute(FILE_MODE));
+        Path temporary = Files.createTempFile(directory, ".marker-", ".tmp", permissions(windows, false));
         try {
             try (FileChannel output = FileChannel.open(temporary, StandardOpenOption.WRITE,
                     LinkOption.NOFOLLOW_LINKS)) {
@@ -130,16 +160,20 @@ final class SessionOwnership implements AutoCloseable {
                 while (buffer.hasRemaining()) output.write(buffer);
                 output.force(true);
             }
-            Files.move(temporary, marker, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            try (FileChannel dir = FileChannel.open(directory, StandardOpenOption.READ)) {
-                dir.force(true);
+            if (windows != null) {
+                windows.replace(temporary, marker);
+            } else {
+                Files.move(temporary, marker, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                try (FileChannel dir = FileChannel.open(directory, StandardOpenOption.READ)) {
+                    dir.force(true);
+                }
             }
         } finally {
             Files.deleteIfExists(temporary);
         }
     }
 
-    private void requireLock() throws IOException {
+    void requireLock() throws IOException {
         if (!lock.isValid() || !channel.isOpen()) throw new IOException("Session ownership was lost");
     }
 

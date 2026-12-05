@@ -19,7 +19,6 @@ class SessionOwnershipTest {
 
     @Test
     void markerSurvivesReacquisitionAndRejectsCorruption() throws Exception {
-        requirePosix();
         Path directory = home.resolve("sessions");
         ApiOrigin origin = ApiOrigin.parse("https://example.test");
         UUID generation = UUID.randomUUID();
@@ -41,7 +40,6 @@ class SessionOwnershipTest {
 
     @Test
     void exclusiveAcrossProcessesAndIndependentAcrossOrigins() throws Exception {
-        requirePosix();
         Path directory = home.resolve("sessions");
         try (SessionOwnership owner = SessionOwnership.acquire(directory, ApiOrigin.parse("https://example.test"))) {
             assertEquals(2, probe(directory, "https://example.test"));
@@ -66,10 +64,14 @@ class SessionOwnershipTest {
     private int probe(Path directory, String origin) throws Exception {
         String main = Path.of(SessionOwnership.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
         String test = Path.of(OwnershipProbe.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+        String jna = Path.of(com.sun.jna.Native.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
+        String platform = Path.of(com.sun.jna.platform.win32.Kernel32.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI()).toString();
+        String classes = String.join(java.io.File.pathSeparator, main, test, jna, platform);
         ProcessBuilder builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Duser.home=" + home, "-cp", main + java.io.File.pathSeparator + test,
+                "--enable-native-access=ALL-UNNAMED", "-Duser.home=" + home, "-cp", classes,
                 OwnershipProbe.class.getName(), directory.toString(), origin);
-        builder.environment().clear();
+        builder.environment().keySet().retainAll(java.util.Set.of("SystemRoot", "SYSTEMROOT", "TMP", "TEMP"));
         Process process = builder.start();
         if (!process.waitFor(15, TimeUnit.SECONDS)) {
             process.destroyForcibly();

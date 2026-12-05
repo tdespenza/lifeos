@@ -3,12 +3,13 @@ package com.lifeos.desktop;
 import java.io.IOException;
 import java.time.Clock;
 import java.time.Instant;
-import java.util.UUID;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /** Owns one process's desktop session; blocking operations run outside the JavaFX thread. */
-final class SessionCoordinator {
+final class SessionCoordinator implements AutoCloseable {
     private final SessionOwnership ownership;
     private final SecureStore store;
     private final Identity identity;
@@ -24,66 +25,83 @@ final class SessionCoordinator {
         this.clock = clock;
     }
 
+    @Override
+    public synchronized void close() throws IOException {
+        begin();
+        ownership.close();
+    }
+
     synchronized boolean resume() throws IOException {
         long operation = begin();
-        SessionOwnership.Marker marker = ownership.read();
-        if (marker == null || marker.phase() != SessionOwnership.Phase.READY) return false;
         Stored stored;
         try {
-            stored = store.read();
+            SessionOwnership.Marker marker = ownership.read();
+            if (marker == null) return false;
+            if (marker.phase() != SessionOwnership.Phase.READY) {
+                // An interrupted operation may have left its predecessor in the vault.
+                store.delete();
+                return false;
+            }
+            stored = matchingRecord(marker);
         } catch (IOException exception) {
-            throw new IOException(message(invalidate(operation), "Session storage unavailable; sign in again"));
+            throw new IOException(message(invalidate(operation), "Saved session unavailable. Sign in again."));
         }
-        if (!valid(stored) || !marker.generation().equals(stored.generation)) return false;
         rotate(stored, operation);
         return true;
     }
 
     synchronized void login(String email, String password, String displayName, boolean register) throws IOException {
         long operation = begin();
-        UUID next = UUID.randomUUID();
+        establish(operation, "Sign-in could not be completed. Check your details and system credential storage.",
+                () -> identity.login(email, password, displayName, register));
+    }
+
+    synchronized Result request(long operation, String path, String method, String body, Map<String, String> headers)
+            throws IOException {
+        Active current = prepareRequest(operation);
+        Result result = identity.request(path, method, body, headers, current.accessToken);
+        if (result.status == 401) throw end(operation, "Session ended. Sign in again.");
+        checkResponse(operation, current);
+        return result;
+    }
+
+    synchronized void validateRemotely(long operation) throws IOException {
         try {
-            ownership.write(SessionOwnership.Phase.PENDING, next);
-            Tokens tokens = identity.login(email, password, displayName, register);
-            commit(tokens, next, operation);
+            Active current = prepareRequest(operation);
+            identity.validateSession(current.accessToken);
+            checkResponse(operation, current);
         } catch (IOException | RuntimeException exception) {
-            throw new IOException(message(invalidate(operation), "Sign-in could not be completed; try again"));
+            if (isGenerationCurrent(operation)) throw end(operation, "Session could not be verified. Sign in again.");
+            if (exception instanceof IOException failure) throw failure;
+            throw new IOException("Session validation could not be completed.");
         }
     }
 
-    synchronized Result request(String path, String method, String body, Map<String, String> headers) throws IOException {
-        long operation = generation.get();
+    private Active prepareRequest(long operation) throws IOException {
         Active current = requireActive(operation);
         Stored stored = requireStored(current, operation);
-        if (!clock.instant().isBefore(current.expiresAt)) {
+        if (!clock.instant().isBefore(current.refreshAt)) {
             rotate(stored, operation);
             current = requireActive(operation);
             requireStored(current, operation);
         }
-        Result result;
-        try {
-            result = identity.request(path, method, body, headers, current.accessToken);
-        } catch (IOException exception) {
-            throw new IOException(message(invalidate(operation), "Session unavailable; sign in again"));
-        }
-        if (result.status == 401) {
-            throw new IOException(message(invalidate(operation), "Session ended; sign in again"));
-        }
-        requireActive(operation);
-        requireStored(current, operation);
-        return result;
+        return requireActive(operation);
     }
 
-    /** Hides the session immediately, even while another operation is blocked on the network. */
-    Logout logout() {
-        Active captured;
-        long operation;
+    private void checkResponse(long operation, Active current) throws IOException {
+        requireActive(operation);
+        requireStored(current, operation);
+        requireActive(operation);
+    }
+
+    /** Fences pending callbacks before waiting for serialized logout work. */
+    Supplier<Logout> beginLogout() {
         synchronized (stateGuard) {
-            captured = active;
-            operation = generation.incrementAndGet();
+            Active captured = active;
+            long operation = generation.incrementAndGet();
             active = null;
+            return () -> finishLogout(captured, operation);
         }
-        return finishLogout(captured, operation);
     }
 
     private synchronized Logout finishLogout(Active captured, long operation) {
@@ -97,15 +115,9 @@ final class SessionCoordinator {
         } catch (IOException ignored) {
             // Still try both cleanup operations; the result must expose this failure.
         }
-        if (captured != null) {
-            try {
-                identity.revoke(captured.sessionId, captured.accessToken);
-                revoked = true;
-            } catch (IOException ignored) {
-                // Local invalidation is independent of remote revocation.
-            }
-        }
+        if (captured != null) revoked = revokeQuietly(captured.sessionId, captured.accessToken);
         try {
+            ownership.requireLock();
             store.delete();
             deleted = true;
         } catch (IOException ignored) {
@@ -114,23 +126,19 @@ final class SessionCoordinator {
         return new Logout(invalidated, revoked, deleted);
     }
 
-    /** May access the secure store; call off the JavaFX thread. */
-    synchronized boolean validateCurrent(long operation) throws IOException {
-        Active current = active;
-        if (generation.get() != operation || current == null) return false;
-        if (!clock.instant().isBefore(current.expiresAt)) {
-            if (!invalidate(operation)) throw new IOException(message(false, ""));
-            return false;
-        }
-        requireStored(current, operation);
-        return generation.get() == operation && active == current;
+    /** Nonblocking check used before showing protected UI. */
+    boolean isGenerationCurrent(long operation) {
+        return generation.get() == operation && active != null;
     }
 
-    /** A nonblocking final callback check after off-thread validation. */
-    boolean isGenerationCurrent(long operation) {
-        synchronized (stateGuard) {
-            return generation.get() == operation && active != null;
-        }
+    boolean canDisplay(long operation) {
+        Active current = active;
+        return current != null && generation.get() == operation && clock.instant().isBefore(current.expiresAt);
+    }
+
+    boolean needsRefresh(long operation) {
+        Active current = active;
+        return current != null && generation.get() == operation && !clock.instant().isBefore(current.refreshAt);
     }
 
     long generation() {
@@ -138,57 +146,107 @@ final class SessionCoordinator {
     }
 
     private void rotate(Stored stored, long operation) throws IOException {
+        establish(operation, "Session could not be resumed. Sign in again.", () -> {
+            Tokens tokens = identity.refresh(stored.refreshToken, UUID.randomUUID().toString());
+            if (tokens == null || !stored.sessionId.equals(tokens.sessionId)) {
+                throw new IOException("Invalid session response.");
+            }
+            return tokens;
+        });
+    }
+
+    private void establish(long operation, String failure, TokenRequest request) throws IOException {
+        requireGeneration(operation);
         UUID next = UUID.randomUUID();
+        Tokens tokens = null;
         try {
             ownership.write(SessionOwnership.Phase.PENDING, next);
-            Tokens tokens = identity.refresh(stored.refreshToken, UUID.randomUUID().toString());
-            if (!stored.sessionId.equals(tokens.sessionId)) throw new IOException("Invalid session response");
-            commit(tokens, next, operation);
-        } catch (IOException | RuntimeException exception) {
-            throw new IOException(message(invalidate(operation), "Session could not be resumed; sign in again"));
+            requireGeneration(operation);
+            Instant startedAt = clock.instant();
+            tokens = request.send();
+            commit(tokens, next, operation, startedAt);
+        } catch (IOException exception) {
+            IOException error = end(operation, failure);
+            if (tokens != null) revokeQuietly(tokens.sessionId, tokens.accessToken);
+            throw error;
         }
     }
 
-    private void commit(Tokens tokens, UUID next, long operation) throws IOException {
-        if (tokens == null || tokens.sessionId == null || tokens.accessToken == null || tokens.accessToken.isBlank()
-                || tokens.refreshToken == null || tokens.refreshToken.isBlank() || tokens.expiresInSeconds <= 0
-                || tokens.expiresInSeconds > 86400 || tokens.refreshExpiresInSeconds <= 0
-                || tokens.refreshExpiresInSeconds > 31536000) throw new IOException("Invalid session response");
-        if (generation.get() != operation) throw new IOException("Session operation was cancelled");
-        // Account for response transit and never use a token near its expiry.
-        Instant deadline = clock.instant().plusSeconds(Math.max(0, tokens.expiresInSeconds - 60));
+    private void commit(Tokens tokens, UUID next, long operation, Instant startedAt) throws IOException {
+        if (tokens == null) throw new IOException("Invalid session response.");
+        Instant expiry = startedAt.plusSeconds(tokens.expiresInSeconds);
+        Instant refresh = expiry.minusSeconds(Math.min(60, Math.max(1, tokens.expiresInSeconds / 5)));
+        requireGeneration(operation);
+        SessionOwnership.Marker pending = new SessionOwnership.Marker(SessionOwnership.Phase.PENDING, next);
+        if (!pending.equals(ownership.read())) throw new IOException("Session storage changed");
         store.write(new Stored(tokens.sessionId, tokens.refreshToken, next));
-        if (generation.get() != operation) throw new IOException("Session operation was cancelled");
+        requireGeneration(operation);
         ownership.write(SessionOwnership.Phase.READY, next);
+        var candidate = new Active(tokens.sessionId, tokens.accessToken, next, expiry, refresh);
+        if (!tokens.refreshToken.equals(readActiveRecord(candidate).refreshToken)) {
+            throw new IOException("Session storage changed");
+        }
         synchronized (stateGuard) {
-            if (generation.get() == operation) {
-                active = new Active(tokens.sessionId, tokens.accessToken, next, deadline);
+            if (generation.get() == operation && clock.instant().isBefore(expiry)) {
+                active = candidate;
                 return;
             }
         }
-        ownership.write(SessionOwnership.Phase.PENDING, UUID.randomUUID());
-        throw new IOException("Session operation was cancelled");
+        ownership.write(SessionOwnership.Phase.PENDING, next);
+        throw new IOException("Session operation expired or was cancelled");
+    }
+
+    private void requireGeneration(long operation) throws IOException {
+        if (generation.get() != operation) throw new IOException("Session operation was cancelled.");
     }
 
     private Active requireActive(long operation) throws IOException {
+        requireGeneration(operation);
         Active value = active;
-        if (generation.get() != operation || value == null) throw new IOException("Sign in to continue");
+        if (value == null) throw new IOException("Sign in to continue.");
+        if (!clock.instant().isBefore(value.expiresAt)) throw end(operation, "Session expired. Sign in again.");
         return value;
     }
 
     private Stored requireStored(Active current, long operation) throws IOException {
         try {
-            SessionOwnership.Marker marker = ownership.read();
-            Stored stored = store.read();
-            if (marker == null || marker.phase() != SessionOwnership.Phase.READY || !valid(stored)
-                    || !current.generation.equals(marker.generation())
-                    || !current.generation.equals(stored.generation) || !current.sessionId.equals(stored.sessionId)) {
-                throw new IOException("Session storage changed");
-            }
-            return stored;
+            return readActiveRecord(current);
         } catch (IOException exception) {
-            throw new IOException(message(invalidate(operation), "Session storage unavailable; sign in again"));
+            throw end(operation, "System credential storage changed or is unavailable. Unlock it, then sign in again.");
         }
+    }
+
+    private Stored readActiveRecord(Active current) throws IOException {
+        SessionOwnership.Marker marker = ownership.read();
+        if (!new SessionOwnership.Marker(SessionOwnership.Phase.READY, current.generation).equals(marker)) {
+            throw new IOException("Session storage changed.");
+        }
+        Stored stored = matchingRecord(marker);
+        if (!current.sessionId.equals(stored.sessionId)) throw new IOException("Session storage changed.");
+        return stored;
+    }
+
+    private Stored matchingRecord(SessionOwnership.Marker marker) throws IOException {
+        Stored stored = store.read();
+        if (stored == null || stored.sessionId == null || !NativeSessionStore.validRefresh(stored.refreshToken)
+                || !marker.generation().equals(stored.generation)) {
+            throw new IOException("Session storage changed.");
+        }
+        return stored;
+    }
+
+    private boolean revokeQuietly(UUID sessionId, String bearer) {
+        try {
+            ownership.requireLock();
+            identity.revoke(sessionId, bearer);
+            return true;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private IOException end(long operation, String failure) {
+        return new IOException(message(invalidate(operation), failure));
     }
 
     private boolean invalidate(long operation) {
@@ -207,6 +265,7 @@ final class SessionCoordinator {
                 // Try removing the credential even if marker persistence failed.
             }
             try {
+                ownership.requireLock();
                 store.delete();
                 deleted = true;
             } catch (IOException ignored) {
@@ -219,11 +278,6 @@ final class SessionCoordinator {
 
     private static String message(boolean invalidated, String fallback) {
         return invalidated ? fallback : "Local session cleanup could not be confirmed; revoke this device from another client.";
-    }
-
-    private static boolean valid(Stored stored) {
-        return stored != null && stored.sessionId != null && stored.generation != null
-                && stored.refreshToken != null && !stored.refreshToken.isBlank();
     }
 
     private long begin() {
@@ -239,10 +293,15 @@ final class SessionCoordinator {
         void delete() throws IOException;
     }
 
+    private interface TokenRequest {
+        Tokens send() throws IOException;
+    }
+
     interface Identity {
         Tokens login(String email, String password, String displayName, boolean register) throws IOException;
         Tokens refresh(String refreshToken, String idempotencyKey) throws IOException;
         Result request(String path, String method, String body, Map<String, String> headers, String bearer) throws IOException;
+        void validateSession(String bearer) throws IOException;
         void revoke(UUID sessionId, String bearer) throws IOException;
     }
 
@@ -264,6 +323,11 @@ final class SessionCoordinator {
         final long expiresInSeconds;
         final long refreshExpiresInSeconds;
         Tokens(UUID sessionId, String accessToken, String refreshToken, long expiresInSeconds, long refreshExpiresInSeconds) {
+            if (sessionId == null || accessToken == null || !accessToken.matches("[A-Za-z0-9._~+/-]{1,8192}={0,2}")
+                    || !NativeSessionStore.validRefresh(refreshToken) || expiresInSeconds <= 0 || expiresInSeconds > 86_400
+                    || refreshExpiresInSeconds <= 0 || refreshExpiresInSeconds > 31_536_000) {
+                throw new IllegalArgumentException("Invalid session credentials.");
+            }
             this.sessionId = sessionId;
             this.accessToken = accessToken;
             this.refreshToken = refreshToken;
@@ -276,7 +340,7 @@ final class SessionCoordinator {
         @Override public String toString() { return "Result[status=" + status + ", body=[redacted]]"; }
     }
     record Logout(boolean invalidated, boolean revoked, boolean deleted) { }
-    private record Active(UUID sessionId, String accessToken, UUID generation, Instant expiresAt) {
+    private record Active(UUID sessionId, String accessToken, UUID generation, Instant expiresAt, Instant refreshAt) {
         @Override public String toString() { return "Active[redacted]"; }
     }
 }

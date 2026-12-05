@@ -15,6 +15,7 @@ val javafxPlatform = when {
 }
 
 dependencies {
+    implementation("net.java.dev.jna:jna-platform:5.18.1")
     implementation("com.fasterxml.jackson.core:jackson-databind:2.20.1")
     implementation("org.openjfx:javafx-controls:21.0.7:$javafxPlatform")
     implementation("org.openjfx:javafx-graphics:21.0.7:$javafxPlatform")
@@ -23,9 +24,19 @@ dependencies {
 }
 
 application {
-    mainClass = "com.lifeos.desktop.LifeOsDesktopApplication"
+    mainClass = "com.lifeos.desktop.DesktopLauncher"
+    applicationDefaultJvmArgs = listOf("--enable-native-access=ALL-UNNAMED")
 }
 
 tasks.test {
     useJUnitPlatform()
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+    val scratchHome = temporaryDir.resolve("home")
+    doFirst { scratchHome.mkdirs() }
+    systemProperty("user.home", scratchHome)
+    val macJourney = providers.gradleProperty("lifeosMacDesktopJourney").getOrElse("false")
+    systemProperty("lifeos.desktop.macJourney", macJourney)
+    if (macJourney == "true") {
+        systemProperty("lifeos.desktop.testClasspath", sourceSets.test.get().runtimeClasspath.asPath)
+    }
 }

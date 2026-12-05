@@ -15,8 +15,20 @@ The desktop shell requires `LIFEOS_API_BASE_URL` to be an HTTPS origin, such as
 `https://api.example.com`, with a certificate trusted by the Java runtime. It does
 not fall back to the local HTTP gateway. Configure a TLS gateway before using
 desktop authentication; paths, credentials, queries, and fragments are not
-valid in this setting. Desktop authentication is still memory-only and does
-not yet resume sessions from platform secure storage.
+valid in this setting. Run the JVM desktop client with
+`./gradlew :clients:desktop-client:run`. Access tokens stay in memory and saved
+sign-ins use the OS credential vault.
+
+Desktop startup requires a user-owned home on a local filesystem. The default
+Keychain must be available on macOS. Windows requires Credential Manager and a
+local NTFS profile. Linux requires libsecret (`libsecret-1.so.0`), a user D-Bus
+session, and an unlocked persistent Secret Service collection. If a second
+instance shares the configured origin, close the first and restart. See
+[ADR-052](docs/adr/ADR-052-desktop-session-coordination.md) for recovery behavior.
+
+On a macOS graphical login session, run the opt-in desktop journey with
+`./gradlew -PlifeosMacDesktopJourney=true :clients:desktop-client:test`. It uses
+a scratch Keychain and a TLS fixture bound to a private Unix-domain socket.
 
 ## Getting started
 

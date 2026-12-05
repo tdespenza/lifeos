@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
@@ -15,17 +14,20 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 class SessionCoordinatorTest {
     @TempDir Path home;
-    private final Clock clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC);
+    private Instant now = Instant.parse("2026-01-01T00:00:00Z");
+    private final Clock clock = new Clock() {
+        @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
+        @Override public Clock withZone(java.time.ZoneId zone) { return Clock.fixed(now, zone); }
+        @Override public Instant instant() { return now; }
+    };
 
     @Test
     void loginAndRestartRotateAndLogout() throws Exception {
-        requirePosix();
         var store = new FakeStore();
         var identity = new FakeIdentity();
         Path path = home.resolve("sessions");
@@ -33,17 +35,17 @@ class SessionCoordinatorTest {
             var session = new SessionCoordinator(ownership, store, identity, clock);
             session.login("user", "password", "name", true);
             assertTrue(identity.register);
-            assertTrue(session.validateCurrent(session.generation()));
+            assertTrue(session.canDisplay(session.generation()));
             assertTrue(session.isGenerationCurrent(session.generation()));
-            assertEquals(200, session.request("/data", "GET", null, java.util.Map.of()).status());
+            assertEquals(200, session.request(session.generation(), "/data", "GET", null, java.util.Map.of()).status());
         }
         try (var ownership = owner(path)) {
             var session = new SessionCoordinator(ownership, store, identity, clock);
             assertTrue(session.resume());
             assertEquals(1, identity.refreshes);
-            assertTrue(session.validateCurrent(session.generation()));
-            assertEquals(new SessionCoordinator.Logout(true, true, true), session.logout());
-            assertFalse(session.validateCurrent(session.generation()));
+            assertTrue(session.canDisplay(session.generation()));
+            assertEquals(new SessionCoordinator.Logout(true, true, true), session.beginLogout().get());
+            assertFalse(session.canDisplay(session.generation()));
         }
         try (var ownership = owner(path)) {
             assertFalse(new SessionCoordinator(ownership, store, identity, clock).resume());
@@ -52,7 +54,6 @@ class SessionCoordinatorTest {
 
     @Test
     void failedRotationIsNeverRetriedAfterRestart() throws Exception {
-        requirePosix();
         var store = new FakeStore();
         var identity = new FakeIdentity();
         Path path = home.resolve("sessions");
@@ -70,8 +71,35 @@ class SessionCoordinatorTest {
     }
 
     @Test
+    void interruptedRotationCannotResumeEitherRecord() throws Exception {
+        for (boolean afterWrite : new boolean[] {false, true}) {
+            var store = new FakeStore();
+            var identity = new FakeIdentity();
+            Path path = home.resolve("sessions-" + afterWrite);
+            try (var ownership = owner(path)) {
+                new SessionCoordinator(ownership, store, identity, clock).login("u", "p", "", false);
+            }
+            try (var ownership = owner(path)) {
+                if (afterWrite) store.interruptAfterWrite = true;
+                else identity.interruptRefresh = true;
+                var session = new SessionCoordinator(ownership, store, identity, clock);
+                assertThrows(SimulatedExit.class, session::resume);
+                assertFalse(session.canDisplay(session.generation()));
+                assertEquals(SessionOwnership.Phase.PENDING, ownership.read().phase());
+            }
+            try (var ownership = owner(path)) {
+                var session = new SessionCoordinator(ownership, store, identity, clock);
+                assertFalse(session.resume());
+                assertEquals(1, identity.refreshes);
+                store.interruptAfterWrite = false;
+                session.login("u", "p", "", false);
+                assertTrue(session.canDisplay(session.generation()));
+            }
+        }
+    }
+
+    @Test
     void unauthorizedResponseInvalidatesDurableSession() throws Exception {
-        requirePosix();
         var store = new FakeStore();
         var identity = new FakeIdentity();
         Path path = home.resolve("sessions");
@@ -79,8 +107,8 @@ class SessionCoordinatorTest {
             var session = new SessionCoordinator(ownership, store, identity, clock);
             session.login("u", "p", "", false);
             identity.status = 401;
-            assertThrows(IOException.class, () -> session.request("/data", "GET", null, java.util.Map.of()));
-            assertFalse(session.validateCurrent(session.generation()));
+            assertThrows(IOException.class, () -> session.request(session.generation(), "/data", "GET", null, java.util.Map.of()));
+            assertFalse(session.canDisplay(session.generation()));
         }
         try (var ownership = owner(path)) {
             assertFalse(new SessionCoordinator(ownership, store, identity, clock).resume());
@@ -89,7 +117,6 @@ class SessionCoordinatorTest {
 
     @Test
     void failedSecureStoreWriteNeverPublishesSession() throws Exception {
-        requirePosix();
         var store = new FakeStore();
         store.failWrite = true;
         var identity = new FakeIdentity();
@@ -97,7 +124,7 @@ class SessionCoordinatorTest {
         try (var ownership = owner(path)) {
             var session = new SessionCoordinator(ownership, store, identity, clock);
             assertThrows(IOException.class, () -> session.login("u", "p", "", false));
-            assertFalse(session.validateCurrent(session.generation()));
+            assertFalse(session.canDisplay(session.generation()));
         }
         try (var ownership = owner(path)) {
             assertFalse(new SessionCoordinator(ownership, store, identity, clock).resume());
@@ -106,7 +133,6 @@ class SessionCoordinatorTest {
 
     @Test
     void logoutSeparatelyReportsRemoteAndSecureStoreFailures() throws Exception {
-        requirePosix();
         var store = new FakeStore();
         var identity = new FakeIdentity();
         try (var ownership = owner(home.resolve("sessions"))) {
@@ -114,15 +140,14 @@ class SessionCoordinatorTest {
             session.login("u", "p", "", false);
             identity.failRevoke = true;
             store.failDelete = true;
-            assertEquals(new SessionCoordinator.Logout(true, false, false), session.logout());
-            assertFalse(session.validateCurrent(session.generation()));
-            assertFalse(session.resume());
+            assertEquals(new SessionCoordinator.Logout(true, false, false), session.beginLogout().get());
+            assertFalse(session.canDisplay(session.generation()));
+            assertThrows(IOException.class, session::resume);
         }
     }
 
     @Test
     void logoutInvalidatesWhileProtectedRequestIsInFlight() throws Exception {
-        requirePosix();
         var store = new FakeStore();
         var identity = new FakeIdentity();
         try (var ownership = owner(home.resolve("sessions")); var executor = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -131,9 +156,9 @@ class SessionCoordinatorTest {
             long before = session.generation();
             identity.entered = new CountDownLatch(1);
             identity.release = new CountDownLatch(1);
-            var request = executor.submit(() -> session.request("/data", "GET", null, java.util.Map.of()));
+            var request = executor.submit(() -> session.request(session.generation(), "/data", "GET", null, java.util.Map.of()));
             assertTrue(identity.entered.await(5, TimeUnit.SECONDS));
-            var logout = executor.submit(session::logout);
+            var logout = executor.submit(() -> session.beginLogout().get());
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (session.generation() == before && System.nanoTime() < deadline) Thread.sleep(5);
             assertTrue(session.generation() != before);
@@ -146,7 +171,6 @@ class SessionCoordinatorTest {
 
     @Test
     void logoutRetainsPreviousBearerWhileRefreshIsInFlight() throws Exception {
-        requirePosix();
         var store = new FakeStore();
         var identity = new FakeIdentity();
         identity.lifetime = 60;
@@ -157,9 +181,10 @@ class SessionCoordinatorTest {
             identity.entered = new CountDownLatch(1);
             identity.release = new CountDownLatch(1);
             identity.blockRefresh = true;
-            var request = executor.submit(() -> session.request("/data", "GET", null, java.util.Map.of()));
+            now = now.plusSeconds(55);
+            var request = executor.submit(() -> session.request(session.generation(), "/data", "GET", null, java.util.Map.of()));
             assertTrue(identity.entered.await(5, TimeUnit.SECONDS));
-            var logout = executor.submit(session::logout);
+            var logout = executor.submit(() -> session.beginLogout().get());
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (session.generation() == before && System.nanoTime() < deadline) Thread.sleep(5);
             assertTrue(session.generation() != before);
@@ -169,22 +194,63 @@ class SessionCoordinatorTest {
         }
     }
 
-    private void requirePosix() {
-        Assumptions.assumeTrue(Files.getFileAttributeView(home, java.nio.file.attribute.PosixFileAttributeView.class) != null);
+    @Test
+    void idleValidationRejectsRevocationAndStoreReplacement() throws Exception {
+        var store = new FakeStore();
+        var identity = new FakeIdentity();
+        try (var ownership = owner(home.resolve("sessions"))) {
+            var session = new SessionCoordinator(ownership, store, identity, clock);
+            session.login("u", "p", "", false);
+            long first = session.generation();
+            identity.status = 401;
+            assertThrows(IOException.class, () -> session.validateRemotely(first));
+            assertFalse(session.canDisplay(first));
+
+            session.login("u", "p", "", false);
+            long second = session.generation();
+            store.stored = new SessionCoordinator.Stored(identity.id, "replacement", UUID.randomUUID());
+            assertThrows(IOException.class, () -> session.request(second, "/data", "POST", "{}", java.util.Map.of()));
+            assertFalse(session.canDisplay(second));
+        }
+    }
+
+    @Test
+    void neverReplaysAnAmbiguousMutation() throws Exception {
+        var store = new FakeStore();
+        var identity = new FakeIdentity();
+        try (var ownership = owner(home.resolve("sessions"))) {
+            var session = new SessionCoordinator(ownership, store, identity, clock);
+            session.login("u", "p", "", false);
+            long operation = session.generation();
+            now = now.plusSeconds(280);
+            identity.failRequest = true;
+            assertThrows(IOException.class, () -> session.request(operation, "/data", "POST", "{}", java.util.Map.of()));
+            assertEquals(1, identity.refreshes);
+            assertEquals(1, identity.requests);
+            assertTrue(session.canDisplay(operation));
+            now = now.plusSeconds(301);
+            assertThrows(IOException.class, () -> session.request(operation, "/data", "GET", null, java.util.Map.of()));
+            assertEquals(1, identity.requests);
+            assertFalse(session.canDisplay(operation));
+        }
     }
 
     private SessionOwnership owner(Path path) throws IOException {
         return SessionOwnership.acquire(path, ApiOrigin.parse("https://example.test"));
     }
 
+    private static final class SimulatedExit extends Error { }
+
     private static final class FakeStore implements SessionCoordinator.SecureStore {
         SessionCoordinator.Stored stored;
         boolean failWrite;
+        boolean interruptAfterWrite;
         boolean failDelete;
         public SessionCoordinator.Stored read() { return stored; }
         public void write(SessionCoordinator.Stored value) throws IOException {
             if (failWrite) throw new IOException("write failed");
             stored = value;
+            if (interruptAfterWrite) throw new SimulatedExit();
         }
         public void delete() throws IOException {
             if (failDelete) throw new IOException("delete failed");
@@ -198,8 +264,11 @@ class SessionCoordinatorTest {
         int status = 200;
         boolean register;
         boolean failRefresh;
+        boolean interruptRefresh;
         boolean failRevoke;
         boolean blockRefresh;
+        boolean failRequest;
+        int requests;
         long lifetime = 300;
         CountDownLatch entered;
         CountDownLatch release;
@@ -209,6 +278,7 @@ class SessionCoordinatorTest {
         }
         public SessionCoordinator.Tokens refresh(String refreshToken, String idempotencyKey) throws IOException {
             refreshes++;
+            if (interruptRefresh) throw new SimulatedExit();
             if (failRefresh) throw new IOException("ambiguous");
             if (blockRefresh) awaitRelease();
             return tokens();
@@ -218,7 +288,12 @@ class SessionCoordinatorTest {
             if (entered != null) {
                 awaitRelease();
             }
+            requests++;
+            if (failRequest) throw new IOException("ambiguous request");
             return new SessionCoordinator.Result(status, "{}");
+        }
+        public void validateSession(String bearer) throws IOException {
+            if (status != 200) throw new IOException("session ended");
         }
         public void revoke(UUID sessionId, String bearer) throws IOException {
             if (failRevoke) throw new IOException("revoke failed");

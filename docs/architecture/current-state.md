@@ -180,14 +180,13 @@ production deployment topology.
   mutation path. It returns safe unavailable/insufficient-evidence results until reviewed provider,
   embedding, consent, managed history, and vector operations are configured; additional actions and
   model-backed quality remain partial.
-- **No complete Angular, JavaFX, or Flutter product workflow** is implemented. All three shells now
-  have a bounded password registration/login boundary; Flutter stores its bearer in platform secure
-  storage, while Angular and JavaFX keep tokens in memory, and Angular/Flutter propagate bearers for
-  bounded Analytics reads. All shells expose the same eight destinations through native/responsive
-  navigation. Web/desktop secure storage, passkey/OIDC UX, native packaging, offline behavior, and
-  Web passkey registration/login/recovery UX is now bounded and memory-only; desktop/mobile
-  passkey/OIDC UX, secure storage beyond the mobile keystore, native packaging, offline behavior,
-  and full domain workflows remain pending.
+- **Client workflows remain partial.** All three shells share eight destinations and provide
+  password registration and login. Angular keeps tokens in memory and supports passkey
+  registration, login, and recovery. Flutter uses platform secure storage. JavaFX keeps access
+  tokens in memory and uses OS credential storage for refresh and session restoration. The
+  desktop runs one session owner per HTTPS origin and hides protected views when validation fails.
+  Desktop and mobile passkey UX, native packaging, offline behavior, and full domain workflows
+  remain pending.
 - **No production central observability deployment** is claimed. The local stack lacks managed
   secret integration, durable remote retention/backup, alert routing, and production TLS/network
   policy.

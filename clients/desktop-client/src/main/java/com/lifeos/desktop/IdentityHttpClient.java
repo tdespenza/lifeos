@@ -1,6 +1,8 @@
 package com.lifeos.desktop;
 
 import com.fasterxml.jackson.core.StreamReadConstraints;
+import com.fasterxml.jackson.core.StreamReadFeature;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayOutputStream;
@@ -19,6 +21,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import javax.net.ssl.SSLParameters;
 
 /** Bounded HTTPS transport for the existing identity and protected API contracts. */
 final class IdentityHttpClient implements SessionCoordinator.Identity {
@@ -33,7 +37,9 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
     }
 
     private static Exchange networkExchange() {
-        HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
+        var tls = new SSLParameters();
+        tls.setEndpointIdentificationAlgorithm("HTTPS");
+        HttpClient client = HttpClient.newBuilder().sslParameters(tls).connectTimeout(Duration.ofSeconds(3))
                 .followRedirects(HttpClient.Redirect.NEVER).build();
         return request -> {
             var pending = client.sendAsync(request, response -> new BoundedBody());
@@ -54,7 +60,8 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
     IdentityHttpClient(ApiOrigin origin, Exchange exchange) {
         this.origin = origin;
         this.exchange = exchange;
-        this.json = new ObjectMapper();
+        this.json = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+        this.json.getFactory().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION.mappedFeature());
         this.json.getFactory().setStreamReadConstraints(StreamReadConstraints.builder()
                 .maxNestingDepth(32).maxStringLength(MAX_BODY).maxNumberLength(32).build());
     }
@@ -89,13 +96,26 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
         if ("POST".equals(method)) {
             byte[] bytes = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
             if (bytes.length > MAX_BODY) throw new IOException("Request too large");
-            builder.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofByteArray(bytes));
+            builder.header("Content-Type", "application/json").POST(singleSend(bytes));
         } else {
             builder.GET();
         }
         Response response = exchange.send(builder.build());
         if (response.body.length > MAX_BODY) throw new IOException("Response too large");
         return new SessionCoordinator.Result(response.status, new String(response.body, StandardCharsets.UTF_8));
+    }
+
+    @Override
+    public void validateSession(String bearer) throws IOException {
+        // Identity authenticates the bearer against durable session state before listing any devices.
+        var result = request("/api/v1/auth/sessions?limit=1", "GET", null, Map.of(), bearer);
+        requireSuccess(result.status());
+        try {
+            JsonNode page = json.readTree(result.body());
+            if (page == null || !page.path("sessions").isArray()) throw new IOException();
+        } catch (IOException exception) {
+            throw new IOException("Invalid session validation response.");
+        }
     }
 
     @Override
@@ -110,7 +130,7 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
         if (bytes.length > MAX_BODY) throw new IOException("Request too large");
         HttpRequest.Builder builder = requestBuilder(path).header("Content-Type", "application/json");
         headers.forEach(builder::header);
-        Response response = exchange.send(builder.POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build());
+        Response response = exchange.send(builder.POST(singleSend(bytes)).build());
         requireSuccess(response.status);
         if (response.body.length > MAX_BODY) throw new IOException("Response too large");
         return response.body;
@@ -143,11 +163,9 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
             UUID session = UUID.fromString(sessionText);
             JsonNode expires = value.get("expiresIn");
             JsonNode refreshExpires = value.get("refreshExpiresIn");
-            if (!session.toString().equalsIgnoreCase(sessionText) || access.isBlank() || refresh.isBlank()
-                    || expires == null || !expires.isIntegralNumber()
+            if (!session.toString().equalsIgnoreCase(sessionText) || expires == null || !expires.isIntegralNumber()
                     || !expires.canConvertToLong() || refreshExpires == null || !refreshExpires.isIntegralNumber()
-                    || !refreshExpires.canConvertToLong() || expires.longValue() <= 0 || expires.longValue() > 86400
-                    || refreshExpires.longValue() <= 0 || refreshExpires.longValue() > 31536000) {
+                    || !refreshExpires.canConvertToLong()) {
                 throw new IOException("Invalid authentication response");
             }
             return new SessionCoordinator.Tokens(session, access, refresh, expires.longValue(), refreshExpires.longValue());
@@ -160,6 +178,23 @@ final class IdentityHttpClient implements SessionCoordinator.Identity {
         JsonNode node = value.get(field);
         if (node == null || !node.isTextual()) throw new IOException("Invalid authentication response");
         return node.textValue();
+    }
+
+    private static HttpRequest.BodyPublisher singleSend(byte[] bytes) {
+        if (bytes.length == 0) return HttpRequest.BodyPublishers.noBody();
+        var publisher = HttpRequest.BodyPublishers.ofByteArray(bytes);
+        var sent = new AtomicBoolean();
+        return HttpRequest.BodyPublishers.fromPublisher(subscriber -> {
+            if (sent.compareAndSet(false, true)) {
+                publisher.subscribe(subscriber);
+            } else {
+                subscriber.onSubscribe(new Flow.Subscription() {
+                    @Override public void request(long n) { }
+                    @Override public void cancel() { }
+                });
+                subscriber.onError(new IOException("Request cannot be replayed."));
+            }
+        }, bytes.length);
     }
 
     private static void requireSuccess(int status) throws IOException {

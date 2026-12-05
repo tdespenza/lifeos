@@ -16,6 +16,7 @@ WORKLOAD = 'fixture-workload-token'
 TITLE = 'private-calendar-title-435'
 DESCRIPTION = 'private-calendar-description-435'
 TOPIC = 'lifeos.notification.requested.v2'
+DLT = TOPIC + '.DLT'
 GROUP = 'fixture-notification'
 STATE = '/state/outage.json'
 
@@ -170,25 +171,31 @@ def verify(fact):
     assert len(rows) == 1 and rows[0][1] == 'PROCESSED' and str(rows[0][3]) == event['id']
     assert str(rows[0][4]) == fact['correlation'] and rows[0][5] == 'America/Chicago'
     assert rows[0][6] == dt.datetime.fromisoformat(fact['start'].replace('Z', '+00:00')) and rows[0][8] == 'REALTIME'
-    producer = KafkaProducer(bootstrap_servers='kafka:29092', request_timeout_ms=5000, max_block_ms=5000)
+    partition = TopicPartition(TOPIC, record.partition)
+    dead_letter_partition = TopicPartition(DLT, record.partition)
+    consumer = KafkaConsumer(bootstrap_servers='kafka:29092', group_id=GROUP, enable_auto_commit=False,
+                             request_timeout_ms=15000, api_version_auto_timeout_ms=5000)
     try:
-        metadata = producer.send(TOPIC, key=record.key, value=record.value, headers=record.headers).get(timeout=15)
-    finally:
-        producer.close(timeout=5)
-    consumer = KafkaConsumer(bootstrap_servers='kafka:29092', group_id=GROUP, enable_auto_commit=False)
-    try:
-        partition = TopicPartition(TOPIC, metadata.partition)
+        dead_letter_end = consumer.end_offsets([dead_letter_partition])[dead_letter_partition]
+        producer = KafkaProducer(bootstrap_servers='kafka:29092', request_timeout_ms=5000, max_block_ms=5000)
+        try:
+            metadata = producer.send(TOPIC, partition=record.partition, key=record.key,
+                                     value=record.value, headers=record.headers).get(timeout=15)
+        finally:
+            producer.close(timeout=5)
         wait('replay offset committed', lambda: (offset if (offset := consumer.committed(partition)) is not None and offset > metadata.offset else None))
+        assert durable(rem[1]) == rows, 'replay changed durable identities or work set'
+        # Notification publishes rejected records to the matching DLT partition before committing.
+        assert consumer.end_offsets([dead_letter_partition])[dead_letter_partition] == dead_letter_end, 'replay reached the V2 dead-letter topic'
     finally:
         consumer.close()
-    assert durable(rem[1]) == rows, 'replay changed durable identities or work set'
-    print('verified broker event, committed work and replay', flush=True)
+    print('verified broker event, committed work and replay without dead-lettering', flush=True)
 
 
 def initialize():
     admin = KafkaAdminClient(bootstrap_servers='kafka:29092', request_timeout_ms=10000)
     try:
-        topics = ['lifeos.notification.requested.v1', 'lifeos.notification.requested.v1.DLT', TOPIC, TOPIC + '.DLT', 'lifeos.notification.delivery-status.v1']
+        topics = ['lifeos.notification.requested.v1', 'lifeos.notification.requested.v1.DLT', TOPIC, DLT, 'lifeos.notification.delivery-status.v1']
         admin.create_topics([NewTopic(t, 3, 1) for t in topics])
     finally:
         admin.close()

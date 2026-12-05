@@ -144,13 +144,14 @@ containers, volumes, images, network, and scratch Gradle home on completion; mis
 timeouts, failed assertions, and teardown failures cause a nonzero exit.
 
 The network-local driver verifies the Calendar HTTP-to-Kafka-to-Notification path, privacy-safe V2
-fields, persisted identity and timezone, replay after the Notification group commits its offset,
-and one durable REALTIME work item. It stops and restarts the same broker after observing a
-pending retry while independent Calendar reads and writes succeed. It also checks that a reminder
-over 60 seconds late expires before outboxing. Polling deadlines are at most 120 seconds, broker
-startup is bounded at 180 seconds, topic creation at 90 seconds, and scenario driver phases at
-180–300 seconds. The test-only retry cap is raised to keep the recovery case pending; production
-limits are unchanged. Calendar retains event-start expiry on already-outboxed work; a dead-lettered
+fields, and persisted identity and timezone. It waits for the Notification group's replay offset
+to commit, checks that the corresponding V2 dead-letter partition did not advance, and compares
+the durable rows for the original notification and its REALTIME work. It stops and restarts the
+same broker after observing a pending retry while independent Calendar reads and writes succeed.
+It also checks that a reminder over 60 seconds late expires before outboxing. Polling deadlines
+are at most 120 seconds, broker startup is bounded at 180 seconds, topic creation at 90 seconds,
+and scenario driver phases at 180–300 seconds. The test-only retry cap is raised to keep the
+recovery case pending. Calendar retains event-start expiry on already-outboxed work. A dead-lettered
 row is not automatically replayed. This is local broker-to-database evidence, not staging or
 provider-delivery evidence.
 

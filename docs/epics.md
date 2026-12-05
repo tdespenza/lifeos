@@ -2345,6 +2345,15 @@ So that clients do not coordinate multiple backend calls themselves.
 **When** aggregation runs
 **Then** depth/complexity limits, timeouts, and bulkheads protect the gateway and the response identifies errors without leaking source details.
 
+**Implementation**
+
+`DashboardV1` uses the authenticated `POST /graphql` entry point with one
+bounded Task, Calendar, and Finance aggregate. The gateway accepts raw queries during the
+transition and applies the same depth, complexity, byte, and deadline limits to both request forms.
+The default REST adapter and the opt-in mTLS gRPC path share per-source resilience and report
+availability independently of metric placeholders. See the [gateway API](api/gateway-service.md#graphql-dashboard)
+and [dashboard operations](operations/observability.md#operate-the-graphql-dashboard).
+
 ### Story 13.2: Habit trends
 
 As an authenticated user,

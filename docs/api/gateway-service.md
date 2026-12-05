@@ -358,18 +358,48 @@ For Media, monitor `gateway.media.upload.inflight`,
 
 ## GraphQL dashboard
 
-`POST /graphql` is the authenticated dashboard aggregation entry point. The gateway accepts only
-POST requests with a bounded 64 KiB GraphQL document, applies the same Redis pre-authenticated and
-subject rate limits as REST routes, and propagates the bearer token to owner-scoped downstream
-reads. The `dashboard(periodDays: Int = 30)` query clamps the period to 1–90 days and returns
-explicit `COMPLETE`, `PARTIAL`, or `UNAVAILABLE` source status instead of inventing values when a
-Task, Calendar, or Finance dependency is unavailable. Source fan-out is bounded to 100 rows per
-downstream response and all rejection responses include the ingress correlation ID.
+Send an authenticated JSON POST to `/graphql` with
+`Authorization: Bearer <access-token>`. Use the checked-in
+[`DashboardV1` operation](../../services/gateway-service/src/main/resources/graphql-operations/dashboard-v1.graphql).
 
-The versioned internal protobufs live in `contracts/grpc-contracts` and define scoped Task,
-Calendar, and Finance metric messages for the internal transport. By default the gateway uses
-bounded REST compatibility calls. When `LIFEOS_GATEWAY_DASHBOARD_GRPC_ENABLED=true` and all three
-service mTLS/workload credentials are supplied, the resolver switches to the gRPC contracts,
-sends only the validated personal account UUID plus the `personal` tenant, and applies a bounded
-per-source deadline. It never forwards the end-user bearer token to gRPC. Household aggregation
-requires a future explicit tenant selector and policy descriptor.
+```json
+{
+  "operationId": "DashboardV1",
+  "variables": { "periodDays": 30 }
+}
+```
+
+`DashboardV1` is both the stable registry identifier and the GraphQL operation name. Omit
+`query` when sending a registry identifier. If supplied, `operationName` must agree with the
+registry entry. Omitting `periodDays` uses 30. The resolver clamps it to 1–90. The gateway continues
+to accept raw GraphQL requests with `query`, optional `operationName`, and `variables` during
+the transition. Persisted and raw queries share the same authentication, subject rate limits, schema,
+and execution limits. Future breaking changes to the persisted document require a new identifier.
+
+The response includes `generatedAt`, `periodDays`, `status`, Task totals, Calendar event counts,
+Finance budget and transaction counts, and one source entry each for `tasks`, `calendar`, and
+`finance`. Each source includes `status` and `latencyMillis`. Optional `observedAt` is an RFC 3339
+UTC timestamp when the gRPC source supplies a valid protobuf timestamp. It is null for REST,
+unavailable sources, and unknown freshness. `generatedAt` records when the gateway composed the
+response.
+
+- `COMPLETE` means all three sources are available.
+- `PARTIAL` means at least one source is available and at least one is unavailable.
+- `UNAVAILABLE` means all three sources are unavailable.
+
+Check each source's status before displaying its metrics. Zero values for an unavailable source are
+compatibility placeholders. The REST adapter counts up to the first 100 rows for each read and uses
+the downstream list endpoints' time coverage. The gateway sends the bounded period to the gRPC
+sources, whose current v1 implementations return account- and tenant-scoped counts over stored rows.
+
+Each operation may select the dashboard root once, with a maximum field depth of 8 and a maximum of
+100 expanded fields. The gateway counts aliases and fragment expansions, including selections
+under conditional directives. Fragment traversal has a 200-selection work limit per operation.
+Request and serialized response bodies each have a 64 KiB ceiling. The gateway returns HTTP 413
+for an oversized request, including chunked uploads, and a complete GraphQL error object if the
+serialized result exceeds the response limit. The GraphQL HTTP endpoint serves JSON. Validation
+errors use a generic message. Source failures are expressed through availability, and the gateway
+returns the ingress correlation ID for diagnosis.
+
+See [dashboard operations](../operations/observability.md#operate-the-graphql-dashboard) for
+deployment settings and source telemetry.

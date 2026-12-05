@@ -23,6 +23,7 @@ type SourceStatus {
   source: String!
   status: String!
   latencyMillis: Int!
+  observedAt: String
 }
 
 type TaskMetrics {

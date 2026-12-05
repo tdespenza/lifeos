@@ -31,7 +31,7 @@ public record DashboardSnapshot(
         UNAVAILABLE
     }
 
-    public record SourceStatus(String source, String status, int latencyMillis) {
+    public record SourceStatus(String source, String status, int latencyMillis, String observedAt) {
         public SourceStatus {
             if (source == null || source.isBlank() || source.length() > 32) {
                 throw new IllegalArgumentException("source must be bounded and non-blank");

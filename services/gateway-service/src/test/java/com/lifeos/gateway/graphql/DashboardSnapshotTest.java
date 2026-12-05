@@ -16,7 +16,7 @@ class DashboardSnapshotTest {
                 new DashboardSnapshot.TaskMetrics(3, 2, 1),
                 new DashboardSnapshot.CalendarMetrics(0, "UNAVAILABLE"),
                 new DashboardSnapshot.FinanceMetrics(1, 4, "AVAILABLE"),
-                java.util.List.of(new DashboardSnapshot.SourceStatus("tasks", "AVAILABLE", 12)));
+                java.util.List.of(new DashboardSnapshot.SourceStatus("tasks", "AVAILABLE", 12, null)));
 
         assertThat(snapshot.status()).isEqualTo(DashboardSnapshot.AggregateStatus.PARTIAL);
         assertThat(snapshot.tasks().active()).isEqualTo(2);

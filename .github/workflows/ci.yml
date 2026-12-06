@@ -61,6 +61,8 @@ jobs:
     name: Compile services
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      mutation-tasks: ${{ steps.mutation-tasks.outputs.tasks }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -78,6 +80,12 @@ jobs:
 
       - name: Compile all Java modules
         run: ./gradlew --no-daemon compileProject
+
+      - name: List service mutation tasks
+        id: mutation-tasks
+        run: |
+          tasks="$(./gradlew --no-daemon --quiet listMutationTasks)"
+          printf 'tasks=%s\n' "$tasks" >> "$GITHUB_OUTPUT"
 
   static-analysis:
     name: Static analysis
@@ -165,10 +173,16 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  mutation:
-    name: Mutation testing
+  mutation-service:
+    name: PIT (${{ matrix.task }})
+    needs: compile
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        task: ${{ fromJSON(needs.compile.outputs.mutation-tasks) }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -184,17 +198,35 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
 
-      - name: Run PIT mutation analysis
-        run: ./gradlew --no-daemon mutationTest
+      - name: Run service PIT mutation analysis
+        env:
+          PIT_TASK: ${{ matrix.task }}
+        run: ./gradlew --no-daemon "$PIT_TASK"
 
       - name: Publish mutation reports
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
-          name: mutation-reports-${{ github.run_attempt }}
-          path: services/*/build/reports/pitest/**
-          if-no-files-found: warn
+          name: mutation-reports-${{ github.run_attempt }}-${{ strategy.job-index }}
+          path: '**/build/reports/pitest/**'
+          if-no-files-found: error
           retention-days: 14
+
+  mutation:
+    name: Mutation testing
+    if: always()
+    needs: mutation-service
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require every service PIT job to succeed
+        env:
+          MUTATION_RESULT: ${{ needs.mutation-service.result }}
+        run: |
+          if [[ "$MUTATION_RESULT" != success ]]; then
+            echo "::error::The service PIT matrix did not succeed ($MUTATION_RESULT)."
+            exit 1
+          fi
 
   sbom:
     name: Generate and validate SBOM

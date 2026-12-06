@@ -1,6 +1,7 @@
+import info.solidsoft.gradle.pitest.PitestPluginExtension
+import org.gradle.api.tasks.JavaExec
 import org.gradle.api.tasks.compile.JavaCompile
 import org.gradle.api.tasks.testing.Test
-import org.gradle.api.tasks.JavaExec
 
 plugins {
     java
@@ -10,16 +11,23 @@ plugins {
 
 // The dashboard fan-out uses Java 25's preview StructuredTaskScope. Keep preview enabled only for
 // this service; other modules opt in independently when they actually use a preview API.
+val previewFlag = "--enable-preview"
+
 tasks.withType<JavaCompile>().configureEach {
-    options.compilerArgs.add("--enable-preview")
+    options.compilerArgs.add(previewFlag)
 }
 
 tasks.withType<Test>().configureEach {
-    jvmArgs("--enable-preview")
+    jvmArgs(previewFlag)
 }
 
 tasks.withType<JavaExec>().configureEach {
-    jvmArgs("--enable-preview")
+    jvmArgs(previewFlag)
+}
+
+extensions.configure<PitestPluginExtension> {
+    // PIT launches a separate JVM for coverage and mutation execution.
+    jvmArgs.add(previewFlag)
 }
 
 // Keep Netty on a single patched line for CVE-2026-75595.

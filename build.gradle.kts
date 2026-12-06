@@ -1,4 +1,5 @@
 import com.diffplug.gradle.spotless.SpotlessExtension
+import groovy.json.JsonOutput
 import info.solidsoft.gradle.pitest.PitestPluginExtension
 import org.gradle.api.plugins.quality.Checkstyle
 import org.gradle.api.plugins.quality.CheckstyleExtension
@@ -266,10 +267,22 @@ tasks.register("staticAnalysis") {
     dependsOn(javaSubprojectTaskPaths("checkstyleTest"))
 }
 
+val mutationTasks = serviceTaskPaths("pitest")
+
 tasks.register("mutationTest") {
     description = "Runs PIT mutation analysis for every service and emits XML/HTML reports."
     group = "verification"
-    dependsOn(serviceTaskPaths("pitest"))
+    dependsOn(mutationTasks)
+}
+
+tasks.register("listMutationTasks") {
+    description = "Prints the service PIT task paths as JSON for the CI matrix."
+    group = "verification"
+    doLast {
+        val paths = mutationTasks.get().sorted()
+        check(paths.isNotEmpty()) { "No service mutation tasks found" }
+        println(JsonOutput.toJson(paths))
+    }
 }
 
 tasks.register("compileServices") {

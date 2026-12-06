@@ -1425,8 +1425,9 @@ So that intended work becomes actionable on my schedule.
 
 **Current boundary:** due reminders are leased, transformed into privacy-safe
 `NotificationRequestedV2` outbox records, and relayed with bounded retry/dead-letter behavior.
-Notification consumes V2 durably. A real broker/provider deployment and end-to-end replay are not
-claimed complete.
+Notification consumes V2 durably. The [local broker fixture](api/calendar-service.md#local-broker-verification)
+verifies replay with unchanged durable work, outage recovery, and scheduler expiry. Deployment
+verification is tracked separately.
 
 As an authenticated user,
 I want reminders before calendar events,

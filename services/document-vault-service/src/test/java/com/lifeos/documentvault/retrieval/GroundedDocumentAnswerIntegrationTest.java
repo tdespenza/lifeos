@@ -88,6 +88,7 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -394,6 +395,10 @@ class GroundedDocumentAnswerIntegrationTest {
         String withBackground = (shortFact + " Archived correspondence " + "from the signed lease ".repeat(80)).substring(0, 1600);
         return Stream.of(
                 Arguments.of(dateQuestion, "Renewal date: 06/15/2027", "Renewal date: 06/15/2027", 256),
+                Arguments.of(dateQuestion, "The agreement renews on 15 June 2027.",
+                        "The agreement renews on 15 June 2027.", 256),
+                Arguments.of(dateQuestion, "The agreement renews on June 15, 2027.",
+                        "The agreement renews on June 15, 2027.", 256),
                 Arguments.of(dateQuestion, "The renewal date is set. It is June 15, 2027.",
                         "The renewal date is set. It is June 15, 2027.", 256),
                 Arguments.of("When is the Atlas renewal?", "The Atlas renewal is scheduled. The date is Jun 15, 2027.",
@@ -446,6 +451,8 @@ class GroundedDocumentAnswerIntegrationTest {
                 Arguments.of("Where is the signed contract?", "Signed contract location: see email from Legal."),
                 Arguments.of("When is the Atlas contract signing date?",
                         "The Atlas contract signing date is confirmed. The new term starts on May 6, 2027."),
+                Arguments.of("When is the Atlas renewal date?",
+                        "The Atlas signing date was confirmed. It is August 15, 2027."),
                 Arguments.of(QUESTION, "The Atlas budget is pending. Another project has 500 credits."));
     }
 
@@ -525,16 +532,21 @@ class GroundedDocumentAnswerIntegrationTest {
                         + " as this date applies only to the Canadian subsidiary.", 256));
     }
 
-    @Test
-    void citesTheExplicitLeaseRenewalCorrection() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "The lease renewal date was initially listed as August 15, 2027.",
+            "The lease renewal date is August 15, 2027."
+    })
+    void citesTheExplicitLeaseRenewalCorrection(String earlier) throws Exception {
         String corrected = "Correction: the lease renewal date is September 12, 2027.";
-        var document = upload(owner, "The lease renewal date was initially listed as August 15, 2027. " + corrected);
+        var document = upload(owner, earlier + " " + corrected);
         search(projected.getFirst());
 
         question("When is the lease renewal date?").andExpect(status().isOk())
                 .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
                 .andExpect(jsonPath("$.content").value(containsString(corrected)))
-                .andExpect(jsonPath("$.content").value(not(containsString("August 15"))));
+                .andExpect(jsonPath("$.content").value(not(containsString("August 15"))))
+                .andExpect(jsonPath("$.content").value(not(containsString("It is unclear which date applies."))));
 
         upload(owner, "Lease renewal date: 09/12/2027.");
         search(projected.getLast(), projected.getFirst());
@@ -566,6 +578,41 @@ class GroundedDocumentAnswerIntegrationTest {
     }
 
     @Test
+    void keepsTheSigningDateOutOfTheRenewalComparison() throws Exception {
+        upload(owner, "The lease renewal date is August 15, 2027 and the signing date is July 1, 2027.");
+        var combined = projected.getLast();
+        String agreement = "The lease renewal date is 08/15/2027.";
+        var corroborating = upload(owner, agreement);
+        search(projected.getLast(), combined);
+
+        question("When is the lease renewal date?", 8, 64).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(corroborating.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString(agreement)))
+                .andExpect(jsonPath("$.content").value(not(containsString("It is unclear which date applies."))));
+    }
+
+    @Test
+    void treatsSwappedRegionalAssignmentsAsConflictingEvenWithTheSameDates() throws Exception {
+        String firstDates = "The Atlas renewal date is May 6, 2027 for Canada and June 12, 2027 for the US.";
+        String secondDates = "The Atlas renewal date is June 12, 2027 for Canada and May 6, 2027 for the US.";
+        var first = upload(owner, firstDates);
+        var second = upload(owner, secondDates);
+        for (String query : List.of("When is the Atlas renewal date?", "When is the Atlas renewal date for Canada?")) {
+            search(projected.getFirst(), projected.getLast());
+            question(query, 8, 64).andExpect(status().isUnprocessableEntity())
+                    .andExpect(jsonPath("$.code").value("GROUNDED_ANSWER_BUDGET_TOO_SMALL"));
+
+            search(projected.getFirst(), projected.getLast());
+            question(query, 8, 256).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.sourceDocumentIds[0]").value(first.id().toString()))
+                    .andExpect(jsonPath("$.sourceDocumentIds[1]").value(second.id().toString()))
+                    .andExpect(jsonPath("$.content").value(containsString(firstDates)))
+                    .andExpect(jsonPath("$.content").value(containsString(secondDates)))
+                    .andExpect(jsonPath("$.content").value(containsString("It is unclear which date applies.")));
+        }
+    }
+
+    @Test
     void recognizesEquivalentNumericAndWrittenDates() throws Exception {
         var numeric = upload(owner, "The lease renewal date is 08/15/2027.");
         var first = projected.getLast();
@@ -578,20 +625,32 @@ class GroundedDocumentAnswerIntegrationTest {
                 .andExpect(jsonPath("$.content").value(not(containsString("It is unclear which date applies."))));
     }
 
-    @Test
-    void optionalContextDoesNotCrowdOutTheLastVerifiedAnswer() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void keepsTheLastVerifiedAnswerWithAnyRequiredContext(boolean referringDate) throws Exception {
         var candidates = new ArrayList<DocumentCandidate>();
         for (int i = 0; i < 7; i++) {
-            upload(owner, "P".repeat(1598) + ". " + "B".repeat(1598) + ".");
+            upload(owner, "P".repeat(1598) + ". " + "B".repeat(referringDate ? 2335 : 1598) + ".");
             candidates.add(projected.getLast());
         }
-        var answer = upload(owner, TEXT + " " + "Y".repeat(650) + ".");
+        String query = QUESTION;
+        String expected = TEXT;
+        String source = TEXT + " " + "Y".repeat(650) + ".";
+        if (referringDate) {
+            String anchor = "The Atlas renewal date is confirmed.";
+            String date = "It is August 15, 2027.";
+            expected = anchor + " " + date;
+            source = "X".repeat(1600 - anchor.length() - 3) + ". " + expected;
+            query = "When is the Atlas renewal date?";
+        }
+        var answer = upload(owner, source);
         candidates.add(projected.getLast());
-        search(candidates.toArray(DocumentCandidate[]::new));
-
-        question(QUESTION).andExpect(status().isOk())
-                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(answer.id().toString()))
-                .andExpect(jsonPath("$.content").value(containsString(TEXT)));
+        for (var ordered : List.of(candidates, candidates.reversed())) {
+            search(ordered.toArray(DocumentCandidate[]::new));
+            question(query).andExpect(status().isOk())
+                    .andExpect(jsonPath("$.sourceDocumentIds[0]").value(answer.id().toString()))
+                    .andExpect(jsonPath("$.content").value(containsString(expected)));
+        }
     }
 
     @Test

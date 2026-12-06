@@ -21,6 +21,7 @@ import io.micrometer.observation.Observation;
 import io.micrometer.observation.ObservationRegistry;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -74,7 +75,7 @@ public class DocumentEvidenceService {
                 byDocument.computeIfAbsent(id, ignored -> new ArrayList<>()).add(candidate);
             }
         }
-        Map<DocumentCandidate, DocumentChunks.EvidenceChunk> excerpts = new HashMap<>();
+        Map<DocumentCandidate, String> excerpts = new HashMap<>();
         var authorizedSources = new HashMap<UUID, VaultDocument>();
         long remainingBytes = MAX_BATCH_SOURCE_BYTES;
         for (var entry : byDocument.entrySet()) {
@@ -84,13 +85,13 @@ public class DocumentEvidenceService {
             }
             remainingBytes -= document.getContentLength();
             var text = sourceText.read(document, checkTime(deadline));
-            Map<String, DocumentChunks.EvidenceChunk> reconstructed = new HashMap<>();
+            Map<String, String> reconstructed = new HashMap<>();
             var requestedChunks = new HashSet<UUID>();
             for (var candidate : entry.getValue()) {
                 requestedChunks.add(UUID.fromString(candidate.getChunkId()));
             }
             for (var chunk : chunks.evidence(document, text, requestedChunks)) {
-                reconstructed.put(chunk.id().toString(), chunk);
+                reconstructed.put(chunk.id().toString(), chunk.text());
             }
             for (var candidate : entry.getValue()) {
                 var excerpt = reconstructed.get(candidate.getChunkId());
@@ -113,26 +114,26 @@ public class DocumentEvidenceService {
         for (var document : load(subject, rechecked, deadline)) {
             current.put(document.getId().toString(), document.getVersion());
         }
-        // Reserve complete passages in rank order before spending any space on preceding sentences.
-        var retained = new LinkedHashMap<DocumentCandidate, DocumentChunks.EvidenceChunk>();
+        var eligible = ordered.stream().filter(candidate -> excerpts.containsKey(candidate)
+                && current.getOrDefault(candidate.getDocumentId(), -1L) == candidate.getIndexedVersion()).toList();
         int remainingCharacters = DocumentEvidenceContract.MAX_TEXT_CHARACTERS;
-        for (var candidate : ordered) {
-            var excerpt = excerpts.get(candidate);
-            if (excerpt != null && current.getOrDefault(candidate.getDocumentId(), -1L) == candidate.getIndexedVersion()
-                    && excerpt.text().length() <= remainingCharacters) {
-                retained.put(candidate, excerpt);
-                remainingCharacters -= excerpt.text().length();
+        int share = remainingCharacters / Math.max(1, eligible.size());
+        var included = new HashSet<DocumentCandidate>();
+        // Give each complete passage its share first. Larger windows use the spare capacity in rank order.
+        for (var candidate : eligible.stream()
+                .sorted(Comparator.comparing(candidate -> excerpts.get(candidate).length() > share)).toList()) {
+            int length = excerpts.get(candidate).length();
+            if (length <= remainingCharacters) {
+                included.add(candidate);
+                remainingCharacters -= length;
             }
         }
         var response = ResolveCandidatesResponse.newBuilder();
-        for (var entry : retained.entrySet()) {
-            var excerpt = entry.getValue();
-            String text = excerpt.text();
-            if (excerpt.preceding().length() <= remainingCharacters) {
-                text = excerpt.preceding() + text;
-                remainingCharacters -= excerpt.preceding().length();
+        for (var candidate : eligible) {
+            if (included.contains(candidate)) {
+                response.addExcerpts(VerifiedDocumentExcerpt.newBuilder().setSource(candidate)
+                        .setText(excerpts.get(candidate)));
             }
-            response.addExcerpts(VerifiedDocumentExcerpt.newBuilder().setSource(entry.getKey()).setText(text));
         }
         checkTime(deadline);
         return response.build();

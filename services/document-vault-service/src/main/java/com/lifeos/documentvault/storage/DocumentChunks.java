@@ -2,6 +2,7 @@ package com.lifeos.documentvault.storage;
 
 import com.lifeos.documentvault.config.QdrantDocumentProperties;
 import com.lifeos.documentvault.domain.VaultDocument;
+import com.lifeos.grpc.document.v1.DocumentDateEvidence;
 import com.lifeos.grpc.document.v1.DocumentEvidenceContract;
 import java.nio.charset.StandardCharsets;
 import java.text.BreakIterator;
@@ -29,11 +30,11 @@ public class DocumentChunks {
     }
 
     /** Verify complete sentences from the stored text while retaining the indexed coordinates. */
-    public List<EvidenceChunk> evidence(VaultDocument document, SearchableDocumentText projection, Set<UUID> requested) {
+    public List<Chunk> evidence(VaultDocument document, SearchableDocumentText projection, Set<UUID> requested) {
         String text = projection.text();
         var sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
         sentences.setText(text);
-        var result = new ArrayList<EvidenceChunk>();
+        var result = new ArrayList<Chunk>();
         // Indexed ranges are ordered, so both edges share one forward sentence scan.
         int boundary = sentences.first();
         int previous = boundary;
@@ -68,10 +69,13 @@ public class DocumentChunks {
             if (start < end) {
                 String excerpt = text.substring(start, end).strip();
                 if (!excerpt.isEmpty()) {
-                    // Leading context is optional. Complete sentences intersecting the chunk take priority.
-                    String context = end - contextStart <= DocumentEvidenceContract.MAX_CHUNK_CHARACTERS
-                            ? text.substring(contextStart, start).stripLeading() : "";
-                    result.add(new EvidenceChunk(range.id(), excerpt, context));
+                    // A referring date or correction needs its antecedent in the same evidence window.
+                    if (contextStart < start && end - contextStart <= DocumentEvidenceContract.MAX_CHUNK_CHARACTERS
+                            && (DocumentDateEvidence.REFERRING_DATE.matcher(excerpt).lookingAt()
+                                    || DocumentDateEvidence.CORRECTION.matcher(excerpt).lookingAt())) {
+                        excerpt = text.substring(contextStart, end).strip();
+                    }
+                    result.add(new Chunk(range.id(), excerpt));
                 }
             }
         }
@@ -95,13 +99,6 @@ public class DocumentChunks {
     }
 
     private record ChunkRange(UUID id, int start, int end) {}
-
-    public record EvidenceChunk(UUID id, String text, String preceding) {
-        @Override
-        public String toString() {
-            return "EvidenceChunk[redacted]";
-        }
-    }
 
     public record Chunk(UUID id, String text) {
         @Override

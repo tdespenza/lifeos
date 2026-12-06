@@ -1,11 +1,14 @@
 package com.lifeos.assistant.retrieval;
 
+import com.lifeos.grpc.document.v1.DocumentDateEvidence;
 import java.text.BreakIterator;
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -22,23 +25,22 @@ final class GroundedExcerptSelection {
             "do", "does", "did", "can", "could", "would", "will", "be", "been", "has", "have", "had",
             "you", "please", "tell", "me", "my", "i", "we", "our", "it", "its", "s", "about", "of", "in", "on", "to",
             "for", "and");
-    private static final String DATE_VALUE =
-            "(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?"
-                    + "|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\.?\\h+\\d{1,2}"
-                    + "(?:st|nd|rd|th)?(?:(?:,\\h*|\\h+)\\d{4})?+|\\d{4}-\\d{2}-\\d{2}"
-                    + "|\\d{1,2}/\\d{1,2}/\\d{4})(?![\\p{L}\\p{N}/-])";
     private static final String NUMBER = "\\d+(?:,\\d{3})*(?:\\.\\d+)?";
     private static final String QUANTITY = "(?:[$€£]\\h*" + NUMBER + "|" + NUMBER
             + "\\h+(?:US dollars?|credits?|dollars?|euros?|pounds?|yen|cents?|USD|EUR|GBP|JPY|"
             + "hours?|days?|weeks?|months?|years?|people|items?|units?))(?![\\p{L}\\p{N}]|[.,]\\d)";
     private static final String FIELD = ":\\s*";
-    private static final String SUBJECT = "^[^:,.!?;]+?";
+    private static final String SUBJECT = "^(?<subject>[^:,.!?;]+?)";
     private static final Pattern DATE_ANCHOR = pattern(
             "(?:\\b(?:is|was)\\s+(?:set|confirmed|scheduled|recorded|documented|fixed)(?:[.!])?$)");
-    private static final Pattern DATE_CONTINUATION = pattern("^(?:it is|the date is|"
-            + "(?<renewal>the (?:new|renewal|renewed) term (?:starts|begins) on))\\s+" + DATE_VALUE);
-    private static final Pattern DATES = pattern("\\b" + DATE_VALUE);
-    private static final Pattern CORRECTION = pattern("^correction:\\s*");
+    private static final Pattern NEXT_DATE = pattern(
+            "(?:\\h*[,;]\\h*(?:(?:and|or)\\h+)?|\\h+(?:and|or)\\h+)(?:on\\h+)?(?<value>"
+                    + DocumentDateEvidence.VALUE + ")");
+    private static final Pattern SCOPE = pattern(
+            "^[\\h,]*(?:(?:applies\\h+)?(?:only\\h+)?(?:for|in|to)\\h+|[–—(]\\h*)"
+                    + "(?<scope>[\\p{L}\\p{N}][\\p{L}\\p{N}\\h'’-]*)\\)?[.!]?$");
+    private static final Pattern SUBJECT_SCOPE = pattern("\\h+(?<qualifier>(?:for|in)\\h+.+)$");
+    private static final Pattern CONDITION = pattern("^\\h*(?:if|unless|depending on)\\b");
     private static final Pattern POINTER = pattern("^(?:see|refer to|consult|check|ask)\\b");
     private static final List<String> MONTHS = List.of("jan", "feb", "mar", "apr", "may", "jun",
             "jul", "aug", "sep", "oct", "nov", "dec");
@@ -49,7 +51,7 @@ final class GroundedExcerptSelection {
 
     private enum Fact {
         DATE(FIELD + "|\\s+(?:(?:is|was)(?: (?:due|set|scheduled) (?:for|on))?|falls on"
-                + "|(?:will renew|renews|renewed) on)\\s+", DATE_VALUE),
+                + "|(?:will renew|renews|renewed) on)\\s+", DocumentDateEvidence.VALUE),
         LOCATION("\\s+location" + FIELD + "|\\s+(?:(?:is|are|was|were)(?: (?:located|stored|kept))?|can be found)"
                 + "\\s+(?:in|at|on|inside|under|beside|near)\\s+", "[^.!?;]+"),
         AMOUNT(FIELD + "|\\s+(?:(?:is|was)(?: set at)?|totals|amounts to)\\s+", QUANTITY),
@@ -88,8 +90,10 @@ final class GroundedExcerptSelection {
             return List.of();
         }
         var result = new ArrayList<Assertion>();
+        var previous = new HashMap<DateSlot, Assertion>();
         var sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
         sentences.setText(text);
+        String anchor = "";
         int anchorStart = -1;
         int start = sentences.first();
         for (int end = sentences.next(); end != BreakIterator.DONE; end = sentences.next()) {
@@ -97,64 +101,122 @@ final class GroundedExcerptSelection {
             int sentenceStart = end - leadingTrimmed.length();
             String sentence = leadingTrimmed.stripTrailing();
             start = end;
-            var correction = CORRECTION.matcher(sentence);
-            boolean corrected = fact == Fact.DATE && correction.find();
+            var correction = DocumentDateEvidence.CORRECTION.matcher(sentence);
+            boolean corrected = fact == Fact.DATE && correction.lookingAt();
             String statement = corrected ? sentence.substring(correction.end()) : sentence;
-            int valueStart = supportingValueStart(statement);
-            if (valueStart >= 0) {
-                result.add(new Assertion(sentence, dates(statement.substring(valueStart)), corrected));
-            } else if (anchorStart >= 0 && !QUALIFIER.matcher(sentence).find()) {
-                var continuation = DATE_CONTINUATION.matcher(sentence);
-                if (continuation.find() && (continuation.group("renewal") == null || topics.contains("renew"))) {
-                    result.add(new Assertion(text.substring(anchorStart, sentenceStart + sentence.length()),
-                            dates(sentence), false));
+            var value = fact.assertion.matcher(statement);
+            boolean qualified = QUALIFIER.matcher(sentence).find();
+            if (anchorStart >= 0 && !qualified) {
+                var reference = DocumentDateEvidence.REFERRING_DATE.matcher(sentence);
+                if (reference.lookingAt() && (reference.group("renewal") == null || topics.contains("renew"))) {
+                    addDate(result, previous, text.substring(anchorStart, sentenceStart + sentence.length()),
+                            anchor, anchor, sentence, reference.start("value"), reference.end("value"), false);
                 }
             }
-            anchorStart = fact == Fact.DATE && valueStart < 0 && DATE_ANCHOR.matcher(sentence).find()
-                    && isTopicClause(sentence) && !QUALIFIER.matcher(sentence).find() ? sentenceStart : -1;
+            if (!qualified && value.lookingAt() && !POINTER.matcher(value.group("value")).lookingAt()) {
+                String topic = statement.substring(0, value.start("value"));
+                if (fact == Fact.DATE) {
+                    addDate(result, previous, sentence, topic, value.group("subject"),
+                            statement, value.start("value"), value.end("value"), corrected);
+                } else if (isTopicClause(topic)) {
+                    result.add(new Assertion(sentence, Map.of(), false, null));
+                }
+            }
+            var confirmation = DATE_ANCHOR.matcher(sentence);
+            anchorStart = -1;
+            if (fact == Fact.DATE && !qualified && confirmation.find()) {
+                anchor = sentence.substring(0, confirmation.start());
+                anchorStart = sentenceStart;
+            }
         }
         return result;
     }
 
-    private int supportingValueStart(String sentence) {
-        if (QUALIFIER.matcher(sentence).find()) {
-            return -1;
+    private void addDate(List<Assertion> result, Map<DateSlot, Assertion> previous,
+            String quote, String topic, String subject, String statement, int start, int end, boolean correction) {
+        if (CLAUSE_JOIN.matcher(topic).find()) {
+            return;
         }
-        var assertion = fact.assertion.matcher(sentence);
-        if (!assertion.find()) {
-            return -1;
+        var subjectScope = SUBJECT_SCOPE.matcher(subject);
+        Set<String> defaultScope = Set.of();
+        if (subjectScope.find()) {
+            defaultScope = scope(subjectScope.group("qualifier"));
+            topic = subject.substring(0, subjectScope.start()) + topic.substring(subject.length());
+            subject = subject.substring(0, subjectScope.start());
         }
-        int valueStart = assertion.start("value");
-        return isTopicClause(sentence.substring(0, valueStart))
-                && !POINTER.matcher(assertion.group("value")).find() ? valueStart : -1;
+        var topicTerms = terms(normalize(topic));
+        var schedule = new HashMap<Set<String>, Set<String>>();
+        var next = NEXT_DATE.matcher(statement);
+        while (next.find(end)) {
+            String qualifier = statement.substring(end, next.start()).strip();
+            if (!qualifier.isEmpty() && scope(qualifier).isEmpty() && !CONDITION.matcher(qualifier).lookingAt()) {
+                break;
+            }
+            addAssignment(schedule, topicTerms, defaultScope, statement.substring(start, end), qualifier);
+            start = next.start("value");
+            end = next.end("value");
+        }
+        addAssignment(schedule, topicTerms, defaultScope, statement.substring(start, end), statement.substring(end));
+        if (schedule.isEmpty()) {
+            return;
+        }
+
+        Set<String> event = terms(normalize(subject));
+        event.removeAll(FILLER);
+        event.remove("date");
+        var slot = new DateSlot(event, Set.copyOf(schedule.keySet()));
+        var superseded = correction ? previous.get(slot) : null;
+        var assertion = new Assertion(quote, Map.copyOf(schedule), correction,
+                superseded == null ? null : superseded.text());
+        previous.put(slot, assertion);
+        result.add(assertion);
     }
 
-    private Set<String> dates(String value) {
-        if (fact != Fact.DATE) {
+    private void addAssignment(Map<Set<String>, Set<String>> schedule, Set<String> topic,
+            Set<String> defaultScope, String date, String qualifier) {
+        Set<String> scope = scope(qualifier.strip());
+        if (scope.isEmpty()) {
+            scope = defaultScope;
+        }
+        var applicable = new HashSet<>(topic);
+        applicable.addAll(scope);
+        if (applicable.containsAll(topics)) {
+            schedule.computeIfAbsent(scope, ignored -> new HashSet<>()).add(normalizedDate(date));
+        }
+    }
+
+    private static Set<String> scope(String qualifier) {
+        var match = SCOPE.matcher(qualifier);
+        if (!match.matches()) {
             return Set.of();
         }
-        var dates = new HashSet<String>();
-        var matches = DATES.matcher(value);
-        while (matches.find()) {
-            String[] fields = normalize(matches.group()).split("[/.,\\h-]+");
-            if (Character.isLetter(fields[0].charAt(0))) {
-                String year = fields.length == 3 ? fields[2] : "";
-                dates.add(year + "/" + (MONTHS.indexOf(fields[0].substring(0, 3)) + 1) + "/"
-                        + Integer.parseInt(fields[1].replaceFirst("[a-z]+$", "")));
-            } else if (fields[0].length() == 4) {
-                dates.add(fields[0] + "/" + Integer.parseInt(fields[1]) + "/" + Integer.parseInt(fields[2]));
-            } else {
-                dates.add(fields[2] + "/" + Integer.parseInt(fields[0]) + "/" + Integer.parseInt(fields[1]));
-            }
+        var words = terms(normalize(match.group("scope")));
+        words.removeAll(FILLER);
+        return Set.copyOf(words);
+    }
+
+    private static String normalizedDate(String value) {
+        String[] fields = normalize(value).split("[/.,\\h-]+");
+        boolean monthFirst = Character.isLetter(fields[0].charAt(0));
+        if (monthFirst || Character.isLetter(fields[1].charAt(0))) {
+            String month = fields[monthFirst ? 0 : 1];
+            String day = fields[monthFirst ? 1 : 0];
+            String year = fields.length == 3 ? fields[2] : "";
+            return year + "/" + (MONTHS.indexOf(month.substring(0, 3)) + 1) + "/"
+                    + Integer.parseInt(day.replaceFirst("[a-z]+$", ""));
         }
-        return Set.copyOf(dates);
+        int year = fields[0].length() == 4 ? 0 : 2;
+        return fields[year] + "/" + Integer.parseInt(fields[year == 0 ? 1 : 0])
+                + "/" + Integer.parseInt(fields[year == 0 ? 2 : 1]);
     }
 
     private boolean isTopicClause(String anchor) {
         return !CLAUSE_JOIN.matcher(anchor).find() && terms(normalize(anchor)).containsAll(topics);
     }
 
-    record Assertion(String text, Set<String> dates, boolean correction) {}
+    private record DateSlot(Set<String> event, Set<Set<String>> scopes) {}
+
+    record Assertion(String text, Map<Set<String>, Set<String>> dates, boolean correction, String replaces) {}
 
     private static Pattern pattern(String regex) {
         return Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);

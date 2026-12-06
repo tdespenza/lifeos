@@ -24,6 +24,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -95,18 +96,45 @@ public class GroundedQuestionService {
             throw exception;
         }
 
-        var dateAssertions = new LinkedHashMap<Set<String>, Citation>();
+        var superseded = new LinkedHashSet<Passage>();
+        for (var citation : matches) {
+            String earlier = citation.assertion().replaces();
+            if (earlier != null) {
+                superseded.add(new Passage(citation.documentId(), earlier));
+            }
+        }
+        matches.removeIf(citation -> superseded.contains(new Passage(citation.documentId(), citation.assertion().text())));
+
+        var dateAssertions = new LinkedHashMap<Map<Set<String>, Set<String>>, Citation>();
+        var datesByScope = new LinkedHashMap<Set<String>, Set<Set<String>>>();
         for (var citation : matches) {
             var dates = citation.assertion().dates();
             if (!dates.isEmpty()) {
                 dateAssertions.merge(dates, citation, GroundedQuestionService::preferredDateCitation);
+                dates.forEach((scope, values) ->
+                        datesByScope.computeIfAbsent(scope, ignored -> new LinkedHashSet<>()).add(values));
             }
         }
-        boolean conflictingDates = dateAssertions.size() > 1;
-        boolean uncertainDate = conflictingDates || dateAssertions.keySet().stream().anyMatch(dates -> dates.size() > 1);
+        // Unscoped assertions can apply to any region. Disjoint explicit scopes can coexist.
+        var unscoped = datesByScope.getOrDefault(Set.of(), Set.of());
+        var disputedScopes = new LinkedHashSet<Set<String>>();
+        datesByScope.forEach((scope, values) -> {
+            if (values.size() > 1 || (!unscoped.isEmpty() && !unscoped.equals(values))) {
+                disputedScopes.add(scope);
+            }
+        });
+        boolean conflictingDates = !disputedScopes.isEmpty();
+        boolean uncertainDate = conflictingDates || datesByScope.values().stream()
+                .flatMap(Set::stream).anyMatch(values -> values.size() > 1);
         var content = new StringBuilder(uncertainDate ? DATE_UNCERTAINTY : EXCERPT_LIMITATION);
         boolean hasCorrection = dateAssertions.values().stream().anyMatch(citation -> citation.assertion().correction());
-        Collection<Citation> selected = conflictingDates || hasCorrection ? dateAssertions.values() : matches;
+        Collection<Citation> selected = matches;
+        if (conflictingDates) {
+            selected = dateAssertions.values().stream().filter(citation -> citation.assertion().dates().keySet().stream()
+                    .anyMatch(scope -> scope.isEmpty() || disputedScopes.contains(scope))).toList();
+        } else if (hasCorrection) {
+            selected = dateAssertions.values();
+        }
         var cited = new LinkedHashSet<UUID>();
         for (var citation : selected) {
             String label = "\n\n[Source " + citation.documentId() + "]\n";
@@ -143,6 +171,8 @@ public class GroundedQuestionService {
         }
         return first.assertion().text().length() <= second.assertion().text().length() ? first : second;
     }
+
+    private record Passage(UUID documentId, String text) {}
 
     private record Citation(UUID documentId, GroundedExcerptSelection.Assertion assertion) {}
 

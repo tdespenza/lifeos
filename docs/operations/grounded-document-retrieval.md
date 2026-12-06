@@ -63,6 +63,6 @@ the Vault upload path, returns 32 chunk coordinates from a controlled Qdrant res
 the source ID in the assistant HTTP response. It uses H2, the local object store, in-process gRPC,
 and controlled Identity/Qdrant adapters. There are 10 warmup requests and 30 measured requests.
 The Gradle JUnit XML captures candidate count, source bytes, p50 and p95. A JDK 25 macOS arm64
-run on 2026-12-05 measured 11.66 ms p50 and 20.92 ms p95 across the 30 samples. This includes
+run on 2026-12-05 measured 7.81 ms p50 and 9.51 ms p95 across the 30 samples. This includes
 checking the bounded verified passages for competing assertions before assembling the answer.
 Network, production storage, TLS handshake, and real Qdrant search latency require a deployed fixture.

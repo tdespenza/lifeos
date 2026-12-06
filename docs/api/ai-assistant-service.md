@@ -121,13 +121,15 @@ Vault revalidates the end user, checks the current document version and read pol
 reconstructs each eligible excerpt from private object storage. The assistant returns excerpts
 labeled with the matching `sourceDocumentIds`. The assistant selects passages using normalized
 topic terms, common English wording variants, and explicit date, location, amount, or field values.
-An adjacent sentence can supply a date when it refers to a matching date statement. Vault uses
-surrounding source text to recover complete sentences within the excerpt limit. It reserves space
-for verified passages before adding preceding sentences. A text extraction cutoff cannot serve
-as a sentence boundary. Quotes preserve the entire supporting assertion, including its scope,
-comparisons, and alternatives. A field that only points elsewhere does not supply a value.
-Explicit date corrections can be quoted. If the evidence gives different dates, the response
-shows the competing assertions together and states that the applicable date is unclear.
+Dates may use month-first or day-first English forms. The Assistant binds a date to the named
+event and any explicit region before comparing sources. A referring sentence can supply the date
+when its preceding statement names the requested event. Vault budgets the two sentences together
+and gives short complete passages room before larger windows. A text extraction cutoff cannot
+serve as a sentence boundary. Quotes preserve the complete supporting assertion, including its
+scope, comparisons, and alternatives. A field that only points elsewhere does not supply a value.
+An explicit correction replaces an earlier assertion for the same event and scope when Vault
+supplies them together. If applicable dates conflict, the response quotes both sides or returns
+the budget error if they cannot fit together.
 Repeated passages from one source count once toward the response budget. An excerpt
 may still be insufficient to answer the full question, so the response sets `evidenceSufficient=false`,
 `providerId=NONE`, `modelName=NONE`, and `confidenceScore=null`. The `maxOutputTokens` field

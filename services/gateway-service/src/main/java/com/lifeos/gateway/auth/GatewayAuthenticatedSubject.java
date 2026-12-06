@@ -1,5 +1,6 @@
 package com.lifeos.gateway.auth;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -7,10 +8,15 @@ import java.util.regex.Pattern;
 /**
  * Sanitized subject facts returned by the identity authority for one protected request.
  *
- * <p>The access-token proof returned by identity-service is deliberately not retained here. It
- * is an internal authorization-boundary value, not a gateway forwarding header or a public claim.
+ * <p>The Identity proof is scoped to the authenticated dashboard RPC. Ordinary HTTP forwarding
+ * uses the account, session, and authentication method headers below.
  */
-public record GatewayAuthenticatedSubject(UUID accountId, UUID sessionId, String authenticationMethod) {
+public record GatewayAuthenticatedSubject(
+        UUID accountId, UUID sessionId, String authenticationMethod, @JsonIgnore String accessTokenProof) {
+
+    public GatewayAuthenticatedSubject(UUID accountId, UUID sessionId, String authenticationMethod) {
+        this(accountId, sessionId, authenticationMethod, null);
+    }
 
     /** Header carrying the validated account identifier to trusted downstream services. */
     public static final String ACCOUNT_ID_HEADER = "X-LifeOS-Authenticated-Account-Id";

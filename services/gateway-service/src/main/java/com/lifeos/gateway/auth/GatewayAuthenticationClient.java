@@ -140,7 +140,7 @@ public class GatewayAuthenticationClient {
         }
         try {
             return new GatewayAuthenticatedSubject(
-                    response.accountId(), response.sessionId(), response.authenticationMethod());
+                    response.accountId(), response.sessionId(), response.authenticationMethod(), response.accessTokenProof());
         } catch (IllegalArgumentException exception) {
             throw new GatewayAuthenticationDependencyUnavailableException(exception);
         }

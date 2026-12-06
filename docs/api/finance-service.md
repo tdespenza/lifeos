@@ -65,6 +65,7 @@ JSON response snapshot atomically. A matching authorized retry returns the origi
 | --- | --- |
 | `POST /api/v1/finance/budgets` | Creates `{ category, currency, allocationMinor, periodStart, periodEnd }`; category is immutable. Returns `201` and `/api/v1/finance/budgets/{id}`. |
 | `GET /api/v1/finance/budgets?page=0&pageSize=50` | Owner-scoped deterministic page (maximum page size 100), newest period first. |
+| `GET /api/v1/finance/budgets/dashboard` | Compact authorized budget projection with `count` and `atLimit`, up to 100 owner/tenant rows. |
 | `GET /api/v1/finance/budgets/{id}` | Returns a budget and ETag. |
 | `PUT /api/v1/finance/budgets/{id}` | Conditionally changes currency, allocation, and period but not category. |
 
@@ -79,6 +80,7 @@ path. A collision is mapped to `412` and its pending idempotency reservation is 
 | --- | --- |
 | `POST /api/v1/finance/transactions` | Records one immutable posting: `{ currency, amountMinor, direction, occurredOn, merchant?, category }`; returns `201`. |
 | `GET /api/v1/finance/transactions?page=0&pageSize=50` | Deterministic owner-scoped page, ordered `occurredOn DESC, id DESC`. |
+| `GET /api/v1/finance/transactions/dashboard` | Compact authorized posting projection with `count` and `atLimit`, up to 100 owner/tenant rows. |
 | `GET /api/v1/finance/transactions/{id}` | Returns the original and current category plus ETag. |
 | `PUT /api/v1/finance/transactions/{id}/category` | Conditional category correction only; amount, currency, direction, date, merchant, and initial category cannot be rewritten. |
 | `GET /api/v1/finance/transactions/{id}/category-history?page=0&pageSize=50` | Returns a bounded append-only correction page ordered by correction time and ID. |
@@ -86,6 +88,10 @@ path. A collision is mapped to `412` and its pending idempotency reservation is 
 Each correction appends `previousCategory`, `correctedCategory`, actor reference, and timestamp in
 the same transaction as updating `currentCategory`; this maintains explainable correction history
 without modifying the original posting.
+
+The dashboard count projections use the corresponding list permissions. `atLimit` means the
+projection reached 100 and may have more rows. The versioned gRPC metrics host uses the same
+projections and list decisions.
 
 ## Insights and deterministic forecast (FR34–FR35)
 

@@ -5,6 +5,8 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.time.Duration;
+import java.util.EnumMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Semaphore;
@@ -44,6 +46,7 @@ public class GatewayUpstreamResilience {
     private final GatewayProperties.Upstream properties;
     private final MeterRegistry meterRegistry;
     private final LongSupplier nanoTime;
+    private final Map<DashboardSource, RouteState> dashboardStates = new EnumMap<>(DashboardSource.class);
     private final ConcurrentMap<String, RouteState> states = new ConcurrentHashMap<>();
 
     @Autowired
@@ -56,6 +59,10 @@ public class GatewayUpstreamResilience {
         this.properties = properties.getUpstream();
         this.meterRegistry = meterRegistry;
         this.nanoTime = nanoTime;
+        for (DashboardSource source : DashboardSource.values()) {
+            dashboardStates.put(source, new RouteState(this.properties, nanoTime, meterRegistry,
+                    "dashboard-" + source.tag()));
+        }
         for (GatewayProperties.Route route : properties.getRoutes()) {
             if (route.getId() != null) {
                 states.put(route.getId(), new RouteState(this.properties, nanoTime, meterRegistry, route.getId()));
@@ -117,9 +124,36 @@ public class GatewayUpstreamResilience {
         return acquireRouteId(route.mediaHlsResilienceId());
     }
 
+    /** Finite internal dashboard dependencies, shared by both dashboard transports. */
+    public enum DashboardSource {
+        TASKS("tasks"),
+        CALENDAR("calendar"),
+        FINANCE("finance"),
+        FINANCE_BUDGETS("finance_budgets"),
+        FINANCE_TRANSACTIONS("finance_transactions");
+
+        private final String tag;
+
+        DashboardSource(String tag) {
+            this.tag = tag;
+        }
+
+        public String tag() {
+            return tag;
+        }
+    }
+
+    /** Acquires immediate admission to a dedicated dashboard source. */
+    public Permit acquireDashboardSource(DashboardSource source) {
+        return acquire(dashboardStates.get(source));
+    }
+
     private Permit acquireRouteId(String routeId) {
-        RouteState state = states.computeIfAbsent(
-                routeId, ignored -> new RouteState(properties, nanoTime, meterRegistry, routeId));
+        return acquire(states.computeIfAbsent(
+                routeId, ignored -> new RouteState(properties, nanoTime, meterRegistry, routeId)));
+    }
+
+    private Permit acquire(RouteState state) {
         CircuitPermit circuitPermit = state.circuit.tryAcquire();
         if (!circuitPermit.admitted()) {
             state.circuitOpenRejections.increment();

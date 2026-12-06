@@ -1,56 +1,51 @@
 package com.lifeos.calendar.grpc;
 
 import com.google.protobuf.Timestamp;
-import com.lifeos.calendar.domain.CalendarEventRepository;
+import com.lifeos.calendar.authorization.CalendarAuthorizationDenied;
+import com.lifeos.calendar.authorization.CalendarSubject;
+import com.lifeos.calendar.service.CalendarManagementService;
 import com.lifeos.grpc.v1.CalendarMetrics;
 import com.lifeos.grpc.v1.CalendarMetricsServiceGrpc;
+import com.lifeos.grpc.v1.DashboardCaller;
+import com.lifeos.grpc.v1.DashboardRequestValidator;
 import com.lifeos.grpc.v1.ScopedDashboardRequest;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.time.Instant;
-import java.util.UUID;
 import org.springframework.stereotype.Service;
 
-/** Owner/tenant-scoped calendar count projection for the internal dashboard boundary. */
+/** Exposes the same authorized dashboard projection as the REST producer. */
 @Service
 public class CalendarMetricsGrpcService extends CalendarMetricsServiceGrpc.CalendarMetricsServiceImplBase {
 
-    private static final int MAX_PERIOD_DAYS = 90;
-    private final CalendarEventRepository eventRepository;
+    private final CalendarManagementService service;
 
-    public CalendarMetricsGrpcService(CalendarEventRepository eventRepository) {
-        this.eventRepository = eventRepository;
+    public CalendarMetricsGrpcService(CalendarManagementService service) {
+        this.service = service;
     }
 
     @Override
     public void getMetrics(ScopedDashboardRequest request, StreamObserver<CalendarMetrics> observer) {
         try {
-            UUID accountId = parseUuid(request.getAccountId());
-            if (request.getTenantId().isBlank() || request.getPeriodDays() < 1
-                    || request.getPeriodDays() > MAX_PERIOD_DAYS) {
-                throw new IllegalArgumentException("dashboard scope is invalid");
-            }
-            long count = eventRepository.countByTenantIdAndOwnerAccountId(request.getTenantId(), accountId);
-            Instant now = Instant.now();
-            observer.onNext(CalendarMetrics.newBuilder()
-                    .setEventCount(intBound(count))
-                    .setStatus("ok")
-                    .setObservedAt(Timestamp.newBuilder().setSeconds(now.getEpochSecond()).setNanos(now.getNano()))
-                    .build());
+            var account = DashboardRequestValidator.personalAccountId(request);
+            var caller = DashboardCaller.current();
+            var subject = new CalendarSubject(account, caller.sessionId(), caller.authenticationMethod(), caller.accessTokenProof());
+            var sample = service.dashboardEventCount(subject);
+            var response = CalendarMetrics.newBuilder().setEventCount(sample.count()).setAtLimit(sample.atLimit())
+                    .setStatus("ok");
+            var now = Instant.now();
+            observer.onNext(response.setObservedAt(
+                    Timestamp.newBuilder().setSeconds(now.getEpochSecond()).setNanos(now.getNano())).build());
             observer.onCompleted();
         } catch (IllegalArgumentException exception) {
-            observer.onError(Status.INVALID_ARGUMENT.withDescription("invalid dashboard scope").asRuntimeException());
+            observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+        } catch (CalendarAuthorizationDenied exception) {
+            observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+        } catch (StatusRuntimeException exception) {
+            observer.onError(exception.getStatus().getCode().toStatus().asRuntimeException());
         } catch (RuntimeException exception) {
-            observer.onError(Status.UNAVAILABLE.withDescription("calendar metrics unavailable").asRuntimeException());
+            observer.onError(Status.UNAVAILABLE.asRuntimeException());
         }
-    }
-
-    private static UUID parseUuid(String value) {
-        if (value == null || value.isBlank()) throw new IllegalArgumentException("account id is required");
-        return UUID.fromString(value);
-    }
-
-    private static int intBound(long value) {
-        return (int) Math.min(Integer.MAX_VALUE, Math.max(0, value));
     }
 }

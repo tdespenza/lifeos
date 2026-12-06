@@ -277,6 +277,7 @@ Every Task response contains `id`, `title`, `status`, `version`, `createdAt`, `u
 | --- | --- |
 | `POST /api/v1/tasks` | Creates an active Task. Body may include `{ "title": "Prepare launch", "priority": 1, "dueAt": "2026-09-01T17:00:00Z" }`; priority is `0..4` (default `3`), dueAt is optional; requires one `Idempotency-Key`; returns `201`, `Location`, and ETag. |
 | `GET /api/v1/tasks` | Lists only the validated subject's Tasks in stable creation/ID order. |
+| `GET /api/v1/tasks/dashboard` | Returns `total`, `active`, and `completed` for the latest 100 scoped rows in descending creation/ID order. `atLimit` means the status projection reached 100 and may have more rows. |
 | `GET /api/v1/tasks/{taskId}` | Reads one caller-owned Task; a missing and another user's ID receive the same generic `403`. |
 | `PUT /api/v1/tasks/{taskId}` | Replaces an active Task title and optionally its priority/deadline; omitted planning fields preserve existing values; requires `If-Match` and `Idempotency-Key`. |
 | `POST /api/v1/tasks/{taskId}/complete` | Completes an active Task; requires `If-Match` and `Idempotency-Key`. |
@@ -457,5 +458,6 @@ GraphQL/dashboard aggregation. It is disabled by default and listens on `TASK_GO
 `TASK_GOAL_GRPC_TLS_ENABLED=true`, a server certificate/private key/trusted client CA, and the
 deployment-owned `TASK_GOAL_GRPC_WORKLOAD_TOKEN`. Calls must provide that token as
 `x-lifeos-workload-token` over mutual TLS; invalid account UUIDs, tenants, or periods outside
-1–90 days receive `INVALID_ARGUMENT`. The response contains only bounded owner/tenant Task counts
-and an observation timestamp. No bearer token or private content is carried in the protobuf.
+1–90 days receive `INVALID_ARGUMENT`. The producer uses the caller session facts and opaque
+Identity proof from gRPC metadata to check Task list authorization. The response contains the
+same counts and coverage flag as the REST dashboard projection, plus an observation timestamp.

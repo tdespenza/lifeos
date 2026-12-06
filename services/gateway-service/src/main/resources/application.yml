@@ -14,11 +14,12 @@ server:
 
 gateway:
   dashboard:
+    source-timeout: ${LIFEOS_GATEWAY_DASHBOARD_SOURCE_TIMEOUT:${gateway.dashboard.grpc.deadline:${LIFEOS_GATEWAY_DASHBOARD_GRPC_DEADLINE:2s}}}
+    aggregate-timeout: ${LIFEOS_GATEWAY_DASHBOARD_AGGREGATE_TIMEOUT:2500ms}
     grpc:
       # REST compatibility remains the default until internal mTLS hosts and workload tokens are
       # provisioned. Enabling this switches the GraphQL dashboard fan-out to versioned gRPC.
       enabled: ${LIFEOS_GATEWAY_DASHBOARD_GRPC_ENABLED:false}
-      deadline: ${LIFEOS_GATEWAY_DASHBOARD_GRPC_DEADLINE:2s}
       task:
         host: ${LIFEOS_GATEWAY_TASK_GRPC_HOST:localhost}
         port: ${LIFEOS_GATEWAY_TASK_GRPC_PORT:10082}
@@ -263,6 +264,11 @@ management:
         enabled: true
 
 logging:
+  level:
+    # Framework debug logging can include GraphQL documents and variable-coercion details.
+    graphql: INFO
+    org.springframework.graphql: INFO
+    com.lifeos.gateway.graphql: INFO
   structured:
     format:
       console: ecs

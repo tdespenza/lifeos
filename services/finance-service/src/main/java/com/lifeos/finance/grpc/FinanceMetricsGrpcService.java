@@ -1,62 +1,58 @@
 package com.lifeos.finance.grpc;
 
 import com.google.protobuf.Timestamp;
-import com.lifeos.finance.domain.FinanceBudgetRepository;
-import com.lifeos.finance.domain.FinancialTransactionRepository;
+import com.lifeos.finance.authorization.FinanceAuthorizationDenied;
+import com.lifeos.finance.authorization.FinanceSubject;
+import com.lifeos.finance.service.FinanceManagementService;
+import com.lifeos.grpc.v1.DashboardCaller;
+import com.lifeos.grpc.v1.DashboardRequestValidator;
 import com.lifeos.grpc.v1.FinanceMetrics;
 import com.lifeos.grpc.v1.FinanceMetricsServiceGrpc;
 import com.lifeos.grpc.v1.ScopedDashboardRequest;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.time.Instant;
-import java.util.UUID;
 import org.springframework.stereotype.Service;
 
-/** Owner/tenant-scoped finance count projection for the internal dashboard boundary. */
+/** Exposes the same authorized dashboard projection as the REST producer. */
 @Service
 public class FinanceMetricsGrpcService extends FinanceMetricsServiceGrpc.FinanceMetricsServiceImplBase {
 
-    private static final int MAX_PERIOD_DAYS = 90;
-    private final FinanceBudgetRepository budgetRepository;
-    private final FinancialTransactionRepository transactionRepository;
+    private final FinanceManagementService service;
 
-    public FinanceMetricsGrpcService(
-            FinanceBudgetRepository budgetRepository, FinancialTransactionRepository transactionRepository) {
-        this.budgetRepository = budgetRepository;
-        this.transactionRepository = transactionRepository;
+    public FinanceMetricsGrpcService(FinanceManagementService service) {
+        this.service = service;
     }
 
     @Override
     public void getMetrics(ScopedDashboardRequest request, StreamObserver<FinanceMetrics> observer) {
         try {
-            UUID accountId = parseUuid(request.getAccountId());
-            if (request.getTenantId().isBlank() || request.getPeriodDays() < 1
-                    || request.getPeriodDays() > MAX_PERIOD_DAYS) {
-                throw new IllegalArgumentException("dashboard scope is invalid");
+            var account = DashboardRequestValidator.personalAccountId(request);
+            var caller = DashboardCaller.current();
+            var subject = new FinanceSubject(account, caller.sessionId(), caller.authenticationMethod(), caller.accessTokenProof());
+            var budgets = service.dashboardBudgets(subject);
+            var response = FinanceMetrics.newBuilder().setBudgetCount(budgets.count())
+                    .setBudgetsAtLimit(budgets.atLimit()).setStatus("PARTIAL");
+            try {
+                var transactions = service.dashboardTransactions(subject);
+                response.setTransactionCount(transactions.count()).setTransactionsAtLimit(transactions.atLimit())
+                        .setStatus("ok");
+            } catch (RuntimeException exception) {
+                // The budget projection has already succeeded.
             }
-            long budgets = budgetRepository.countByOwnerAccountIdAndTenantId(accountId, request.getTenantId());
-            long transactions = transactionRepository.countByOwnerAccountIdAndTenantId(accountId, request.getTenantId());
-            Instant now = Instant.now();
-            observer.onNext(FinanceMetrics.newBuilder()
-                    .setBudgetCount(intBound(budgets))
-                    .setTransactionCount(intBound(transactions))
-                    .setStatus("ok")
-                    .setObservedAt(Timestamp.newBuilder().setSeconds(now.getEpochSecond()).setNanos(now.getNano()))
-                    .build());
+            var now = Instant.now();
+            observer.onNext(response.setObservedAt(
+                    Timestamp.newBuilder().setSeconds(now.getEpochSecond()).setNanos(now.getNano())).build());
             observer.onCompleted();
         } catch (IllegalArgumentException exception) {
-            observer.onError(Status.INVALID_ARGUMENT.withDescription("invalid dashboard scope").asRuntimeException());
+            observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+        } catch (FinanceAuthorizationDenied exception) {
+            observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+        } catch (StatusRuntimeException exception) {
+            observer.onError(exception.getStatus().getCode().toStatus().asRuntimeException());
         } catch (RuntimeException exception) {
-            observer.onError(Status.UNAVAILABLE.withDescription("finance metrics unavailable").asRuntimeException());
+            observer.onError(Status.UNAVAILABLE.asRuntimeException());
         }
-    }
-
-    private static UUID parseUuid(String value) {
-        if (value == null || value.isBlank()) throw new IllegalArgumentException("account id is required");
-        return UUID.fromString(value);
-    }
-
-    private static int intBound(long value) {
-        return (int) Math.min(Integer.MAX_VALUE, Math.max(0, value));
     }
 }

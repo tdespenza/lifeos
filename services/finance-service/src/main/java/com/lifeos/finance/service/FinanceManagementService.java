@@ -1,6 +1,5 @@
 package com.lifeos.finance.service;
 
-import com.lifeos.finance.api.FinanceDtos;
 import com.lifeos.finance.api.FinanceDtos.BudgetResponse;
 import com.lifeos.finance.api.FinanceDtos.CategoryCorrectionResponse;
 import com.lifeos.finance.api.FinanceDtos.CategorySpendResponse;
@@ -10,12 +9,13 @@ import com.lifeos.finance.api.FinanceDtos.ForecastResponse;
 import com.lifeos.finance.api.FinanceDtos.InsightsResponse;
 import com.lifeos.finance.api.FinanceDtos.PagedTransactionsResponse;
 import com.lifeos.finance.api.FinanceDtos.TransactionResponse;
+import com.lifeos.finance.api.FinanceDtos;
 import com.lifeos.finance.audit.FinanceSecurityAuditEventType;
 import com.lifeos.finance.audit.FinanceSecurityAuditService;
 import com.lifeos.finance.authorization.FinanceAccessService;
 import com.lifeos.finance.authorization.FinanceAuthorizationActions;
-import com.lifeos.finance.authorization.FinanceAuthorizationDependencyUnavailable;
 import com.lifeos.finance.authorization.FinanceAuthorizationDenied;
+import com.lifeos.finance.authorization.FinanceAuthorizationDependencyUnavailable;
 import com.lifeos.finance.authorization.FinanceAuthorizationResource;
 import com.lifeos.finance.authorization.FinanceSubject;
 import com.lifeos.finance.domain.FinanceBudget;
@@ -36,9 +36,10 @@ import com.lifeos.finance.idempotency.FinanceMutationFingerprint;
 import com.lifeos.finance.idempotency.FinanceMutationIdempotencyService;
 import com.lifeos.finance.idempotency.FinanceMutationOperation;
 import com.lifeos.finance.idempotency.FinanceMutationRejectedException;
+import com.lifeos.grpc.v1.DashboardCoverage;
 import java.time.Clock;
-import java.time.LocalDate;
 import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
@@ -47,11 +48,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * Finance system-of-record service. Identity is consulted before every action; local owner/tenant
@@ -59,6 +61,8 @@ import org.springframework.stereotype.Service;
  */
 @Service
 public class FinanceManagementService {
+
+    private static final PageRequest DASHBOARD_PAGE = PageRequest.of(0, DashboardCoverage.ROW_LIMIT);
 
     private static final int MAX_PAGE_SIZE = 100;
     private static final int MAX_PAGE_INDEX = 1_000;
@@ -185,12 +189,22 @@ public class FinanceManagementService {
     }
 
     public Page<BudgetResponse> listBudgets(FinanceSubject subject, int page, int size) {
-        authorize(subject,
-                FinanceAuthorizationActions.BUDGET_LIST,
-                FinanceAuthorizationResource.forCollection(subject, "finance-budget"));
+        authorizeBudgetList(subject);
         return budgetRepository.findByOwnerAccountIdAndTenantIdOrderByPeriodStartDescIdDesc(
                         subject.accountId(), subject.tenantId(), page(page, size))
                 .map(this::toBudgetResponse);
+    }
+
+    @Transactional(readOnly = true)
+    public DashboardCoverage dashboardBudgets(FinanceSubject subject) {
+        authorizeBudgetList(subject);
+        return DashboardCoverage.sampled(
+                budgetRepository.findDashboardIds(subject.accountId(), subject.tenantId(), DASHBOARD_PAGE).size());
+    }
+
+    private void authorizeBudgetList(FinanceSubject subject) {
+        authorize(subject, FinanceAuthorizationActions.BUDGET_LIST,
+                FinanceAuthorizationResource.forCollection(subject, "finance-budget"));
     }
 
     public BudgetResponse getBudget(FinanceSubject subject, UUID id) {
@@ -252,9 +266,7 @@ public class FinanceManagementService {
     }
 
     public PagedTransactionsResponse listTransactions(FinanceSubject subject, int page, int size) {
-        authorize(subject,
-                FinanceAuthorizationActions.TRANSACTION_LIST,
-                FinanceAuthorizationResource.forCollection(subject, "finance-transaction"));
+        authorizeTransactionList(subject);
         Page<FinancialTransaction> postings = transactionRepository.findByOwnerAccountIdAndTenantIdOrderByOccurredOnDescIdDesc(
                 subject.accountId(), subject.tenantId(), page(page, size));
         return new PagedTransactionsResponse(
@@ -262,6 +274,18 @@ public class FinanceManagementService {
                 postings.getNumber(),
                 postings.getSize(),
                 postings.hasNext());
+    }
+
+    @Transactional(readOnly = true)
+    public DashboardCoverage dashboardTransactions(FinanceSubject subject) {
+        authorizeTransactionList(subject);
+        return DashboardCoverage.sampled(
+                transactionRepository.findDashboardIds(subject.accountId(), subject.tenantId(), DASHBOARD_PAGE).size());
+    }
+
+    private void authorizeTransactionList(FinanceSubject subject) {
+        authorize(subject, FinanceAuthorizationActions.TRANSACTION_LIST,
+                FinanceAuthorizationResource.forCollection(subject, "finance-transaction"));
     }
 
     public TransactionResponse getTransaction(FinanceSubject subject, UUID id) {

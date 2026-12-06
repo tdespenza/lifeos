@@ -116,7 +116,7 @@ observability stack is a reference path, not an assertion of production monitori
 - **gRPC:** `contracts:grpc-contracts` compiles generated v1 Calendar, Finance, Task, Document, and
   Analytics protobuf/gRPC APIs and tests their descriptors. Task/Goal, Calendar, Finance, and
   Analytics expose opt-in, workload-authenticated mTLS metrics hosts; the gateway also has an
-  opt-in gRPC dashboard client with bounded deadlines and REST compatibility fallback. Document's
+  opt-in gRPC dashboard client with bounded deadlines and a default REST compatibility adapter. Document's
   retrieval host and production certificate rollout remain pending. Analytics also exposes a
   bounded owner-scoped dashboard projection over its gRPC contract. Its optional V2 notification
   consumer atomically commits inbox dedupe with the bounded snapshot update and emits low-cardinality

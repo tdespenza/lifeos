@@ -17,6 +17,35 @@ These views do not map to a single service's resource model. A naive REST approa
 
 Use a GraphQL gateway as the aggregation layer for dashboard and client-specific composite views, sitting alongside (not replacing) REST for simple resource CRUD and gRPC for internal service-to-service calls. The GraphQL layer resolves fields by fanning out to backend services — internally over gRPC — and composing a single typed response per client query. The gateway retains a bounded REST compatibility adapter while the opt-in mTLS/workload-authenticated gRPC metrics hosts are provisioned; enabling `LIFEOS_GATEWAY_DASHBOARD_GRPC_ENABLED` switches the resolver to the versioned Task, Calendar, and Finance protobuf contracts.
 
+### Story 13.1 execution policy
+
+`DashboardV1` is a versioned, server-owned operation. Raw operations remain supported during the
+client transition and go through the same governance. Both forms use the authorized schema and
+allow one resolved dashboard response key per operation. Compatible selections under the same
+key merge. Query costing still counts every field occurrence across aliases and fragment expansions.
+Each operation has a field depth of 8, a complexity budget of 100 expanded fields, and a separate
+200-selection traversal work limit. The gateway limits actual request bytes and serialized
+response bytes to 64 KiB and uses separate no-wait buffer admission. It replaces an oversized
+serialized result with a complete error object before writing any of the result.
+
+The gateway issues one unary gRPC request to each of three sources. This fixed fan-out supplies the
+per-source call budget. DataLoader batching would apply if future operations fetch repeated
+per-entity data. During mTLS and workload credential provisioning, the default REST adapter
+uses the same Task and Calendar admission policies and applies separate circuit state and permits
+to the two Finance reads under one Finance deadline. Transaction failures can open their own
+circuit without removing healthy budget data. The gateway makes one attempt per read.
+
+Both transports run the same producer projections after the caller's list authorization.
+REST uses the bearer at the producer. gRPC uses mTLS and workload credentials and carries the
+validated session facts and opaque Identity proof for the producer's normal policy decision.
+Task selects up to 100 recent status values using the existing owner, tenant, creation time,
+and ID index. Calendar and Finance select up to 100 IDs per projection using their owner/tenant
+indexes. Producers serialize counts and cap indicators. This bounds query results and transfer
+size even when personal histories or resource details grow. Counts at the cap may cover only
+part of the stored history. Completed source results survive the aggregate deadline. With REST,
+a completed Finance budget count also survives a transaction timeout. Clients can distinguish partial coverage and unavailable
+metrics through the schema. The packaged SDL is the schema export for code generation.
+
 ## Why
 
 - **Over-fetching/under-fetching control**: each client (Angular, JavaFX desktop, Flutter mobile) requests exactly the fields it renders; the mobile client can omit heavy fields (e.g., full transaction history) that the desktop dashboard includes.
@@ -37,7 +66,7 @@ Use a GraphQL gateway as the aggregation layer for dashboard and client-specific
 
 - A GraphQL gateway service (or module within the API gateway) must be built and owned, with its own schema registry, resolver layer, and deployment lifecycle — this is new operational surface, not a config toggle on existing services.
 - Resolvers must call backend services over the existing internal gRPC contracts, so GraphQL becomes a second API surface backed by the same gRPC service layer — schema changes in a backend service's gRPC contract must be reflected in the GraphQL schema, requiring coordinated versioning.
-- DataLoader batching, query complexity limits, and persisted queries become required infrastructure before the dashboard ships to avoid N+1 fan-out and denial-of-service-by-query-shape.
+- Query limits and the persisted operation registry govern the core dashboard. New per-entity resolvers must preserve the bounded downstream call budget.
 - Observability must extend to per-field resolver latency and error rate (via OpenTelemetry spans per resolver), not just per-endpoint metrics, since a single slow field can degrade an otherwise-fast aggregate query.
 - Client teams (Angular, Flutter, JavaFX) adopt GraphQL codegen tooling for their respective languages, adding a build-time dependency that REST clients did not have.
 

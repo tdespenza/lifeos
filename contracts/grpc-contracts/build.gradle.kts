@@ -26,14 +26,14 @@ protobuf {
         artifact = "com.google.protobuf:protoc:$protobufVersion"
     }
     plugins {
-        id("grpc") {
+        create("grpc") {
             artifact = "io.grpc:protoc-gen-grpc-java:$grpcVersion"
         }
     }
     generateProtoTasks {
         all().configureEach {
             plugins {
-                id("grpc")
+                create("grpc")
             }
         }
     }

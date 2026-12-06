@@ -19,8 +19,8 @@ import com.lifeos.calendar.domain.CalendarEvent;
 import com.lifeos.calendar.domain.CalendarEventReminder;
 import com.lifeos.calendar.domain.CalendarEventReminderRepository;
 import com.lifeos.calendar.domain.CalendarEventRepository;
-import com.lifeos.calendar.domain.CalendarOutboxEventRepository;
 import com.lifeos.calendar.domain.CalendarOccurrenceRepository;
+import com.lifeos.calendar.domain.CalendarOutboxEventRepository;
 import com.lifeos.calendar.domain.CalendarReminderRepository;
 import com.lifeos.calendar.domain.CalendarReminderState;
 import com.lifeos.calendar.domain.CalendarTimeBlock;
@@ -30,6 +30,7 @@ import com.lifeos.calendar.idempotency.CalendarIdempotencyResult;
 import com.lifeos.calendar.idempotency.CalendarMutationIdempotencyService;
 import com.lifeos.calendar.idempotency.CalendarMutationOperation;
 import com.lifeos.calendar.reminder.CalendarOccurrenceFactory;
+import com.lifeos.grpc.v1.DashboardCoverage;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.HashSet;
@@ -42,6 +43,8 @@ import org.springframework.transaction.annotation.Transactional;
 /** Owner-scoped event and time-block lifecycle service with durable retry-safe mutations. */
 @Service
 public class CalendarManagementService {
+
+    private static final PageRequest DASHBOARD_PAGE = PageRequest.of(0, DashboardCoverage.ROW_LIMIT);
 
     private final CalendarAccessService accessService;
     private final CalendarEventRepository eventRepository;
@@ -131,12 +134,23 @@ public class CalendarManagementService {
 
     @Transactional(readOnly = true)
     public List<CalendarEventResponse> listEvents(CalendarSubject subject, int limit) {
-        accessService.authorize(subject, CalendarAuthorizationActions.EVENT_LIST, CalendarAuthorizationResource.collection(subject));
+        authorizeEventList(subject);
         return eventRepository.findByTenantIdAndOwnerAccountIdOrderByStartAtAscIdAsc(
                         subject.tenantId(), subject.accountId(), pageRequest(limit))
                 .stream()
                 .map(this::eventResponse)
                 .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public DashboardCoverage dashboardEventCount(CalendarSubject subject) {
+        authorizeEventList(subject);
+        return DashboardCoverage.sampled(
+                eventRepository.findDashboardEventIds(subject.tenantId(), subject.accountId(), DASHBOARD_PAGE).size());
+    }
+
+    private void authorizeEventList(CalendarSubject subject) {
+        accessService.authorize(subject, CalendarAuthorizationActions.EVENT_LIST, CalendarAuthorizationResource.collection(subject));
     }
 
     @Transactional(readOnly = true)

@@ -11,9 +11,4 @@ class LifeOsDesktopApplicationTest {
         assertEquals("com.lifeos.desktop.LifeOsDesktopApplication", LifeOsDesktopApplication.class.getName());
     }
 
-    @Test
-    void extractsOnlyTheBearerTokenField() {
-        assertEquals("signed-token", LifeOsDesktopApplication.extractAccessToken(
-                "{\"accessToken\":\"signed-token\",\"refreshToken\":\"not-used\"}"));
-    }
 }

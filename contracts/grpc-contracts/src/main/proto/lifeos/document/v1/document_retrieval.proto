@@ -10,6 +10,8 @@ option java_package = "com.lifeos.grpc.document.v1";
 
 service DocumentRetrievalService {
   rpc GetAuthorizedExcerpt(GetAuthorizedExcerptRequest) returns (GetAuthorizedExcerptResponse);
+  // The workload and end user authenticate in transport metadata.
+  rpc ResolveCandidates(ResolveCandidatesRequest) returns (ResolveCandidatesResponse);
 }
 
 message GetAuthorizedExcerptRequest {
@@ -31,5 +33,29 @@ message GetAuthorizedExcerptResponse {
 message DocumentExcerpt {
   string chunk_id = 1;
   // The service must keep the combined text of all excerpts within the request budget.
+  string text = 2;
+}
+
+// Untrusted projection coordinates. The authoritative document version can be zero.
+message DocumentCandidate {
+  string document_id = 1;
+  optional int64 indexed_version = 2;
+  string chunk_id = 3;
+}
+
+message ResolveCandidatesRequest {
+  lifeos.common.v1.RequestMetadata metadata = 1;
+  // At most 32 distinct candidates, in relevance order.
+  repeated DocumentCandidate candidates = 2;
+}
+
+message ResolveCandidatesResponse {
+  // Eligible candidates only, in request order. At most 16,384 UTF-16 code units of excerpt text.
+  repeated VerifiedDocumentExcerpt excerpts = 1;
+}
+
+message VerifiedDocumentExcerpt {
+  DocumentCandidate source = 1;
+  // Verified source text can include neighboring text to preserve sentence boundaries.
   string text = 2;
 }

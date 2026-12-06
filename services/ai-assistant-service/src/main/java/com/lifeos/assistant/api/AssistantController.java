@@ -149,6 +149,7 @@ public class AssistantController {
         AssistantSubject subject = authenticate(authorizationHeader);
         var answer = groundedQuestionService.answer(
                 subject,
+                authorizationHeader,
                 request.query(),
                 request.maxOutputTokens(),
                 request.maxSources() == null ? 8 : request.maxSources());

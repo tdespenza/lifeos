@@ -65,6 +65,47 @@ class LocalDocumentObjectStoreTest {
     }
 
     @Test
+    void verifiesDigestAndRejectsSymlinkBeforeReturningText() throws Exception {
+        var store = store(Clock.systemUTC());
+        var staged = store.stage(new ByteArrayInputStream("  private\ntext  ".getBytes(StandardCharsets.UTF_8)),
+                DocumentContentType.PLAIN_TEXT, 1_024, Duration.ofSeconds(2));
+        var id = UUID.randomUUID();
+        var stored = store.promote(staged, id);
+        var path = temporaryDirectory.resolve("objects").resolve(id.toString()).resolve(staged.stagingId() + ".blob");
+
+        assertThat(read(store, stored, staged)).isEqualTo(staged.searchableText());
+        byte[] original = Files.readAllBytes(path);
+        byte[] changed = original.clone();
+        changed[3] = 'X';
+        Files.write(path, changed);
+        assertThatThrownBy(() -> read(store, stored, staged)).isInstanceOf(DocumentObjectStorageException.class);
+
+        Path outside = Files.write(temporaryDirectory.resolve("outside"), original);
+        Files.delete(path);
+        Files.createSymbolicLink(path, outside);
+        assertThatThrownBy(() -> read(store, stored, staged)).isInstanceOf(DocumentObjectStorageException.class);
+    }
+
+    @Test
+    void distinguishesValidEmptyTextFromFailedExtraction() throws IOException {
+        var store = store(Clock.systemUTC());
+        var empty = store.stage(new ByteArrayInputStream("  ".getBytes(StandardCharsets.UTF_8)),
+                DocumentContentType.PLAIN_TEXT, 1_024, Duration.ofSeconds(2));
+        assertThat(read(store, store.promote(empty, UUID.randomUUID()), empty)).isEmpty();
+
+        var malformed = store.stage(new ByteArrayInputStream("%PDF-unreadable".getBytes(StandardCharsets.UTF_8)),
+                DocumentContentType.PDF, 1_024, Duration.ofSeconds(2));
+        var stored = store.promote(malformed, UUID.randomUUID());
+        assertThatThrownBy(() -> read(store, stored, malformed)).isInstanceOf(DocumentObjectStorageException.class);
+        assertThat(filesIn(temporaryDirectory.resolve("staging"))).isEmpty();
+    }
+
+    private static String read(LocalDocumentObjectStore store, StoredDocumentObject stored, StagedDocumentObject staged) {
+        return store.readSearchableText(stored.objectReference(), staged.contentType(),
+                staged.contentLength(), staged.checksumSha256(), Duration.ofSeconds(2)).text();
+    }
+
+    @Test
     void acceptsCommonBoundedTextFormatsForSearch() {
         LocalDocumentObjectStore store = store(Clock.systemUTC());
         for (DocumentContentType type : List.of(DocumentContentType.CSV, DocumentContentType.MARKDOWN, DocumentContentType.HTML)) {
@@ -102,6 +143,91 @@ class LocalDocumentObjectStoreTest {
 
         assertThat(staged.searchableText()).contains("private PDF ledger phrase");
         assertThat(staged.searchableText()).doesNotContain("%PDF");
+    }
+
+    @Test
+    void preservesTheSameBoundedPrefixOnUploadAndReadForALargeValidPdf() throws Exception {
+        byte[] pdf;
+        try (PDDocument document = new PDDocument(); var output = new java.io.ByteArrayOutputStream()) {
+            var font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+            for (int pageNumber = 0; pageNumber < 100; pageNumber++) {
+                var page = new PDPage();
+                document.addPage(page);
+                try (var pageText = new PDPageContentStream(document, page)) {
+                    pageText.beginText();
+                    pageText.setFont(font, 10);
+                    pageText.newLineAtOffset(50, 720);
+                    for (int line = 0; line < 50; line++) {
+                        pageText.showText(pageNumber == 0 && line == 0
+                                ? "The renewal date is June 15, 2027."
+                                : "abcdefghij".repeat(7));
+                        pageText.newLineAtOffset(0, -12);
+                    }
+                    pageText.endText();
+                }
+            }
+            document.save(output);
+            pdf = output.toByteArray();
+        }
+
+        var store = store(Clock.systemUTC());
+        var staged = store.stage(
+                new ByteArrayInputStream(pdf), DocumentContentType.PDF, 1_024 * 1_024, Duration.ofSeconds(5));
+        var stored = store.promote(staged, UUID.randomUUID());
+
+        assertThat(staged.searchableText()).hasSize(DocumentTextExtractor.MAX_TEXT_CHARS)
+                .startsWith("The renewal date is June 15, 2027. abcdefghij");
+        var projection = store.readSearchableText(stored.objectReference(), staged.contentType(),
+                staged.contentLength(), staged.checksumSha256(), Duration.ofSeconds(5));
+        assertThat(projection.text()).isEqualTo(staged.searchableText());
+        assertThat(projection.truncated()).isTrue();
+    }
+
+    @Test
+    void marksThePdfPageCutoffEvenBelowTheCharacterLimit() throws Exception {
+        byte[] pdf;
+        try (var document = new PDDocument(); var output = new java.io.ByteArrayOutputStream()) {
+            var font = new PDType1Font(Standard14Fonts.FontName.HELVETICA);
+            for (int i = 1; i <= 101; i++) {
+                var page = new PDPage();
+                document.addPage(page);
+                try (var pageText = new PDPageContentStream(document, page)) {
+                    pageText.beginText();
+                    pageText.setFont(font, 10);
+                    pageText.newLineAtOffset(50, 720);
+                    pageText.showText(i == 101 ? "or $750 depending on headcount" : "The Atlas budget is $500");
+                    pageText.endText();
+                }
+            }
+            document.save(output);
+            pdf = output.toByteArray();
+        }
+
+        var store = store(Clock.systemUTC());
+        var staged = store.stage(new ByteArrayInputStream(pdf), DocumentContentType.PDF,
+                1_024 * 1_024, Duration.ofSeconds(5));
+        var stored = store.promote(staged, UUID.randomUUID());
+        var projection = store.readSearchableText(stored.objectReference(), staged.contentType(),
+                staged.contentLength(), staged.checksumSha256(), Duration.ofSeconds(5));
+        assertThat(projection.text()).isNotBlank().doesNotContain("$750")
+                .hasSizeLessThan(DocumentTextExtractor.MAX_TEXT_CHARS);
+        assertThat(projection.truncated()).isTrue();
+    }
+
+    @Test
+    void retainsTheOfficeCutoffAfterNormalizingWhitespace() throws Exception {
+        byte[] docx = officePackage("word/document.xml",
+                "<w:document xmlns:w=\"urn:word\"><w:p><w:t>The Atlas budget is $500"
+                        + " ".repeat(DocumentTextExtractor.MAX_TEXT_CHARS)
+                        + "</w:t><w:t>or $750 depending on headcount</w:t></w:p></w:document>");
+        var store = store(Clock.systemUTC());
+        var staged = store.stage(new ByteArrayInputStream(docx), DocumentContentType.DOCX,
+                1_024 * 1_024, Duration.ofSeconds(5));
+        var stored = store.promote(staged, UUID.randomUUID());
+        var projection = store.readSearchableText(stored.objectReference(), staged.contentType(),
+                staged.contentLength(), staged.checksumSha256(), Duration.ofSeconds(5));
+        assertThat(projection.text()).isEqualTo("The Atlas budget is $500");
+        assertThat(projection.truncated()).isTrue();
     }
 
     @Test

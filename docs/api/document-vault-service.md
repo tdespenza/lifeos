@@ -229,9 +229,16 @@ For broker delivery, set `LIFEOS_KAFKA_BOOTSTRAP_SERVERS` and
 `DOCUMENT_VAULT_PROOF_OUTBOX_RELAY_ENABLED=true`; the topic and ACL must be provisioned by the
 deployment. Keep the relay disabled when Kafka is intentionally absent.
 
-FR41 generated summaries and FR54 provider-backed answer quality remain partial: the bounded Qdrant
-projection/retrieval and safe insufficient-evidence contract exist, but provider deployment,
-embedding quality, consent UX, and broader ingestion remain. FR42 now has a
+Vault refreshes its optional Qdrant projection after committed uploads and metadata replacements.
+The refresh prunes older points for the same scoped document. Retry the matching idempotent command
+to repair a failed write or prune. The current metadata version
+remains authoritative during a projection outage. The opt-in internal `ResolveCandidates` RPC
+revalidates the user through Identity and returns bounded, authorized extracts from the private
+object. The public metadata and search API continues to return metadata and identifiers.
+See [the grounded retrieval runbook](../operations/grounded-document-retrieval.md).
+
+FR41 provider-backed summaries, production-quality embeddings, consent UX, and broader ingestion
+remain partial. FR42 now has a
 durable, owner-scoped request/outbox foundation, but Trust Ledger/Besu/Web3j consumption, external
 anchoring, retention, and verification status remain separately deployed work; `REQUESTED` never
 claims that a proof exists and `FAILED` never silently retries without an operator action.

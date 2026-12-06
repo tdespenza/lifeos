@@ -15,6 +15,15 @@ public interface DocumentObjectStore {
 
     StoredDocumentObject promote(StagedDocumentObject staged, UUID documentId);
 
+    /**
+     * Privately reconstructs the upload text projection after checking the expected size and digest.
+     * The result carries any extraction cutoff, and its text may be empty. Unreadable objects, extraction
+     * failures and exhausted deadlines throw DocumentObjectStorageException.
+     */
+    SearchableDocumentText readSearchableText(
+            String objectReference, DocumentContentType contentType,
+            long expectedBytes, String expectedSha256, Duration timeout);
+
     void discard(StagedDocumentObject staged);
 
     void delete(String objectReference);

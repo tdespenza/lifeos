@@ -1,8 +1,11 @@
 package com.lifeos.calendar.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -10,6 +13,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.lifeos.calendar.authorization.CalendarAccessService;
 import com.lifeos.calendar.authorization.CalendarSubject;
+import com.lifeos.calendar.domain.CalendarEvent;
 import com.lifeos.calendar.domain.CalendarEventReminderRepository;
 import com.lifeos.calendar.domain.CalendarEventRepository;
 import com.lifeos.calendar.domain.CalendarMutationIdempotencyRepository;
@@ -22,6 +26,7 @@ import com.lifeos.calendar.domain.CalendarSecurityAuditEventRepository;
 import com.lifeos.calendar.domain.CalendarTimeBlockRepository;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -77,6 +82,8 @@ class CalendarControllerContractTest {
     @MockitoBean
     private CalendarAccessService accessService;
 
+    private CalendarSubject subject;
+
     @BeforeEach
     void setUp() {
         deadLetterRepository.deleteAll();
@@ -89,10 +96,35 @@ class CalendarControllerContractTest {
         scheduleLockRepository.deleteAll();
         idempotencyRepository.deleteAll();
         auditRepository.deleteAll();
-        CalendarSubject subject = new CalendarSubject(UUID.randomUUID(), UUID.randomUUID(), "password", ACCESS_TOKEN_PROOF);
+        subject = new CalendarSubject(UUID.randomUUID(), UUID.randomUUID(), "password", ACCESS_TOKEN_PROOF);
         when(accessService.authenticate("Bearer calendar-contract-token")).thenReturn(subject);
         // The interaction is verified by the service/integration suite; this boundary test models an Identity allow.
         org.mockito.Mockito.doNothing().when(accessService).authorize(any(), any(), any());
+    }
+
+    @Test
+    void dashboardCountFitsEvenWhenTheRichEventPageExceedsTheGatewayBodyCap() throws Exception {
+        var start = Instant.parse("2026-08-17T16:00:00Z");
+        // Backslashes are valid description text and exercise JSON escaping at the HTTP boundary.
+        var description = "\\".repeat(3000);
+        eventRepository.saveAllAndFlush(IntStream.range(0, 101)
+                .mapToObj(index -> CalendarEvent.active(UUID.randomUUID(), subject.accountId(), subject.tenantId(),
+                        "Event " + index, description, start.plusSeconds(index), start.plusSeconds(index + 60),
+                        "UTC", null, UUID.randomUUID(), start))
+                .toList());
+
+        var rich = mockMvc.perform(get("/api/v1/calendar/events").param("limit", "100")
+                        .header("Authorization", "Bearer calendar-contract-token"))
+                .andExpect(status().isOk())
+                .andReturn();
+        assertThat(rich.getResponse().getContentAsByteArray()).hasSizeGreaterThan(512 * 1024);
+
+        var count = mockMvc.perform(get("/api/v1/calendar/events/dashboard")
+                        .header("Authorization", "Bearer calendar-contract-token"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.eventCount").value(100))
+                .andReturn();
+        assertThat(count.getResponse().getContentAsByteArray()).hasSizeLessThan(100);
     }
 
     @Test

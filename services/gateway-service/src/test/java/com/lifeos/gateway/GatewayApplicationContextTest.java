@@ -150,7 +150,6 @@ class GatewayApplicationContextTest {
         assertThat(properties.getReadTimeout()).isEqualTo(Duration.ofSeconds(5));
         assertThat(properties.getAiAssistant().getReadTimeout()).isEqualTo(Duration.ofSeconds(12));
         assertThat(dashboardGrpcProperties.isEnabled()).isFalse();
-        assertThat(dashboardGrpcProperties.getDeadline()).isEqualTo(Duration.ofSeconds(2));
         assertThat(dashboardGrpcProperties.getTask().getPort()).isEqualTo(10_082);
     }
 

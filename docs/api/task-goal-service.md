@@ -277,6 +277,7 @@ Every Task response contains `id`, `title`, `status`, `version`, `createdAt`, `u
 | --- | --- |
 | `POST /api/v1/tasks` | Creates an active Task. Body may include `{ "title": "Prepare launch", "priority": 1, "dueAt": "2026-09-01T17:00:00Z" }`; priority is `0..4` (default `3`), dueAt is optional; requires one `Idempotency-Key`; returns `201`, `Location`, and ETag. |
 | `GET /api/v1/tasks` | Lists only the validated subject's Tasks in stable creation/ID order. |
+| `GET /api/v1/tasks/dashboard` | Returns `total`, `active`, and `completed` for the first 100 scoped rows in creation/ID order. The query projects only status values. |
 | `GET /api/v1/tasks/{taskId}` | Reads one caller-owned Task; a missing and another user's ID receive the same generic `403`. |
 | `PUT /api/v1/tasks/{taskId}` | Replaces an active Task title and optionally its priority/deadline; omitted planning fields preserve existing values; requires `If-Match` and `Idempotency-Key`. |
 | `POST /api/v1/tasks/{taskId}/complete` | Completes an active Task; requires `If-Match` and `Idempotency-Key`. |

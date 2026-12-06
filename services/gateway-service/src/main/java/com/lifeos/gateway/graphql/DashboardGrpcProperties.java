@@ -4,7 +4,6 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
-import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
@@ -14,9 +13,6 @@ import org.springframework.validation.annotation.Validated;
 public class DashboardGrpcProperties {
 
     private boolean enabled;
-
-    @NotNull
-    private Duration deadline = Duration.ofSeconds(2);
 
     @Valid
     @NotNull
@@ -36,14 +32,6 @@ public class DashboardGrpcProperties {
 
     public void setEnabled(boolean enabled) {
         this.enabled = enabled;
-    }
-
-    public Duration getDeadline() {
-        return deadline;
-    }
-
-    public void setDeadline(Duration deadline) {
-        this.deadline = deadline;
     }
 
     public Service getTask() {

@@ -358,18 +358,78 @@ For Media, monitor `gateway.media.upload.inflight`,
 
 ## GraphQL dashboard
 
-`POST /graphql` is the authenticated dashboard aggregation entry point. The gateway accepts only
-POST requests with a bounded 64 KiB GraphQL document, applies the same Redis pre-authenticated and
-subject rate limits as REST routes, and propagates the bearer token to owner-scoped downstream
-reads. The `dashboard(periodDays: Int = 30)` query clamps the period to 1–90 days and returns
-explicit `COMPLETE`, `PARTIAL`, or `UNAVAILABLE` source status instead of inventing values when a
-Task, Calendar, or Finance dependency is unavailable. Source fan-out is bounded to 100 rows per
-downstream response and all rejection responses include the ingress correlation ID.
+Send an authenticated JSON POST to `/graphql` with
+`Authorization: Bearer <access-token>`. Use the checked-in
+[`DashboardV1` operation](../../services/gateway-service/src/main/resources/graphql-operations/dashboard-v1.graphql).
 
-The versioned internal protobufs live in `contracts/grpc-contracts` and define scoped Task,
-Calendar, and Finance metric messages for the internal transport. By default the gateway uses
-bounded REST compatibility calls. When `LIFEOS_GATEWAY_DASHBOARD_GRPC_ENABLED=true` and all three
-service mTLS/workload credentials are supplied, the resolver switches to the gRPC contracts,
-sends only the validated personal account UUID plus the `personal` tenant, and applies a bounded
-per-source deadline. It never forwards the end-user bearer token to gRPC. Household aggregation
-requires a future explicit tenant selector and policy descriptor.
+```json
+{
+  "operationId": "DashboardV1",
+  "variables": { "periodDays": 30 }
+}
+```
+
+`DashboardV1` is both the stable registry identifier and the GraphQL operation name. Omit
+`query` when sending a registry identifier. If supplied, `operationName` must agree with the
+registry entry. Omitting `periodDays` uses 30. The resolver clamps it to 1–90. The gateway continues
+to accept raw GraphQL requests with `query`, optional `operationName`, and `variables` during
+the transition. Persisted and raw queries share the same authentication, subject rate limits, schema,
+and execution limits. Future breaking changes to the persisted document require a new identifier.
+
+The response includes `generatedAt`, `periodDays`, `status`, Task totals, Calendar event counts,
+Finance budget and transaction counts, and one source entry each for `tasks`, `calendar`, and
+`finance`. Each source includes `status` and `latencyMillis`. Optional `observedAt` is an RFC 3339
+UTC timestamp when the gRPC source supplies a valid protobuf timestamp. It is null for REST,
+unavailable sources, and unknown freshness. `generatedAt` records when the gateway composed the
+response.
+
+- `COMPLETE` means all three sources are available.
+- `PARTIAL` means some metrics are available and some are unavailable.
+- `UNAVAILABLE` means all three sources are unavailable.
+
+Check each source's status before displaying its metrics. Zero values for unavailable metrics are
+compatibility placeholders. Finance may report `PARTIAL` when the budget read succeeded and the
+transaction read failed. In that case the budget count is usable and `finance.transactionStatus`
+is `UNAVAILABLE`. The REST adapter uses compact Task and Calendar dashboard projections and
+page 0 with `pageSize=100` from each Finance endpoint. Each producer projection samples up to
+100 scoped rows and uses the downstream endpoint's time coverage. The gateway sends the bounded period to the gRPC
+sources, whose current v1 implementations return account- and tenant-scoped counts over stored rows.
+
+Each operation may resolve the dashboard under one response key. Compatible selections under the
+same key merge and independently named aliases exceed the limit. The maximum field depth is 8
+and the maximum complexity is 100 expanded fields. The gateway counts aliases and fragment
+expansions, including selections under conditional directives. Fragment traversal has a 200-selection work limit per operation.
+Request and serialized response bodies each have a 64 KiB ceiling. The gateway returns HTTP 413
+for an oversized request, including chunked uploads, and a complete GraphQL error object if the
+serialized result exceeds the response limit. The GraphQL HTTP endpoint serves JSON.
+
+Inspect the GraphQL `errors` array even on HTTP 200 when using `application/json`. Request
+validation errors carry a safe `extensions.code`. With `Accept: application/graphql-response+json`,
+GraphQL execution-time request validation failures use HTTP 400.
+
+| Code | Client action |
+| --- | --- |
+| `INVALID_OPERATION` | Use `DashboardV1` as the persisted ID or select an operation by its name in the raw document. |
+| `INVALID_INPUT` | Match the schema's input types. Supply `periodDays` as a JSON integer, or omit it for the default. |
+| `QUERY_LIMIT_EXCEEDED` | Use the reported query location to reduce nesting, expanded fields, or fragment selections. Use one dashboard response key. |
+| `SCHEMA_VALIDATION_FAILED` | Check the field, argument, or fragment at the reported line and column against the dashboard schema. |
+| `INVALID_REQUEST` | Check the JSON or GraphQL syntax. |
+
+For a successful execution, inspect source availability for dependency failures. The gateway
+returns the ingress correlation ID for diagnosis.
+
+### Schema for code generation
+
+Use the [checked-in dashboard SDL](../../services/gateway-service/src/main/resources/graphql/dashboard.graphqls)
+from the same revision as the gateway. The packaged gateway contains this same schema. Extract it
+and pass the file to your GraphQL code generator as the schema input.
+
+```sh
+unzip -p gateway-service.jar BOOT-INF/classes/graphql/dashboard.graphqls > dashboard.graphqls
+```
+
+Full introspection can exceed the dashboard endpoint's query limits. The SDL export provides the
+complete schema for tooling without a runtime request.
+
+See [dashboard operations](../operations/observability.md#operate-the-graphql-dashboard) for
+deployment settings and source telemetry.

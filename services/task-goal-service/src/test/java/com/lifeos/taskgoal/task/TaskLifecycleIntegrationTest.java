@@ -22,7 +22,12 @@ import com.lifeos.taskgoal.authorization.TaskAuthorizationActions;
 import com.lifeos.taskgoal.authorization.TaskAuthorizationDenied;
 import com.lifeos.taskgoal.authorization.TaskSubject;
 import com.lifeos.taskgoal.task.idempotency.TaskCommandIdempotencyRepository;
+import jakarta.persistence.EntityManagerFactory;
+import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
+import java.util.stream.IntStream;
+import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -30,6 +35,7 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
@@ -40,6 +46,7 @@ import org.springframework.test.web.servlet.MvcResult;
     "spring.datasource.username=sa",
     "spring.datasource.password=task-goal-test-password",
     "spring.jpa.hibernate.ddl-auto=validate",
+    "spring.jpa.properties.hibernate.generate_statistics=true",
     "spring.flyway.enabled=true",
     "spring.flyway.locations=classpath:db/migration-h2",
     "identity.workload-token=integration-test-workload-token"
@@ -59,6 +66,9 @@ class TaskLifecycleIntegrationTest {
 
     @Autowired
     private TaskRepository taskRepository;
+
+    @Autowired
+    private EntityManagerFactory entityManagerFactory;
 
     @Autowired
     private TaskCommandIdempotencyRepository idempotencyRepository;
@@ -116,6 +126,43 @@ class TaskLifecycleIntegrationTest {
                 .authorize(eq(subject), eq(TaskAuthorizationActions.CREATE), org.mockito.ArgumentMatchers.any());
         verify(accessService).authorize(eq(subject), eq(TaskAuthorizationActions.LIST), org.mockito.ArgumentMatchers.any());
         verify(accessService).authorize(eq(subject), eq(TaskAuthorizationActions.READ), org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void dashboardProjectsOnlyTheScopedFirstPageAndPlanCanReloadNewTasks() throws Exception {
+        var foreignOwner = new Task(UUID.randomUUID(), "Other account", UUID.randomUUID(), subject.tenantId());
+        var foreignTenant = new Task(UUID.randomUUID(), "Other tenant", subject.accountId(), "another-tenant");
+        for (var task : List.of(foreignOwner, foreignTenant)) {
+            task.complete();
+            ReflectionTestUtils.setField(task, "createdAt", Instant.parse("2020-01-01T00:00:00Z"));
+        }
+        taskRepository.saveAllAndFlush(List.of(foreignOwner, foreignTenant));
+        var history = IntStream.range(0, 102)
+                .mapToObj(index -> new Task(UUID.randomUUID(), "Task " + index, subject.accountId(), subject.tenantId()))
+                .toList();
+        taskRepository.saveAllAndFlush(history);
+        var newest = create("New Plan task", "plan-create-key");
+
+        var statistics = entityManagerFactory.unwrap(SessionFactory.class).getStatistics();
+        statistics.clear();
+        mockMvc.perform(get("/api/v1/tasks/dashboard").header("Authorization", BEARER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(100))
+                .andExpect(jsonPath("$.active").value(100))
+                .andExpect(jsonPath("$.completed").value(0));
+        assertThat(statistics.getEntityLoadCount()).isZero();
+        assertThat(statistics.getQueries()).singleElement().satisfies(query ->
+                assertThat(statistics.getQueryStatistics(query).getExecutionRowCount()).isEqualTo(100));
+
+        for (String limit : List.of("30", "50")) {
+            var plan = mockMvc.perform(get("/api/v1/tasks").param("limit", limit).header("Authorization", BEARER))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.length()").value(103))
+                    .andReturn();
+            var rows = objectMapper.readTree(plan.getResponse().getContentAsByteArray());
+            assertThat(rows).anyMatch(row -> row.path("id").asText().equals(newest.toString()));
+            assertThat(plan.getResponse().getContentAsString()).doesNotContain("Other account", "Other tenant");
+        }
     }
 
     @Test

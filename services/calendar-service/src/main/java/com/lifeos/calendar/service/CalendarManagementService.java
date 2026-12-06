@@ -43,6 +43,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class CalendarManagementService {
 
+    private static final PageRequest DASHBOARD_PAGE = PageRequest.of(0, 100);
+
     private final CalendarAccessService accessService;
     private final CalendarEventRepository eventRepository;
     private final CalendarEventReminderRepository eventReminderRepository;
@@ -131,12 +133,22 @@ public class CalendarManagementService {
 
     @Transactional(readOnly = true)
     public List<CalendarEventResponse> listEvents(CalendarSubject subject, int limit) {
-        accessService.authorize(subject, CalendarAuthorizationActions.EVENT_LIST, CalendarAuthorizationResource.collection(subject));
+        authorizeEventList(subject);
         return eventRepository.findByTenantIdAndOwnerAccountIdOrderByStartAtAscIdAsc(
                         subject.tenantId(), subject.accountId(), pageRequest(limit))
                 .stream()
                 .map(this::eventResponse)
                 .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public int dashboardEventCount(CalendarSubject subject) {
+        authorizeEventList(subject);
+        return eventRepository.findDashboardEventIds(subject.tenantId(), subject.accountId(), DASHBOARD_PAGE).size();
+    }
+
+    private void authorizeEventList(CalendarSubject subject) {
+        accessService.authorize(subject, CalendarAuthorizationActions.EVENT_LIST, CalendarAuthorizationResource.collection(subject));
     }
 
     @Transactional(readOnly = true)

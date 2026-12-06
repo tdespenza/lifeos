@@ -1,0 +1,11 @@
+query DashboardV1($periodDays: Int = 30) {
+  dashboard(periodDays: $periodDays) {
+    generatedAt
+    periodDays
+    status
+    tasks { total active completed }
+    calendar { eventCount status }
+    finance { budgetCount transactionCount transactionStatus status }
+    sources { source status latencyMillis observedAt }
+  }
+}

@@ -122,16 +122,19 @@ reconstructs each eligible excerpt from private object storage. The assistant re
 labeled with the matching `sourceDocumentIds`. The assistant selects passages using normalized
 topic terms, common English wording variants, and explicit date, location, amount, or field values.
 An adjacent sentence can supply a date when it refers to a matching date statement. Vault uses
-surrounding source text to recover complete sentences and their preceding context within the
-excerpt limit. A text extraction cutoff cannot serve as a sentence boundary. Excerpts preserve
-qualifying comparisons and alternatives. An ellipsis marks a detached reference note omitted
-after a date. Repeated passages from one source count once toward the response budget. An excerpt
+surrounding source text to recover complete sentences within the excerpt limit. It reserves space
+for verified passages before adding preceding sentences. A text extraction cutoff cannot serve
+as a sentence boundary. Quotes preserve the entire supporting assertion, including its scope,
+comparisons, and alternatives. A field that only points elsewhere does not supply a value.
+Explicit date corrections can be quoted. If the evidence gives different dates, the response
+shows the competing assertions together and states that the applicable date is unclear.
+Repeated passages from one source count once toward the response budget. An excerpt
 may still be insufficient to answer the full question, so the response sets `evidenceSufficient=false`,
 `providerId=NONE`, `modelName=NONE`, and `confidenceScore=null`. The `maxOutputTokens` field
 bounds the excerpt response at four UTF-16 code units per requested token, including source labels
 and the limitation notice. If no passage supports the requested fact, the service returns `200`
 with an insufficient-evidence message, `degraded=true`, and an empty source list. If evidence supports
-the fact but no labeled passage fits, the service returns
+the fact but no complete labeled passage or set of conflicting date passages fits, the service returns
 `422 GROUNDED_ANSWER_BUDGET_TOO_SMALL`. Increase `maxOutputTokens` or omit it for the service
 default. The web dashboard shows this guidance and offers a retry using the service default.
 The dashboard applies action results only to the session and request that started them. A narrower

@@ -20,8 +20,9 @@ import com.lifeos.assistant.provider.AssistantProviderTimeoutException;
 import com.lifeos.assistant.safety.AssistantPromptDisposition;
 import com.lifeos.assistant.safety.AssistantPromptSafetyAssessment;
 import com.lifeos.assistant.safety.AssistantPromptSafetyService;
-import java.util.HashSet;
+import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -36,6 +37,9 @@ public class GroundedQuestionService {
             "I could not find enough indexed evidence in your documents to answer that safely.";
     private static final String EXCERPT_LIMITATION =
             "Verified excerpts from your documents follow. There may be insufficient evidence to answer the entire question.";
+
+    private static final String DATE_UNCERTAINTY =
+            "Verified excerpts from your documents follow. It is unclear which date applies.";
 
     private final QdrantVectorStore vectorStore;
     private final AssistantVaultEvidenceClient vault;
@@ -76,20 +80,13 @@ public class GroundedQuestionService {
         }
 
         var question = new GroundedExcerptSelection(query);
-        var cited = new LinkedHashMap<UUID, Set<String>>();
-        var content = new StringBuilder(EXCERPT_LIMITATION);
-        boolean supported = false;
+        var matches = new LinkedHashSet<Citation>();
         try {
             var candidates = vectorStore.search(subject.accountId(), query, limit);
             for (var excerpt : vault.resolve(bearer, candidates)) {
                 UUID documentId = UUID.fromString(excerpt.getSource().getDocumentId());
-                String label = "\n\n[Source " + documentId + "]\n";
-                var selection = question.select(excerpt.getText(), outputTokens * 4 - content.length() - label.length(),
-                        cited.getOrDefault(documentId, Set.of()));
-                supported |= selection.supported();
-                if (selection.passage() != null) {
-                    content.append(label).append(selection.passage());
-                    cited.computeIfAbsent(documentId, ignored -> new HashSet<>()).add(selection.original());
+                for (var assertion : question.assertions(excerpt.getText())) {
+                    matches.add(new Citation(documentId, assertion));
                 }
             }
         } catch (GroundedAnswerUnavailableException exception) {
@@ -97,9 +94,36 @@ public class GroundedQuestionService {
                     "NOT_GENERATED", 0, started);
             throw exception;
         }
-        List<UUID> sourceIds = List.copyOf(cited.keySet());
+
+        var dateAssertions = new LinkedHashMap<Set<String>, Citation>();
+        for (var citation : matches) {
+            var dates = citation.assertion().dates();
+            if (!dates.isEmpty()) {
+                dateAssertions.merge(dates, citation, GroundedQuestionService::preferredDateCitation);
+            }
+        }
+        boolean conflictingDates = dateAssertions.size() > 1;
+        boolean uncertainDate = conflictingDates || dateAssertions.keySet().stream().anyMatch(dates -> dates.size() > 1);
+        var content = new StringBuilder(uncertainDate ? DATE_UNCERTAINTY : EXCERPT_LIMITATION);
+        boolean hasCorrection = dateAssertions.values().stream().anyMatch(citation -> citation.assertion().correction());
+        Collection<Citation> selected = conflictingDates || hasCorrection ? dateAssertions.values() : matches;
+        var cited = new LinkedHashSet<UUID>();
+        for (var citation : selected) {
+            String label = "\n\n[Source " + citation.documentId() + "]\n";
+            String assertion = citation.assertion().text();
+            if (content.length() + label.length() + assertion.length() > outputTokens * 4) {
+                if (conflictingDates) {
+                    cited.clear();
+                    break;
+                }
+                continue;
+            }
+            content.append(label).append(assertion);
+            cited.add(citation.documentId());
+        }
+        List<UUID> sourceIds = List.copyOf(cited);
         if (sourceIds.isEmpty()) {
-            if (supported) {
+            if (!matches.isEmpty()) {
                 audit(subject, query, safety, List.of(), AssistantAuditOutcome.OUTPUT_LIMIT_REJECTED,
                         "EXCERPT_BUDGET_TOO_SMALL", 0, started);
                 throw new GroundedAnswerBudgetTooSmallException();
@@ -112,6 +136,15 @@ public class GroundedQuestionService {
                 "VERIFIED_EXCERPTS", answer.length(), started, answer);
         return new GroundedAnswer(answer, sourceIds, false, false, "NONE", "NONE", null);
     }
+
+    private static Citation preferredDateCitation(Citation first, Citation second) {
+        if (first.assertion().correction() != second.assertion().correction()) {
+            return first.assertion().correction() ? first : second;
+        }
+        return first.assertion().text().length() <= second.assertion().text().length() ? first : second;
+    }
+
+    private record Citation(UUID documentId, GroundedExcerptSelection.Assertion assertion) {}
 
     public DocumentSummary summarize(AssistantSubject subject, UUID documentId, Integer requestedOutputTokens) {
         long started = System.nanoTime();

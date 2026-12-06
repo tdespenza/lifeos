@@ -88,7 +88,6 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -391,8 +390,8 @@ class GroundedDocumentAnswerIntegrationTest {
 
     private static Stream<Arguments> ordinaryDocumentQuestions() {
         String dateQuestion = "What did I write about the renewal date?";
-        String unpunctuated = ("The renewal date is June 15 2027 " + "archived correspondence ".repeat(80))
-                .substring(0, 1600);
+        String shortFact = "The renewal date is June 15 2027.";
+        String withBackground = (shortFact + " Archived correspondence " + "from the signed lease ".repeat(80)).substring(0, 1600);
         return Stream.of(
                 Arguments.of(dateQuestion, "Renewal date: 06/15/2027", "Renewal date: 06/15/2027", 256),
                 Arguments.of(dateQuestion, "The renewal date is set. It is June 15, 2027.",
@@ -410,8 +409,18 @@ class GroundedDocumentAnswerIntegrationTest {
                 Arguments.of("Where is the signed contract?", "The signed contract needs review. "
                         + "The signed contract is in the filing cabinet.", "The signed contract is in the filing cabinet.",
                         256),
-                Arguments.of(dateQuestion, unpunctuated, "The renewal date is June 15 2027…", 256),
-                Arguments.of(dateQuestion, unpunctuated, "The renewal date is June 15 2027…", 64));
+                Arguments.of(dateQuestion, withBackground, shortFact, 64),
+                Arguments.of(dateQuestion, "Renewal date: May 6, 2027 or June 12, 2027.",
+                        "Renewal date: May 6, 2027 or June 12, 2027.", 64),
+                Arguments.of(dateQuestion, "The lease renewal date is 08/15/2027.",
+                        "The lease renewal date is 08/15/2027.", 256),
+                Arguments.of("When is the lease renewal date?", "The lease renewal date is 08/15/2027.",
+                        "The lease renewal date is 08/15/2027.", 256),
+                Arguments.of(dateQuestion, "The lease renewal date was confirmed. It is August 15, 2027.",
+                        "The lease renewal date was confirmed. It is August 15, 2027.", 256),
+                Arguments.of("When is the lease renewal date?",
+                        "The lease renewal date was confirmed. It is August 15, 2027.",
+                        "The lease renewal date was confirmed. It is August 15, 2027.", 256));
     }
 
     @ParameterizedTest
@@ -434,6 +443,9 @@ class GroundedDocumentAnswerIntegrationTest {
                 Arguments.of("When is the renewal date?",
                         "The renewal date is set and the next payment is June 15, 2027."),
                 Arguments.of("Where is the signed contract?", "The signed contract needs review."),
+                Arguments.of("Where is the signed contract?", "Signed contract location: see email from Legal."),
+                Arguments.of("When is the Atlas contract signing date?",
+                        "The Atlas contract signing date is confirmed. The new term starts on May 6, 2027."),
                 Arguments.of(QUESTION, "The Atlas budget is pending. Another project has 500 credits."));
     }
 
@@ -484,23 +496,102 @@ class GroundedDocumentAnswerIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {
-            "The Atlas budget is 500 credits below the approved cap for the expansion"
-                    + " after accounting for the estimates that the finance committee approved last quarter.",
-            "The Atlas budget is $500 or $750 depending on headcount across the affected teams"
-                    + " according to the staffing figures that the finance committee approved last quarter."
-    })
-    void neverShortensAQualifiedAmountToItsFirstNumber(String fact) throws Exception {
+    @MethodSource("qualifiedAssertions")
+    void quotesTheCompleteAssertionOrReturnsTheBudgetError(
+            String query, String fact, int smallBudget) throws Exception {
         var document = upload(owner, fact);
         search(projected.getFirst());
-        question(QUESTION, 8, 64).andExpect(status().isUnprocessableEntity())
+        question(query, 8, smallBudget).andExpect(status().isUnprocessableEntity())
                 .andExpect(jsonPath("$.code").value("GROUNDED_ANSWER_BUDGET_TOO_SMALL"))
                 .andExpect(content().string(not(containsString(document.id().toString()))));
 
         search(projected.getFirst());
-        question(QUESTION, 8, 256).andExpect(status().isOk())
+        question(query, 8, null).andExpect(status().isOk())
                 .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
                 .andExpect(jsonPath("$.content").value(containsString("[Source " + document.id() + "]\n" + fact)));
+    }
+
+    private static Stream<Arguments> qualifiedAssertions() {
+        String renewal = "When is the Atlas renewal date?";
+        return Stream.of(
+                Arguments.of(QUESTION, "The Atlas budget is 500 credits below the approved cap for the expansion"
+                        + " after accounting for the estimates that the finance committee approved last quarter.", 64),
+                Arguments.of(QUESTION, "The Atlas budget is $500 or $750 depending on headcount across the affected teams"
+                        + " according to the staffing figures that the finance committee approved last quarter.", 64),
+                Arguments.of(renewal, "The Atlas renewal date is May 6, 2027 or June 12, 2027 depending on"
+                        + " whether the parties elect to extend the review period for the affected division.", 64),
+                Arguments.of(renewal, "The Atlas renewal date is May 6, 2027 see the schedule for details"
+                        + " about the divisions and their business coverage described in the signed agreement".repeat(12)
+                        + " as this date applies only to the Canadian subsidiary.", 256));
+    }
+
+    @Test
+    void citesTheExplicitLeaseRenewalCorrection() throws Exception {
+        String corrected = "Correction: the lease renewal date is September 12, 2027.";
+        var document = upload(owner, "The lease renewal date was initially listed as August 15, 2027. " + corrected);
+        search(projected.getFirst());
+
+        question("When is the lease renewal date?").andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString(corrected)))
+                .andExpect(jsonPath("$.content").value(not(containsString("August 15"))));
+
+        upload(owner, "Lease renewal date: 09/12/2027.");
+        search(projected.getLast(), projected.getFirst());
+        question("When is the lease renewal date?", 8, 64).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(document.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString(corrected)));
+    }
+
+    @Test
+    void citesBothConflictingDatesAndDisclosesUncertaintyOrReturnsTheBudgetError() throws Exception {
+        String firstDate = "The lease renewal date is August 15, 2027.";
+        String secondDate = "The lease renewal date is September 12, 2027.";
+        var first = upload(owner, firstDate);
+        var second = upload(owner, secondDate);
+        String query = "When is the lease renewal date?";
+
+        search(projected.getFirst(), projected.getLast());
+        question(query, 8, 256).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(first.id().toString()))
+                .andExpect(jsonPath("$.sourceDocumentIds[1]").value(second.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString("It is unclear which date applies.")))
+                .andExpect(jsonPath("$.content").value(containsString(firstDate)))
+                .andExpect(jsonPath("$.content").value(containsString(secondDate)))
+                .andExpect(jsonPath("$.evidenceSufficient").value(false));
+
+        search(projected.getFirst(), projected.getLast());
+        question(query, 8, 64).andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.code").value("GROUNDED_ANSWER_BUDGET_TOO_SMALL"));
+    }
+
+    @Test
+    void recognizesEquivalentNumericAndWrittenDates() throws Exception {
+        var numeric = upload(owner, "The lease renewal date is 08/15/2027.");
+        var first = projected.getLast();
+        var written = upload(owner, "The lease renewal date is August\u168015, 2027.");
+        search(first, projected.getLast());
+
+        question("When is the lease renewal date?").andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(numeric.id().toString()))
+                .andExpect(jsonPath("$.sourceDocumentIds[1]").value(written.id().toString()))
+                .andExpect(jsonPath("$.content").value(not(containsString("It is unclear which date applies."))));
+    }
+
+    @Test
+    void optionalContextDoesNotCrowdOutTheLastVerifiedAnswer() throws Exception {
+        var candidates = new ArrayList<DocumentCandidate>();
+        for (int i = 0; i < 7; i++) {
+            upload(owner, "P".repeat(1598) + ". " + "B".repeat(1598) + ".");
+            candidates.add(projected.getLast());
+        }
+        var answer = upload(owner, TEXT + " " + "Y".repeat(650) + ".");
+        candidates.add(projected.getLast());
+        search(candidates.toArray(DocumentCandidate[]::new));
+
+        question(QUESTION).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceDocumentIds[0]").value(answer.id().toString()))
+                .andExpect(jsonPath("$.content").value(containsString(TEXT)));
     }
 
     @Test

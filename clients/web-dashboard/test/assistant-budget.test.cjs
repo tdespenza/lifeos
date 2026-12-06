@@ -144,36 +144,38 @@ test('a late initial budget error cannot enable retry for a new account asking t
   assert.equal(dashboard.actionMessage, 'B excerpt [Source B-document]');
 });
 
-test('a prior account task completion cannot update the current Assistant action', async () => {
-  const task = Promise.withResolvers();
-  const question = Promise.withResolvers();
-  const dashboard = createDashboard((credential) => {
-    assert.equal(credential, 'Bearer b@example.test');
-    return question.promise;
-  }, (credential, body) => {
-    assert.equal(credential, 'Bearer a@example.test');
-    assert.equal(body.title, 'First account task');
-    return task.promise;
+for (const status of [201, 503]) {
+  test(`a prior account task reply (${status}) cannot update the current Assistant action`, async () => {
+    const task = Promise.withResolvers();
+    const question = Promise.withResolvers();
+    const dashboard = createDashboard((credential) => {
+      assert.equal(credential, 'Bearer b@example.test');
+      return question.promise;
+    }, (credential, body) => {
+      assert.equal(credential, 'Bearer a@example.test');
+      assert.equal(body.title, 'First account task');
+      return task.promise;
+    });
+
+    await signIn(dashboard, 'a@example.test');
+    dashboard.taskTitle = 'First account task';
+    const previous = dashboard.createTask();
+    assert.equal(dashboard.actionBusy, true);
+
+    dashboard.signOut();
+    await signIn(dashboard, 'b@example.test');
+    dashboard.assistantQuestion = 'When is the renewal?';
+    const current = dashboard.askAssistant();
+    assert.equal(dashboard.actionBusy, true);
+
+    task.resolve(Response.json(status === 201 ? { id: 'task-a' } : { code: 'TASK_UNAVAILABLE' }, { status }));
+    await previous;
+    assert.equal(dashboard.actionBusy, true);
+    assert.equal(dashboard.actionMessage, undefined);
+
+    question.resolve(Response.json({ content: 'B excerpt [Source B-document]' }));
+    await current;
+    assert.equal(dashboard.actionBusy, false);
+    assert.equal(dashboard.actionMessage, 'B excerpt [Source B-document]');
   });
-
-  await signIn(dashboard, 'a@example.test');
-  dashboard.taskTitle = 'First account task';
-  const previous = dashboard.createTask();
-  assert.equal(dashboard.actionBusy, true);
-
-  dashboard.signOut();
-  await signIn(dashboard, 'b@example.test');
-  dashboard.assistantQuestion = 'When is the renewal?';
-  const current = dashboard.askAssistant();
-  assert.equal(dashboard.actionBusy, true);
-
-  task.resolve(Response.json({ id: 'task-a' }));
-  await previous;
-  assert.equal(dashboard.actionBusy, true);
-  assert.equal(dashboard.actionMessage, undefined);
-
-  question.resolve(Response.json({ content: 'B excerpt [Source B-document]' }));
-  await current;
-  assert.equal(dashboard.actionBusy, false);
-  assert.equal(dashboard.actionMessage, 'B excerpt [Source B-document]');
-});
+}

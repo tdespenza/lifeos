@@ -2,7 +2,9 @@ package com.lifeos.assistant.retrieval;
 
 import java.text.BreakIterator;
 import java.text.Normalizer;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -32,18 +34,21 @@ final class GroundedExcerptSelection {
     private static final String FIELD = ":\\s*";
     private static final String SUBJECT = "^[^:,.!?;]+?";
     private static final Pattern DATE_ANCHOR = pattern(
-            "(?:\\bis\\s+(?:set|confirmed|scheduled|recorded|documented|fixed)(?:[.!])?$)");
+            "(?:\\b(?:is|was)\\s+(?:set|confirmed|scheduled|recorded|documented|fixed)(?:[.!])?$)");
     private static final Pattern DATE_CONTINUATION = pattern("^(?:it is|the date is|"
             + "(?<renewal>the (?:new|renewal|renewed) term (?:starts|begins) on))\\s+" + DATE_VALUE);
-    private static final Pattern DATE_REFERENCE_NOTE = pattern(
-            "^\\h+(?:see|refer to|archived correspondence|archived records)\\b");
+    private static final Pattern DATES = pattern("\\b" + DATE_VALUE);
+    private static final Pattern CORRECTION = pattern("^correction:\\s*");
+    private static final Pattern POINTER = pattern("^(?:see|refer to|consult|check|ask)\\b");
+    private static final List<String> MONTHS = List.of("jan", "feb", "mar", "apr", "may", "jun",
+            "jul", "aug", "sep", "oct", "nov", "dec");
     private static final Pattern CLAUSE_JOIN = pattern("\\b(?:and|but|or|while|although)\\b");
     private static final Pattern QUALIFIER = pattern(
             "\\b(?:not|never|unconfirmed|unknown|tentative|proposed|estimated|subject to change|"
-                    + "if|unless|instead|rather than|to be confirmed)\\b");
+                    + "instead|rather than|to be confirmed)\\b");
 
     private enum Fact {
-        DATE(FIELD + "|\\s+(?:is(?: (?:due|set|scheduled) (?:for|on))?|falls on"
+        DATE(FIELD + "|\\s+(?:(?:is|was)(?: (?:due|set|scheduled) (?:for|on))?|falls on"
                 + "|(?:will renew|renews|renewed) on)\\s+", DATE_VALUE),
         LOCATION("\\s+location" + FIELD + "|\\s+(?:(?:is|are|was|were)(?: (?:located|stored|kept))?|can be found)"
                 + "\\s+(?:in|at|on|inside|under|beside|near)\\s+", "[^.!?;]+"),
@@ -78,47 +83,40 @@ final class GroundedExcerptSelection {
         }
     }
 
-    Selection select(String text, int maxCharacters, Set<String> cited) {
+    List<Assertion> assertions(String text) {
         if (topics.isEmpty()) {
-            return new Selection(null, null, false);
+            return List.of();
         }
+        var result = new ArrayList<Assertion>();
         var sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
         sentences.setText(text);
         int anchorStart = -1;
-        boolean supported = false;
         int start = sentences.first();
         for (int end = sentences.next(); end != BreakIterator.DONE; end = sentences.next()) {
             String leadingTrimmed = text.substring(start, end).stripLeading();
             int sentenceStart = end - leadingTrimmed.length();
             String sentence = leadingTrimmed.stripTrailing();
             start = end;
-            String passage = sentence;
-            int factEnd = supportingEnd(sentence);
-            if (factEnd < 0 && anchorStart >= 0 && !QUALIFIER.matcher(sentence).find()) {
+            var correction = CORRECTION.matcher(sentence);
+            boolean corrected = fact == Fact.DATE && correction.find();
+            String statement = corrected ? sentence.substring(correction.end()) : sentence;
+            int valueStart = supportingValueStart(statement);
+            if (valueStart >= 0) {
+                result.add(new Assertion(sentence, dates(statement.substring(valueStart)), corrected));
+            } else if (anchorStart >= 0 && !QUALIFIER.matcher(sentence).find()) {
                 var continuation = DATE_CONTINUATION.matcher(sentence);
                 if (continuation.find() && (continuation.group("renewal") == null || topics.contains("renew"))) {
-                    passage = text.substring(anchorStart, sentenceStart + sentence.length());
-                    factEnd = sentenceStart - anchorStart + continuation.end();
+                    result.add(new Assertion(text.substring(anchorStart, sentenceStart + sentence.length()),
+                            dates(sentence), false));
                 }
             }
-            if (factEnd >= 0 && !cited.contains(passage)) {
-                supported = true;
-                if (passage.length() <= maxCharacters) {
-                    return new Selection(passage, passage, true);
-                }
-                // A detached reference note can be omitted. A value match alone does not bound its assertion.
-                if (fact == Fact.DATE && factEnd < maxCharacters
-                        && DATE_REFERENCE_NOTE.matcher(passage).region(factEnd, passage.length()).lookingAt()) {
-                    return new Selection(passage.substring(0, factEnd) + "…", passage, true);
-                }
-            }
-            anchorStart = fact == Fact.DATE && factEnd < 0 && DATE_ANCHOR.matcher(sentence).find()
+            anchorStart = fact == Fact.DATE && valueStart < 0 && DATE_ANCHOR.matcher(sentence).find()
                     && isTopicClause(sentence) && !QUALIFIER.matcher(sentence).find() ? sentenceStart : -1;
         }
-        return new Selection(null, null, supported);
+        return result;
     }
 
-    private int supportingEnd(String sentence) {
+    private int supportingValueStart(String sentence) {
         if (QUALIFIER.matcher(sentence).find()) {
             return -1;
         }
@@ -126,15 +124,37 @@ final class GroundedExcerptSelection {
         if (!assertion.find()) {
             return -1;
         }
-        // Renewal verbs can supply the topic themselves, as in "The agreement renews on …".
-        return isTopicClause(sentence.substring(0, assertion.start("value"))) ? assertion.end("value") : -1;
+        int valueStart = assertion.start("value");
+        return isTopicClause(sentence.substring(0, valueStart))
+                && !POINTER.matcher(assertion.group("value")).find() ? valueStart : -1;
+    }
+
+    private Set<String> dates(String value) {
+        if (fact != Fact.DATE) {
+            return Set.of();
+        }
+        var dates = new HashSet<String>();
+        var matches = DATES.matcher(value);
+        while (matches.find()) {
+            String[] fields = normalize(matches.group()).split("[/.,\\h-]+");
+            if (Character.isLetter(fields[0].charAt(0))) {
+                String year = fields.length == 3 ? fields[2] : "";
+                dates.add(year + "/" + (MONTHS.indexOf(fields[0].substring(0, 3)) + 1) + "/"
+                        + Integer.parseInt(fields[1].replaceFirst("[a-z]+$", "")));
+            } else if (fields[0].length() == 4) {
+                dates.add(fields[0] + "/" + Integer.parseInt(fields[1]) + "/" + Integer.parseInt(fields[2]));
+            } else {
+                dates.add(fields[2] + "/" + Integer.parseInt(fields[0]) + "/" + Integer.parseInt(fields[1]));
+            }
+        }
+        return Set.copyOf(dates);
     }
 
     private boolean isTopicClause(String anchor) {
         return !CLAUSE_JOIN.matcher(anchor).find() && terms(normalize(anchor)).containsAll(topics);
     }
 
-    record Selection(String passage, String original, boolean supported) {}
+    record Assertion(String text, Set<String> dates, boolean correction) {}
 
     private static Pattern pattern(String regex) {
         return Pattern.compile(regex, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);

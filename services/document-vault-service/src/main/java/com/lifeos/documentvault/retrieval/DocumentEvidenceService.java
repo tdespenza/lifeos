@@ -74,7 +74,7 @@ public class DocumentEvidenceService {
                 byDocument.computeIfAbsent(id, ignored -> new ArrayList<>()).add(candidate);
             }
         }
-        Map<DocumentCandidate, String> excerpts = new HashMap<>();
+        Map<DocumentCandidate, DocumentChunks.EvidenceChunk> excerpts = new HashMap<>();
         var authorizedSources = new HashMap<UUID, VaultDocument>();
         long remainingBytes = MAX_BATCH_SOURCE_BYTES;
         for (var entry : byDocument.entrySet()) {
@@ -84,16 +84,16 @@ public class DocumentEvidenceService {
             }
             remainingBytes -= document.getContentLength();
             var text = sourceText.read(document, checkTime(deadline));
-            Map<String, String> reconstructed = new HashMap<>();
+            Map<String, DocumentChunks.EvidenceChunk> reconstructed = new HashMap<>();
             var requestedChunks = new HashSet<UUID>();
             for (var candidate : entry.getValue()) {
                 requestedChunks.add(UUID.fromString(candidate.getChunkId()));
             }
             for (var chunk : chunks.evidence(document, text, requestedChunks)) {
-                reconstructed.put(chunk.id().toString(), chunk.text());
+                reconstructed.put(chunk.id().toString(), chunk);
             }
             for (var candidate : entry.getValue()) {
-                String excerpt = reconstructed.get(candidate.getChunkId());
+                var excerpt = reconstructed.get(candidate.getChunkId());
                 if (excerpt != null) {
                     excerpts.put(candidate, excerpt);
                     authorizedSources.put(document.getId(), document);
@@ -113,15 +113,26 @@ public class DocumentEvidenceService {
         for (var document : load(subject, rechecked, deadline)) {
             current.put(document.getId().toString(), document.getVersion());
         }
-        var response = ResolveCandidatesResponse.newBuilder();
+        // Reserve complete passages in rank order before spending any space on preceding sentences.
+        var retained = new LinkedHashMap<DocumentCandidate, DocumentChunks.EvidenceChunk>();
         int remainingCharacters = DocumentEvidenceContract.MAX_TEXT_CHARACTERS;
         for (var candidate : ordered) {
-            String text = excerpts.get(candidate);
-            if (text != null && current.getOrDefault(candidate.getDocumentId(), -1L) == candidate.getIndexedVersion()
-                    && text.length() <= remainingCharacters) {
-                response.addExcerpts(VerifiedDocumentExcerpt.newBuilder().setSource(candidate).setText(text));
-                remainingCharacters -= text.length();
+            var excerpt = excerpts.get(candidate);
+            if (excerpt != null && current.getOrDefault(candidate.getDocumentId(), -1L) == candidate.getIndexedVersion()
+                    && excerpt.text().length() <= remainingCharacters) {
+                retained.put(candidate, excerpt);
+                remainingCharacters -= excerpt.text().length();
             }
+        }
+        var response = ResolveCandidatesResponse.newBuilder();
+        for (var entry : retained.entrySet()) {
+            var excerpt = entry.getValue();
+            String text = excerpt.text();
+            if (excerpt.preceding().length() <= remainingCharacters) {
+                text = excerpt.preceding() + text;
+                remainingCharacters -= excerpt.preceding().length();
+            }
+            response.addExcerpts(VerifiedDocumentExcerpt.newBuilder().setSource(entry.getKey()).setText(text));
         }
         checkTime(deadline);
         return response.build();

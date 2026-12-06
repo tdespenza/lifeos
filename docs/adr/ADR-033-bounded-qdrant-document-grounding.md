@@ -33,9 +33,11 @@ workload token, and the original end-user bearer in transport metadata. Request 
 correlation only. Vault revalidates the bearer through Identity, loads candidates in an owner/tenant
 scope, and applies Identity's `document:read` policy. It verifies the length and digest of the
 private object before using the same text extraction and chunking logic used by the projection.
-Vault can extend a requested chunk to sentence boundaries and carry one preceding sentence within
-the 4,096 UTF-16-code-unit limit. If the reconstructed sentences exceed the limit, Vault keeps
-complete sentences inside the chunk. The extractor reports a cutoff separately from source
+Vault can extend a requested chunk to sentence boundaries within the 4,096 UTF-16-code-unit limit.
+If the reconstructed sentences exceed the limit, Vault keeps complete sentences inside the chunk.
+It reserves space for those passages in candidate rank order before using the remaining envelope
+budget for one preceding sentence per passage. This gives later verified matches a chance to fit
+while preserving an antecedent when room is available. The extractor reports a cutoff separately from source
 completion. Vault discards the last sentence of a truncated projection because its full scope
 cannot be verified. Unknown chunks, stale versions, missing rows, and denied documents produce no
 excerpt.
@@ -50,9 +52,13 @@ eligibility change at the authority before reporting success, even if physical c
 The assistant labels each excerpt with its source document ID. A bounded English matcher checks
 for an explicit value attached to the question's normalized topics. It recognizes direct dates,
 locations, amounts with units, and labeled fields. A date in the next sentence can qualify when
-that sentence refers to the topic statement. Quotes keep complete supporting passages, including
-comparisons or alternatives. A detached reference note after a date can be omitted with an
-ellipsis. Identical passages from the same document count once. The request-wide budget includes
+that sentence refers to the topic statement. Complete supporting assertions are the unit of both
+matching and response budgeting. Quotes keep scope, comparisons and alternatives. Pointers to
+another source do not supply the requested value. For each distinct set of dates, an explicit
+correction takes precedence over a corroborating quote with the same dates. When dates differ,
+the assistant reports the uncertainty and uses the shortest complete citation for each set
+among equally preferred assertions. If they cannot fit together, the response uses the budget
+error. Identical passages from the same document count once. The request-wide budget includes
 every source label and the limitation notice. The matcher and deterministic hash embedding can
 miss relevant evidence.
 The assistant leaves `evidenceSufficient=false`. Missing evidence returns an insufficient-evidence

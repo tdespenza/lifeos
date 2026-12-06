@@ -29,11 +29,11 @@ public class DocumentChunks {
     }
 
     /** Verify complete sentences from the stored text while retaining the indexed coordinates. */
-    public List<Chunk> evidence(VaultDocument document, SearchableDocumentText projection, Set<UUID> requested) {
+    public List<EvidenceChunk> evidence(VaultDocument document, SearchableDocumentText projection, Set<UUID> requested) {
         String text = projection.text();
         var sentences = BreakIterator.getSentenceInstance(Locale.ROOT);
         sentences.setText(text);
-        var result = new ArrayList<Chunk>();
+        var result = new ArrayList<EvidenceChunk>();
         // Indexed ranges are ordered, so both edges share one forward sentence scan.
         int boundary = sentences.first();
         int previous = boundary;
@@ -63,14 +63,15 @@ public class DocumentChunks {
             if (end - start > DocumentEvidenceContract.MAX_CHUNK_CHARACTERS) {
                 start = innerStart;
                 end = Math.min(end, boundary == range.end() ? boundary : previous);
-            } else if (end > start && end - contextStart <= DocumentEvidenceContract.MAX_CHUNK_CHARACTERS) {
-                // The preceding sentence supplies context for a continuation in the current chunk.
-                start = contextStart;
+                contextStart = start;
             }
             if (start < end) {
                 String excerpt = text.substring(start, end).strip();
                 if (!excerpt.isEmpty()) {
-                    result.add(new Chunk(range.id(), excerpt));
+                    // Leading context is optional. Complete sentences intersecting the chunk take priority.
+                    String context = end - contextStart <= DocumentEvidenceContract.MAX_CHUNK_CHARACTERS
+                            ? text.substring(contextStart, start).stripLeading() : "";
+                    result.add(new EvidenceChunk(range.id(), excerpt, context));
                 }
             }
         }
@@ -94,6 +95,13 @@ public class DocumentChunks {
     }
 
     private record ChunkRange(UUID id, int start, int end) {}
+
+    public record EvidenceChunk(UUID id, String text, String preceding) {
+        @Override
+        public String toString() {
+            return "EvidenceChunk[redacted]";
+        }
+    }
 
     public record Chunk(UUID id, String text) {
         @Override

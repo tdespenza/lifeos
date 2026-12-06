@@ -17,7 +17,12 @@ import org.springframework.data.repository.query.Param;
 /** Owner/tenant scoped posting access. Every query retains the local self-only boundary. */
 public interface FinancialTransactionRepository extends JpaRepository<FinancialTransaction, UUID> {
 
-    long countByOwnerAccountIdAndTenantId(UUID ownerAccountId, String tenantId);
+    @Query("""
+            select item.id from FinancialTransaction item
+            where item.ownerAccountId = :ownerAccountId and item.tenantId = :tenantId
+            """)
+    List<UUID> findDashboardIds(
+            @Param("ownerAccountId") UUID ownerAccountId, @Param("tenantId") String tenantId, Pageable page);
 
     Optional<FinancialTransaction> findByIdAndOwnerAccountIdAndTenantId(UUID id, UUID ownerAccountId, String tenantId);
 

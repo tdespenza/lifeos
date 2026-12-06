@@ -104,10 +104,10 @@ networking on Linux):
 
 ## Operate the GraphQL dashboard
 
-Both dashboard transports share an aggregate deadline and one independently admitted circuit and
-bulkhead per source. Requests acquire permits without waiting. These are separate from ordinary
-gateway proxy routes. Source calls use the smaller of their own budget and the remaining aggregate
-budget. The gateway issues one application-level attempt per read.
+Both dashboard transports use an aggregate deadline and independently admitted, no-wait circuits
+and bulkheads for each dependency. These are separate from ordinary gateway proxy routes. Source
+calls use the smaller of their own budget and the remaining aggregate budget. The gateway issues
+one application-level attempt per read.
 
 | Environment setting | Default | Effect |
 | --- | --- | --- |
@@ -122,11 +122,11 @@ Both timeout settings allow 1ms–10s. The former `LIFEOS_GATEWAY_DASHBOARD_GRPC
 still supplies the source budget when the new setting is absent. The default REST transport forwards
 the authenticated bearer only to the configured owner-scoped Task, Calendar, and Finance endpoints.
 It limits connects to 500ms, reads to the remaining source budget, and each upstream response to
-512 KiB. Finance Budget and Transaction reads share one permit and one deadline. If the
-transaction read fails, the gateway keeps the budget count and records the Finance dependency
-failure. Deploy the Task and Calendar services with their dashboard projections before rolling
-out the gateway REST adapter. Ingress and response serialization each admit up to 64
-concurrent bounded buffers per gateway.
+512 KiB. Finance budget and transaction reads share one deadline and have separate permits and
+circuits. A transaction failure or open transaction circuit leaves budget admission and the
+successful budget count available. Deploy Task, Calendar, and Finance with their compact
+dashboard projections before rolling out the gateway REST adapter. Ingress and response
+serialization each admit up to 64 concurrent bounded buffers per gateway.
 
 Before enabling gRPC, provision the three service hosts, trust roots, client certificates, and
 workload tokens. Enable dashboard gRPC and TLS on all three client channels before startup.
@@ -150,12 +150,16 @@ Configure each variable below for `<SOURCE>` values `TASK`, `CALENDAR`, and `FIN
 | `LIFEOS_GATEWAY_<SOURCE>_GRPC_WORKLOAD_TOKEN` | Separate workload credential supplied through secret management |
 
 Each generated v1 request includes the validated account UUID as both the account key and the
-personal tenant key, plus the lookback period and correlation metadata. Its authentication uses
-mTLS and the separate workload credential. A failing gRPC source remains unavailable in that response, and the
-gateway continues to report the other sources' results.
+personal tenant key, plus the bounded period and correlation metadata. Each source requires
+mTLS and its workload credential. The gateway also passes the validated session facts and opaque
+Identity proof in gRPC metadata. Each producer uses them to obtain the caller's ordinary list
+authorization from Identity before reading its scoped projection. A failing gRPC source leaves
+the other sources' results available. Deploy the three updated producers and gateway together
+when enabling gRPC so both ends support the caller proof and coverage flags.
 
 Use the `gateway.dashboard.source` observation (Prometheus `gateway_dashboard_source_seconds`)
-to inspect source latency and counts by the fixed `source` and `outcome` tags. Inspect
+to inspect source latency and counts by the fixed `source` and `outcome` tags. Finance is tagged
+`finance` for gRPC and `finance_budgets` and `finance_transactions` for REST. Inspect
 `timeout`, `bulkhead_rejected`, and `circuit_open` outcomes alongside `failed` and `available`.
 The same observation creates a source span and the gateway propagates W3C trace context and
 correlation metadata on both transports. Use the ingress correlation ID to investigate a partial

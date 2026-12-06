@@ -15,16 +15,12 @@ import org.springframework.data.repository.query.Param;
 /** Scope-aware reads and bounded row locks for Task lifecycle commands. */
 public interface TaskRepository extends JpaRepository<Task, UUID> {
 
-    long countByOwnerAccountIdAndTenantId(UUID ownerAccountId, String tenantId);
-
-    long countByOwnerAccountIdAndTenantIdAndStatus(UUID ownerAccountId, String tenantId, TaskStatus status);
-
     List<Task> findAllByOwnerAccountIdAndTenantIdOrderByCreatedAtAscIdAsc(UUID ownerAccountId, String tenantId);
 
     @Query("""
             select task.status from Task task
             where task.ownerAccountId = :ownerAccountId and task.tenantId = :tenantId
-            order by task.createdAt, task.id
+            order by task.createdAt desc, task.id desc
             """)
     List<TaskStatus> findDashboardStatuses(
             @Param("ownerAccountId") UUID ownerAccountId, @Param("tenantId") String tenantId, Pageable page);

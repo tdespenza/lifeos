@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.lifeos.gateway.graphql.DashboardAggregationService.Observed;
 import com.lifeos.gateway.observability.CorrelationIdSupport;
+import com.lifeos.grpc.v1.DashboardCoverage;
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
 import io.opentelemetry.context.Context;
 import java.io.IOException;
@@ -27,7 +28,6 @@ import org.springframework.stereotype.Component;
 @Component
 class DashboardRestClient {
 
-    private static final int MAX_SOURCE_ROWS = 100;
     private static final int MAX_RESPONSE_BYTES = 512 * 1024;
 
     private final HttpClient client;
@@ -47,40 +47,54 @@ class DashboardRestClient {
         this.reader = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         this.tasks = taskUpstream.resolve("/api/v1/tasks/dashboard");
         this.calendar = calendarUpstream.resolve("/api/v1/calendar/events/dashboard");
-        this.budgets = financeUpstream.resolve("/api/v1/finance/budgets?page=0&pageSize=" + MAX_SOURCE_ROWS);
-        this.transactions = financeUpstream.resolve("/api/v1/finance/transactions?page=0&pageSize=" + MAX_SOURCE_ROWS);
+        this.budgets = financeUpstream.resolve("/api/v1/finance/budgets/dashboard");
+        this.transactions = financeUpstream.resolve("/api/v1/finance/transactions/dashboard");
     }
 
     Observed<DashboardSnapshot.TaskMetrics> tasks(String authorization, String correlationId, long deadline)
             throws Exception {
         var metrics = read(tasks, authorization, correlationId, deadline);
         return new Observed<>(new DashboardSnapshot.TaskMetrics(
-                countField(metrics, "total"), countField(metrics, "active"), countField(metrics, "completed")), null);
+                countField(metrics, "total"), countField(metrics, "active"), countField(metrics, "completed"),
+                atLimit(metrics)), null);
     }
 
     Observed<DashboardSnapshot.CalendarMetrics> calendar(String authorization, String correlationId, long deadline)
             throws Exception {
-        int count = countField(read(calendar, authorization, correlationId, deadline), "eventCount");
-        return new Observed<>(new DashboardSnapshot.CalendarMetrics(count, "AVAILABLE"), null);
+        var metrics = read(calendar, authorization, correlationId, deadline);
+        return new Observed<>(new DashboardSnapshot.CalendarMetrics(
+                countField(metrics, "eventCount"), "AVAILABLE", atLimit(metrics)), null);
     }
 
-    Observed<DashboardSnapshot.FinanceMetrics> finance(String authorization, String correlationId, long deadline)
-            throws Exception {
-        int budgetCount = count(read(budgets, authorization, correlationId, deadline).path("items"));
-        DashboardAggregationService.remainingNanos(deadline);
-        try {
-            int transactionCount = count(read(transactions, authorization, correlationId, deadline).path("items"));
-            DashboardAggregationService.remainingNanos(deadline);
-            return new Observed<>(new DashboardSnapshot.FinanceMetrics(budgetCount, transactionCount, "AVAILABLE"), null);
-        } catch (IOException | InterruptedException | TimeoutException exception) {
-            return new Observed<>(new DashboardSnapshot.FinanceMetrics(budgetCount, 0, "PARTIAL"), null, exception);
+    Observed<DashboardCoverage> budgets(String authorization, String correlationId, long deadline)
+            throws IOException, InterruptedException, TimeoutException {
+        return countProjection(budgets, authorization, correlationId, deadline);
+    }
+
+    Observed<DashboardCoverage> transactions(String authorization, String correlationId, long deadline)
+            throws IOException, InterruptedException, TimeoutException {
+        return countProjection(transactions, authorization, correlationId, deadline);
+    }
+
+    private Observed<DashboardCoverage> countProjection(
+            URI uri, String authorization, String correlationId, long deadline)
+            throws IOException, InterruptedException, TimeoutException {
+        var projection = read(uri, authorization, correlationId, deadline);
+        return new Observed<>(new DashboardCoverage(countField(projection, "count"), atLimit(projection)), null);
+    }
+
+    private static boolean atLimit(JsonNode body) throws IOException {
+        JsonNode value = body.path("atLimit");
+        if (!value.isBoolean()) {
+            throw new IOException("Invalid dashboard coverage");
         }
+        return value.booleanValue();
     }
 
     private static int countField(JsonNode body, String field) throws IOException {
         JsonNode count = body.path(field);
         if (!count.isIntegralNumber() || !count.canConvertToInt() || count.intValue() < 0
-                || count.intValue() > MAX_SOURCE_ROWS) {
+                || count.intValue() > DashboardCoverage.ROW_LIMIT) {
             throw new IOException("Invalid dashboard source count");
         }
         return count.intValue();
@@ -112,18 +126,5 @@ class DashboardRestClient {
         } finally {
             pending.cancel(true);
         }
-    }
-
-    private static int count(JsonNode rows) throws IOException {
-        if (!rows.isArray()) {
-            throw new IOException("Invalid dashboard source response");
-        }
-        int count = Math.min(MAX_SOURCE_ROWS, rows.size());
-        for (int index = 0; index < count; index++) {
-            if (!rows.get(index).isObject()) {
-                throw new IOException("Invalid dashboard source row");
-            }
-        }
-        return count;
     }
 }

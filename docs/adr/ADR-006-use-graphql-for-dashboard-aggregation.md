@@ -31,15 +31,20 @@ serialized result with a complete error object before writing any of the result.
 The gateway issues one unary gRPC request to each of three sources. This fixed fan-out supplies the
 per-source call budget. DataLoader batching would apply if future operations fetch repeated
 per-entity data. During mTLS and workload credential provisioning, the default REST adapter
-uses the same three dedicated source bulkheads and deadlines and groups both Finance reads under
-one permit. The REST adapter uses compact projections. Task selects up to 100 status values
-using its existing owner, tenant, creation time, and ID index. Calendar selects up to 100 IDs
-within the owner and tenant scope. Both reads allocate space proportional to the bounded sample and
-serialize only counts. The gateway makes one attempt per read, which bounds load when a source
-fails. Completed results survive an aggregate timeout, including the Finance budget count when
-the transaction read fails. Both transports preserve the public non-null metric fields and report
-availability so clients can identify zero placeholders. The packaged SDL is the schema export
-for code generation.
+uses the same Task and Calendar admission policies and applies separate circuit state and permits
+to the two Finance reads under one Finance deadline. Transaction failures can open their own
+circuit without removing healthy budget data. The gateway makes one attempt per read.
+
+Both transports run the same producer projections after the caller's list authorization.
+REST uses the bearer at the producer. gRPC uses mTLS and workload credentials and carries the
+validated session facts and opaque Identity proof for the producer's normal policy decision.
+Task selects up to 100 recent status values using the existing owner, tenant, creation time,
+and ID index. Calendar and Finance select up to 100 IDs per projection using their owner/tenant
+indexes. Producers serialize counts and cap indicators. This bounds query results and transfer
+size even when personal histories or resource details grow. Counts at the cap may cover only
+part of the stored history. Completed source results survive the aggregate deadline. With REST,
+a completed Finance budget count also survives a transaction timeout. Clients can distinguish partial coverage and unavailable
+metrics through the schema. The packaged SDL is the schema export for code generation.
 
 ## Why
 

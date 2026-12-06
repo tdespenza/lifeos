@@ -128,7 +128,9 @@ public class GatewayUpstreamResilience {
     public enum DashboardSource {
         TASKS("tasks"),
         CALENDAR("calendar"),
-        FINANCE("finance");
+        FINANCE("finance"),
+        FINANCE_BUDGETS("finance_budgets"),
+        FINANCE_TRANSACTIONS("finance_transactions");
 
         private final String tag;
 

@@ -30,16 +30,20 @@ type TaskMetrics {
   total: Int!
   active: Int!
   completed: Int!
+  atLimit: Boolean!
 }
 
 type CalendarMetrics {
   eventCount: Int!
+  atLimit: Boolean!
   status: String!
 }
 
 type FinanceMetrics {
   budgetCount: Int!
   transactionCount: Int!
+  budgetsAtLimit: Boolean!
+  transactionsAtLimit: Boolean!
   transactionStatus: String!
   status: String!
 }

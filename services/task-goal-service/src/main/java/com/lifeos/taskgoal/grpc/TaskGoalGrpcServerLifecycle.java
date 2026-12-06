@@ -1,6 +1,8 @@
 package com.lifeos.taskgoal.grpc;
 
+import com.lifeos.grpc.v1.DashboardCaller;
 import io.grpc.Server;
+import io.grpc.ServerInterceptors;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
@@ -29,7 +31,7 @@ public final class TaskGoalGrpcServerLifecycle implements SmartLifecycle {
         validateProperties();
         try {
             NettyServerBuilder builder = NettyServerBuilder.forPort(properties.getPort())
-                    .addService(metricsService)
+                    .addService(ServerInterceptors.intercept(metricsService, DashboardCaller.interceptor()))
                     .intercept(new GrpcWorkloadAuthInterceptor(properties.getWorkloadToken()));
             SslContext sslContext = GrpcSslContexts.forServer(
                             new File(properties.getCertificateChain()), new File(properties.getPrivateKey()))

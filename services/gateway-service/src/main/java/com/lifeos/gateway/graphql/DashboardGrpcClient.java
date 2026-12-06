@@ -5,18 +5,19 @@ import com.lifeos.gateway.auth.GatewayAuthenticatedSubject;
 import com.lifeos.gateway.graphql.DashboardAggregationService.Observed;
 import com.lifeos.grpc.common.v1.RequestMetadata;
 import com.lifeos.grpc.v1.CalendarMetricsServiceGrpc;
+import com.lifeos.grpc.v1.DashboardCaller;
 import com.lifeos.grpc.v1.FinanceMetricsServiceGrpc;
 import com.lifeos.grpc.v1.ScopedDashboardRequest;
 import com.lifeos.grpc.v1.TaskMetricsServiceGrpc;
 import io.grpc.ClientInterceptor;
 import io.grpc.ManagedChannel;
 import io.grpc.Metadata;
-import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
-import io.opentelemetry.context.Context;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyChannelBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.SslContext;
 import io.grpc.stub.MetadataUtils;
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
+import io.opentelemetry.context.Context;
 import java.io.File;
 import java.io.IOException;
 import java.time.Instant;
@@ -73,7 +74,7 @@ public class DashboardGrpcClient implements AutoCloseable {
         return new Channels(channel(task, taskTls), channel(calendar, calendarTls), channel(finance, financeTls));
     }
 
-    static ScopedDashboardRequest request(GatewayAuthenticatedSubject subject, int periodDays, String correlationId) {
+    static DashboardRequest request(GatewayAuthenticatedSubject subject, int periodDays, String correlationId) {
         String accountId = subject.accountId().toString();
         var request = ScopedDashboardRequest.newBuilder()
                 .setAccountId(accountId)
@@ -82,38 +83,44 @@ public class DashboardGrpcClient implements AutoCloseable {
         if (correlationId != null) {
             request.setMetadata(RequestMetadata.newBuilder().setCorrelationId(correlationId));
         }
-        return request.build();
+        return new DashboardRequest(request.build(),
+                new DashboardCaller(subject.sessionId(), subject.authenticationMethod(), subject.accessTokenProof()));
     }
 
-    Observed<DashboardSnapshot.TaskMetrics> tasks(ScopedDashboardRequest request, long deadline)
+    record DashboardRequest(ScopedDashboardRequest scope, DashboardCaller caller) {}
+
+    Observed<DashboardSnapshot.TaskMetrics> tasks(DashboardRequest request, long deadline)
             throws TimeoutException {
         var metrics = TaskMetricsServiceGrpc.newBlockingStub(taskChannel)
-                .withInterceptors(workloadInterceptor(properties.getTask().getWorkloadToken()))
+                .withInterceptors(workloadInterceptor(properties.getTask().getWorkloadToken(), request.caller()))
                 .withDeadlineAfter(DashboardAggregationService.remainingNanos(deadline), TimeUnit.NANOSECONDS)
-                .getMetrics(request);
+                .getMetrics(request.scope());
         return new Observed<>(
-                new DashboardSnapshot.TaskMetrics(metrics.getTotal(), metrics.getActive(), metrics.getCompleted()),
+                new DashboardSnapshot.TaskMetrics(
+                        metrics.getTotal(), metrics.getActive(), metrics.getCompleted(), metrics.getAtLimit()),
                 observedAt(metrics.hasObservedAt() ? metrics.getObservedAt() : null));
     }
 
-    Observed<DashboardSnapshot.CalendarMetrics> calendar(ScopedDashboardRequest request, long deadline)
+    Observed<DashboardSnapshot.CalendarMetrics> calendar(DashboardRequest request, long deadline)
             throws TimeoutException {
         var metrics = CalendarMetricsServiceGrpc.newBlockingStub(calendarChannel)
-                .withInterceptors(workloadInterceptor(properties.getCalendar().getWorkloadToken()))
+                .withInterceptors(workloadInterceptor(properties.getCalendar().getWorkloadToken(), request.caller()))
                 .withDeadlineAfter(DashboardAggregationService.remainingNanos(deadline), TimeUnit.NANOSECONDS)
-                .getMetrics(request);
-        return new Observed<>(new DashboardSnapshot.CalendarMetrics(metrics.getEventCount(), "AVAILABLE"),
+                .getMetrics(request.scope());
+        return new Observed<>(new DashboardSnapshot.CalendarMetrics(metrics.getEventCount(), "AVAILABLE", metrics.getAtLimit()),
                 observedAt(metrics.hasObservedAt() ? metrics.getObservedAt() : null));
     }
 
-    Observed<DashboardSnapshot.FinanceMetrics> finance(ScopedDashboardRequest request, long deadline)
+    Observed<DashboardSnapshot.FinanceMetrics> finance(DashboardRequest request, long deadline)
             throws TimeoutException {
         var metrics = FinanceMetricsServiceGrpc.newBlockingStub(financeChannel)
-                .withInterceptors(workloadInterceptor(properties.getFinance().getWorkloadToken()))
+                .withInterceptors(workloadInterceptor(properties.getFinance().getWorkloadToken(), request.caller()))
                 .withDeadlineAfter(DashboardAggregationService.remainingNanos(deadline), TimeUnit.NANOSECONDS)
-                .getMetrics(request);
+                .getMetrics(request.scope());
         return new Observed<>(
-                new DashboardSnapshot.FinanceMetrics(metrics.getBudgetCount(), metrics.getTransactionCount(), "AVAILABLE"),
+                new DashboardSnapshot.FinanceMetrics(metrics.getBudgetCount(), metrics.getTransactionCount(),
+                        "PARTIAL".equals(metrics.getStatus()) ? "PARTIAL" : "AVAILABLE",
+                        metrics.getBudgetsAtLimit(), metrics.getTransactionsAtLimit()),
                 observedAt(metrics.hasObservedAt() ? metrics.getObservedAt() : null));
     }
 
@@ -141,9 +148,10 @@ public class DashboardGrpcClient implements AutoCloseable {
         }
     }
 
-    private static ClientInterceptor workloadInterceptor(String workloadToken) {
+    private static ClientInterceptor workloadInterceptor(String workloadToken, DashboardCaller caller) {
         Metadata headers = new Metadata();
         headers.put(WORKLOAD_TOKEN, workloadToken);
+        caller.writeTo(headers);
         W3CTraceContextPropagator.getInstance().inject(Context.current(), headers,
                 (carrier, key, value) -> carrier.put(Metadata.Key.of(key, Metadata.ASCII_STRING_MARSHALLER), value));
         return MetadataUtils.newAttachHeadersInterceptor(headers);

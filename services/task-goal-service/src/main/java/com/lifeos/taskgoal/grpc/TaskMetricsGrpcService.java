@@ -1,65 +1,51 @@
 package com.lifeos.taskgoal.grpc;
 
 import com.google.protobuf.Timestamp;
+import com.lifeos.grpc.v1.DashboardCaller;
+import com.lifeos.grpc.v1.DashboardRequestValidator;
 import com.lifeos.grpc.v1.ScopedDashboardRequest;
 import com.lifeos.grpc.v1.TaskMetrics;
 import com.lifeos.grpc.v1.TaskMetricsServiceGrpc;
-import com.lifeos.taskgoal.task.TaskRepository;
-import com.lifeos.taskgoal.task.TaskStatus;
+import com.lifeos.taskgoal.authorization.TaskAuthorizationDenied;
+import com.lifeos.taskgoal.authorization.TaskSubject;
+import com.lifeos.taskgoal.task.TaskService;
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import java.time.Instant;
-import java.util.UUID;
 import org.springframework.stereotype.Service;
 
-/** Workload-authenticated, owner-scoped Task metrics endpoint for the GraphQL/gRPC boundary. */
+/** Exposes the same authorized dashboard projection as the REST producer. */
 @Service
 public class TaskMetricsGrpcService extends TaskMetricsServiceGrpc.TaskMetricsServiceImplBase {
 
-    private static final int MAX_PERIOD_DAYS = 90;
+    private final TaskService service;
 
-    private final TaskRepository taskRepository;
-
-    public TaskMetricsGrpcService(TaskRepository taskRepository) {
-        this.taskRepository = taskRepository;
+    public TaskMetricsGrpcService(TaskService service) {
+        this.service = service;
     }
 
     @Override
     public void getMetrics(ScopedDashboardRequest request, StreamObserver<TaskMetrics> observer) {
         try {
-            UUID accountId = parseUuid(request.getAccountId());
-            String tenantId = request.getTenantId();
-            if (tenantId.isBlank() || request.getPeriodDays() < 1 || request.getPeriodDays() > MAX_PERIOD_DAYS) {
-                throw new IllegalArgumentException("dashboard scope is invalid");
-            }
-            long total = taskRepository.countByOwnerAccountIdAndTenantId(accountId, tenantId);
-            long active = taskRepository.countByOwnerAccountIdAndTenantIdAndStatus(accountId, tenantId, TaskStatus.ACTIVE);
-            long completed = taskRepository.countByOwnerAccountIdAndTenantIdAndStatus(
-                    accountId, tenantId, TaskStatus.COMPLETED);
-            Instant now = Instant.now();
-            Timestamp observedAt = Timestamp.newBuilder().setSeconds(now.getEpochSecond()).setNanos(now.getNano()).build();
-            observer.onNext(TaskMetrics.newBuilder()
-                    .setTotal(intBound(total))
-                    .setActive(intBound(active))
-                    .setCompleted(intBound(completed))
-                    .setObservedAt(observedAt)
-                    .build());
+            var account = DashboardRequestValidator.personalAccountId(request);
+            var caller = DashboardCaller.current();
+            var subject = new TaskSubject(account, caller.sessionId(), caller.authenticationMethod(), caller.accessTokenProof());
+            var sample = service.dashboard(subject);
+            var response = TaskMetrics.newBuilder().setTotal(sample.total()).setActive(sample.active())
+                    .setCompleted(sample.completed()).setAtLimit(sample.atLimit());
+            var now = Instant.now();
+            observer.onNext(response.setObservedAt(
+                    Timestamp.newBuilder().setSeconds(now.getEpochSecond()).setNanos(now.getNano())).build());
             observer.onCompleted();
         } catch (IllegalArgumentException exception) {
-            observer.onError(Status.INVALID_ARGUMENT.withDescription("invalid dashboard scope").asRuntimeException());
+            observer.onError(Status.INVALID_ARGUMENT.asRuntimeException());
+        } catch (TaskAuthorizationDenied exception) {
+            observer.onError(Status.PERMISSION_DENIED.asRuntimeException());
+        } catch (StatusRuntimeException exception) {
+            observer.onError(exception.getStatus().getCode().toStatus().asRuntimeException());
         } catch (RuntimeException exception) {
-            observer.onError(Status.UNAVAILABLE.withDescription("task metrics unavailable").asRuntimeException());
+            observer.onError(Status.UNAVAILABLE.asRuntimeException());
         }
-    }
-
-    private static UUID parseUuid(String value) {
-        if (value == null || value.isBlank()) {
-            throw new IllegalArgumentException("account id is required");
-        }
-        return UUID.fromString(value);
-    }
-
-    private static int intBound(long value) {
-        return (int) Math.min(Integer.MAX_VALUE, Math.max(0, value));
     }
 }

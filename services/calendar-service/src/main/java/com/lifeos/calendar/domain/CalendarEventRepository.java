@@ -1,20 +1,18 @@
 package com.lifeos.calendar.domain;
 
+import jakarta.persistence.LockModeType;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Lock;
-import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
-import jakarta.persistence.LockModeType;
 
 /** Calendar event persistence operations with short write locks for versioned lifecycle changes. */
 public interface CalendarEventRepository extends JpaRepository<CalendarEvent, UUID> {
-
-    long countByTenantIdAndOwnerAccountId(String tenantId, UUID ownerAccountId);
 
     List<CalendarEvent> findByTenantIdAndOwnerAccountIdOrderByStartAtAscIdAsc(
             String tenantId, UUID ownerAccountId, Pageable pageable);

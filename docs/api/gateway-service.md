@@ -390,10 +390,14 @@ response.
 Check each source's status before displaying its metrics. Zero values for unavailable metrics are
 compatibility placeholders. Finance may report `PARTIAL` when the budget read succeeded and the
 transaction read failed. In that case the budget count is usable and `finance.transactionStatus`
-is `UNAVAILABLE`. The REST adapter uses compact Task and Calendar dashboard projections and
-page 0 with `pageSize=100` from each Finance endpoint. Each producer projection samples up to
-100 scoped rows and uses the downstream endpoint's time coverage. The gateway sends the bounded period to the gRPC
-sources, whose current v1 implementations return account- and tenant-scoped counts over stored rows.
+is `UNAVAILABLE`.
+
+Both transports use the same authorized personal-tenant projections. Task metrics count statuses
+from the latest 100 tasks in creation/ID order. Calendar events, Finance budgets, and Finance
+transactions each count up to 100 scoped rows. These counts cover stored rows and are independent
+of `periodDays`. The `tasks.atLimit`, `calendar.atLimit`, `finance.budgetsAtLimit`, and
+`finance.transactionsAtLimit` flags mean the corresponding projection reached 100 and may have
+more rows. Treat a capped metric as a sample. Check availability before interpreting these flags.
 
 Each operation may resolve the dashboard under one response key. Compatible selections under the
 same key merge and independently named aliases exceed the limit. The maximum field depth is 8

@@ -17,10 +17,12 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.protobuf.Timestamp;
+import com.lifeos.gateway.auth.GatewayAuthenticatedSubject;
 import com.lifeos.gateway.auth.GatewayAuthenticationClient;
 import com.lifeos.gateway.ratelimit.GatewayRateLimiter;
 import com.lifeos.grpc.v1.CalendarMetrics;
 import com.lifeos.grpc.v1.CalendarMetricsServiceGrpc;
+import com.lifeos.grpc.v1.DashboardCaller;
 import com.lifeos.grpc.v1.FinanceMetrics;
 import com.lifeos.grpc.v1.FinanceMetricsServiceGrpc;
 import com.lifeos.grpc.v1.ScopedDashboardRequest;
@@ -35,6 +37,7 @@ import io.grpc.Server;
 import io.grpc.ServerCall;
 import io.grpc.ServerCallHandler;
 import io.grpc.ServerInterceptor;
+import io.grpc.Status;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.ServerCallStreamObserver;
@@ -75,15 +78,17 @@ class DashboardGrpcGraphQlIntegrationTest {
             "calendar", "synthetic-calendar-workload",
             "finance", "synthetic-finance-workload");
     private static final String ACCOUNT = SUBJECT.accountId().toString();
+    private static final GatewayAuthenticatedSubject OTHER_SUBJECT = subject(OTHER_ACCOUNT);
     private static final Map<Scope, Counts> DATA = Map.of(
             new Scope(ACCOUNT, ACCOUNT), new Counts(5, 2, 1, 4, 3, 7),
-            new Scope(OTHER_ACCOUNT, OTHER_ACCOUNT), new Counts(8, 5, 2, 9, 6, 12));
+            new Scope(OTHER_ACCOUNT, OTHER_ACCOUNT), new Counts(100, 5, 92, 100, 100, 100));
     private static final Timestamp OBSERVED = Timestamp.newBuilder().setSeconds(1_700_000_000L).build();
     private static final Context.Key<Metadata> HEADERS = Context.key("test-source-headers");
     private static final ConcurrentLinkedQueue<SourceRequest> CALLS = new ConcurrentLinkedQueue<>();
 
     private static final List<Server> SERVERS = new ArrayList<>();
     private static volatile CountDownLatch financeCancelled;
+    private static volatile boolean financeUnavailable;
 
     @Autowired
     private MockMvc mvc;
@@ -107,7 +112,7 @@ class DashboardGrpcGraphQlIntegrationTest {
                 capture("tasks", request);
                 var counts = counts(request);
                 response.onNext(TaskMetrics.newBuilder().setTotal(counts.tasks()).setActive(counts.active())
-                        .setCompleted(counts.completed()).setObservedAt(OBSERVED).build());
+                        .setCompleted(counts.completed()).setAtLimit(counts.tasks() == 100).setObservedAt(OBSERVED).build());
                 response.onCompleted();
             }
         });
@@ -115,7 +120,8 @@ class DashboardGrpcGraphQlIntegrationTest {
             @Override
             public void getMetrics(ScopedDashboardRequest request, StreamObserver<CalendarMetrics> response) {
                 capture("calendar", request);
-                response.onNext(CalendarMetrics.newBuilder().setEventCount(counts(request).events())
+                int events = counts(request).events();
+                response.onNext(CalendarMetrics.newBuilder().setEventCount(events).setAtLimit(events == 100)
                         .setObservedAt(OBSERVED.toBuilder().setNanos(-1)).build());
                 response.onCompleted();
             }
@@ -124,6 +130,10 @@ class DashboardGrpcGraphQlIntegrationTest {
             @Override
             public void getMetrics(ScopedDashboardRequest request, StreamObserver<FinanceMetrics> response) {
                 capture("finance", request);
+                if (financeUnavailable) {
+                    response.onError(Status.UNAVAILABLE.asRuntimeException());
+                    return;
+                }
                 var cancelled = financeCancelled;
                 if (cancelled != null) {
                     ((ServerCallStreamObserver<FinanceMetrics>) response).setOnCancelHandler(cancelled::countDown);
@@ -131,7 +141,8 @@ class DashboardGrpcGraphQlIntegrationTest {
                 }
                 var counts = counts(request);
                 response.onNext(FinanceMetrics.newBuilder().setBudgetCount(counts.budgets())
-                        .setTransactionCount(counts.transactions()).build());
+                        .setTransactionCount(counts.transactions()).setBudgetsAtLimit(counts.budgets() == 100)
+                        .setTransactionsAtLimit(counts.transactions() == 100).build());
                 response.onCompleted();
             }
         });
@@ -145,7 +156,7 @@ class DashboardGrpcGraphQlIntegrationTest {
     @BeforeEach
     void authenticate() {
         when(authenticationClient.authenticate(TOKEN)).thenReturn(SUBJECT);
-        when(authenticationClient.authenticate(OTHER_TOKEN)).thenReturn(subject(OTHER_ACCOUNT));
+        when(authenticationClient.authenticate(OTHER_TOKEN)).thenReturn(OTHER_SUBJECT);
         CALLS.clear();
     }
 
@@ -181,6 +192,10 @@ class DashboardGrpcGraphQlIntegrationTest {
             assertThat(call.request().getMetadata().getCorrelationId()).isEqualTo(CORRELATION);
             assertThat(call.workload()).isEqualTo(WORKLOADS.get(call.source()));
             assertThat(call.authorization()).isNull();
+            var expectedSubject = call.request().getAccountId().equals(OTHER_ACCOUNT) ? OTHER_SUBJECT : SUBJECT;
+            assertThat(call.caller().sessionId()).isEqualTo(expectedSubject.sessionId());
+            assertThat(call.caller().authenticationMethod()).isEqualTo(expectedSubject.authenticationMethod());
+            assertThat(call.caller().accessTokenProof()).isEqualTo(expectedSubject.accessTokenProof());
             assertThat(call.traceparent()).matches("^00-[0-9a-f]{32}-[0-9a-f]{16}-0[0-3]$");
             assertThat(call.deadlineRemaining()).isNotNull().isPositive().isLessThanOrEqualTo(Duration.ofMillis(800));
         });
@@ -205,6 +220,21 @@ class DashboardGrpcGraphQlIntegrationTest {
         }
     }
 
+    @Test
+    void unavailableFinanceRpcIsAttemptedOnceAndOtherSourcesSurvive() throws Exception {
+        financeUnavailable = true;
+        try {
+            var partial = dashboard(TOKEN);
+            assertThat(partial.path("status").asText()).isEqualTo("PARTIAL");
+            assertThat(partial.at("/tasks/total").asInt()).isEqualTo(5);
+            assertThat(partial.at("/calendar/eventCount").asInt()).isEqualTo(4);
+            assertAvailability(partial, "finance");
+            assertThat(CALLS).extracting(SourceRequest::source).containsExactlyInAnyOrder("tasks", "calendar", "finance");
+        } finally {
+            financeUnavailable = false;
+        }
+    }
+
     private JsonNode dashboard(String token) throws Exception {
         var initial = mvc.perform(post("/graphql").contentType(MediaType.APPLICATION_JSON)
                 .header(HttpHeaders.AUTHORIZATION, token).header("X-Correlation-ID", CORRELATION).content(V1)).andReturn();
@@ -212,7 +242,7 @@ class DashboardGrpcGraphQlIntegrationTest {
         assertThat(reply.getResponse().getStatus()).isEqualTo(200);
         var body = reply.getResponse().getContentAsString();
         assertThat(body).doesNotContain(WORKLOADS.values().toArray(String[]::new))
-                .doesNotContain(TOKEN, OTHER_TOKEN, ACCOUNT, OTHER_ACCOUNT);
+                .doesNotContain(TOKEN, OTHER_TOKEN, ACCOUNT, OTHER_ACCOUNT, "a".repeat(64), "b".repeat(64));
         return json.readTree(body).path("data").path("dashboard");
     }
 
@@ -223,6 +253,12 @@ class DashboardGrpcGraphQlIntegrationTest {
         assertThat(dashboard.at("/calendar/eventCount").asInt()).isEqualTo(counts.events());
         assertThat(dashboard.at("/finance/budgetCount").asInt()).isEqualTo(counts.budgets());
         assertThat(dashboard.at("/finance/transactionCount").asInt()).isEqualTo(counts.transactions());
+        assertThat(dashboard.at("/tasks/atLimit").booleanValue()).isEqualTo(counts.tasks() == 100);
+        assertThat(dashboard.at("/calendar/atLimit").booleanValue()).isEqualTo(counts.events() == 100);
+        assertThat(dashboard.at("/finance/budgetsAtLimit").booleanValue()).isEqualTo(counts.budgets() == 100);
+        assertThat(dashboard.at("/finance/transactionsAtLimit").booleanValue()).isEqualTo(counts.transactions() == 100);
+        assertThat(dashboard.at("/finance/status").asText()).isEqualTo("AVAILABLE");
+        assertThat(dashboard.at("/finance/transactionStatus").asText()).isEqualTo("AVAILABLE");
     }
 
     private static Counts counts(ScopedDashboardRequest request) {
@@ -238,7 +274,7 @@ class DashboardGrpcGraphQlIntegrationTest {
     private static ManagedChannel startSource(BindableService service) throws IOException {
         String name = InProcessServerBuilder.generateName();
         SERVERS.add(InProcessServerBuilder.forName(name).directExecutor().intercept(new CaptureMetadata())
-                .addService(service).build().start());
+                .addService(io.grpc.ServerInterceptors.intercept(service, DashboardCaller.interceptor())).build().start());
         return InProcessChannelBuilder.forName(name).directExecutor().disableRetry().build();
     }
 
@@ -246,7 +282,7 @@ class DashboardGrpcGraphQlIntegrationTest {
         Metadata headers = HEADERS.get();
         var deadline = Context.current().getDeadline();
         CALLS.add(new SourceRequest(source, request, headers.get(metadataKey("x-lifeos-workload-token")),
-                headers.get(metadataKey("authorization")), headers.get(metadataKey("traceparent")),
+                headers.get(metadataKey("authorization")), headers.get(metadataKey("traceparent")), DashboardCaller.current(),
                 deadline == null ? null : Duration.ofNanos(deadline.timeRemaining(TimeUnit.NANOSECONDS))));
     }
 
@@ -264,5 +300,5 @@ class DashboardGrpcGraphQlIntegrationTest {
     }
 
     private record SourceRequest(String source, ScopedDashboardRequest request, String workload,
-                                 String authorization, String traceparent, Duration deadlineRemaining) {}
+                                 String authorization, String traceparent, DashboardCaller caller, Duration deadlineRemaining) {}
 }

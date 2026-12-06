@@ -1,6 +1,8 @@
 package com.lifeos.calendar.grpc;
 
+import com.lifeos.grpc.v1.DashboardCaller;
 import io.grpc.Server;
+import io.grpc.ServerInterceptors;
 import io.grpc.netty.shaded.io.grpc.netty.GrpcSslContexts;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.netty.shaded.io.netty.handler.ssl.ClientAuth;
@@ -30,7 +32,7 @@ public final class CalendarGrpcServerLifecycle implements SmartLifecycle {
                     .trustManager(new File(properties.getTrustCertificateCollection()))
                     .clientAuth(ClientAuth.REQUIRE).build();
             server = NettyServerBuilder.forPort(properties.getPort())
-                    .addService(metricsService)
+                    .addService(ServerInterceptors.intercept(metricsService, DashboardCaller.interceptor()))
                     .intercept(new GrpcWorkloadAuthInterceptor(properties.getWorkloadToken()))
                     .sslContext(sslContext).build().start();
         } catch (IOException exception) {

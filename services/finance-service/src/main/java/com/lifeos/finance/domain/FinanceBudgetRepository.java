@@ -17,7 +17,12 @@ import org.springframework.data.repository.query.Param;
 /** Owner-scoped budget access plus a portable overlap precheck before PostgreSQL's final invariant. */
 public interface FinanceBudgetRepository extends JpaRepository<FinanceBudget, UUID> {
 
-    long countByOwnerAccountIdAndTenantId(UUID ownerAccountId, String tenantId);
+    @Query("""
+            select item.id from FinanceBudget item
+            where item.ownerAccountId = :ownerAccountId and item.tenantId = :tenantId
+            """)
+    List<UUID> findDashboardIds(
+            @Param("ownerAccountId") UUID ownerAccountId, @Param("tenantId") String tenantId, Pageable page);
 
     Page<FinanceBudget> findByOwnerAccountIdAndTenantIdOrderByPeriodStartDescIdDesc(
             UUID ownerAccountId, String tenantId, Pageable pageable);

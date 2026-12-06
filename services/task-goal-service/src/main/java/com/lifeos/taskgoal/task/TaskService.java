@@ -1,5 +1,6 @@
 package com.lifeos.taskgoal.task;
 
+import com.lifeos.grpc.v1.DashboardCoverage;
 import com.lifeos.taskgoal.authorization.TaskAccessService;
 import com.lifeos.taskgoal.authorization.TaskAuthorizationActions;
 import com.lifeos.taskgoal.authorization.TaskAuthorizationDenied;
@@ -17,7 +18,7 @@ import org.springframework.stereotype.Service;
 @Service
 public class TaskService {
 
-    private static final PageRequest DASHBOARD_PAGE = PageRequest.of(0, 100);
+    private static final PageRequest DASHBOARD_PAGE = PageRequest.of(0, DashboardCoverage.ROW_LIMIT);
 
     private final TaskRepository repository;
     private final TaskAccessService accessService;
@@ -75,7 +76,7 @@ public class TaskService {
                 completed++;
             }
         }
-        return new DashboardMetrics(statuses.size(), active, completed);
+        return new DashboardMetrics(statuses.size(), active, completed, DashboardCoverage.sampled(statuses.size()).atLimit());
     }
 
     private void authorizeList(TaskSubject subject) {
@@ -83,7 +84,7 @@ public class TaskService {
                 subject, TaskAuthorizationActions.LIST, TaskAuthorizationResource.forCollection(subject.tenantId()));
     }
 
-    public record DashboardMetrics(int total, int active, int completed) {}
+    public record DashboardMetrics(int total, int active, int completed, boolean atLimit) {}
 
     public Task get(TaskSubject subject, UUID taskId) {
         return loadAuthorizedTask(subject, taskId, TaskAuthorizationActions.READ);

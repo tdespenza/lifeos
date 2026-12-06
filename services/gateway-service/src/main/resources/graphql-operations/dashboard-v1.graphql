@@ -3,9 +3,9 @@ query DashboardV1($periodDays: Int = 30) {
     generatedAt
     periodDays
     status
-    tasks { total active completed }
-    calendar { eventCount status }
-    finance { budgetCount transactionCount transactionStatus status }
+    tasks { total active completed atLimit }
+    calendar { eventCount status atLimit }
+    finance { budgetCount transactionCount transactionStatus status budgetsAtLimit transactionsAtLimit }
     sources { source status latencyMillis observedAt }
   }
 }

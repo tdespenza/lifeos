@@ -2324,8 +2324,8 @@ Users see a unified dashboard of metrics, trends, and AI-generated recommendatio
   coverage, client visualization, and provider-backed narratives
   remain.
 - **Implementation notes:** Depends on Epic 5, Epic 6, Epic 7 (data sources) and Epic 10 (FR79).
-  The current query is a safe REST-backed compatibility adapter; the versioned gRPC metric
-  contracts are present for the next transport step.
+  The query supports a bounded REST compatibility adapter and opt-in, workload-authenticated gRPC
+  with the same producer coverage and caller policy checks.
 
 ### Story 13.1: GraphQL dashboard aggregation and core metrics
 
@@ -2350,9 +2350,10 @@ So that clients do not coordinate multiple backend calls themselves.
 `DashboardV1` uses the authenticated `POST /graphql` entry point with one
 bounded Task, Calendar, and Finance aggregate. The gateway accepts raw queries during the
 transition and applies the same depth, complexity, byte, and deadline limits to both request forms.
-The default REST adapter and the opt-in mTLS gRPC path share per-source resilience and report
-availability independently of metric placeholders. See the [gateway API](api/gateway-service.md#graphql-dashboard)
-and [dashboard operations](operations/observability.md#operate-the-graphql-dashboard).
+The default REST adapter and the opt-in mTLS gRPC path use the same authorized, bounded producer
+projections and report source availability and coverage independently of metric placeholders.
+See the [gateway API](api/gateway-service.md#graphql-dashboard) and
+[dashboard operations](operations/observability.md#operate-the-graphql-dashboard).
 
 ### Story 13.2: Habit trends
 

@@ -13,6 +13,7 @@ import com.lifeos.finance.idempotency.FinanceIdempotencyKey;
 import com.lifeos.finance.idempotency.FinanceVersionPrecondition;
 import com.lifeos.finance.service.FinanceManagementService;
 import com.lifeos.finance.service.FinanceMutationResult;
+import com.lifeos.grpc.v1.DashboardCoverage;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -75,6 +76,12 @@ public class FinanceController {
                 result.getContent(), result.getNumber(), result.getSize(), result.hasNext());
     }
 
+    @GetMapping("/api/v1/finance/budgets/dashboard")
+    public DashboardCoverage dashboardBudgets(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorizationHeader) {
+        return service.dashboardBudgets(authenticate(authorizationHeader));
+    }
+
     @GetMapping("/api/v1/finance/budgets/{id}")
     public ResponseEntity<BudgetResponse> getBudget(
             @PathVariable UUID id,
@@ -117,6 +124,12 @@ public class FinanceController {
             @RequestParam(defaultValue = "0") @Min(0) @Max(1000) int page,
             @RequestParam(defaultValue = "50") @Min(1) @Max(100) int pageSize) {
         return service.listTransactions(authenticate(authorizationHeader), page, pageSize);
+    }
+
+    @GetMapping("/api/v1/finance/transactions/dashboard")
+    public DashboardCoverage dashboardTransactions(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorizationHeader) {
+        return service.dashboardTransactions(authenticate(authorizationHeader));
     }
 
     @GetMapping("/api/v1/finance/transactions/{id}")

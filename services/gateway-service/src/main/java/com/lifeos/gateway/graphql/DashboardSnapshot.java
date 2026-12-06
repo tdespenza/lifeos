@@ -45,7 +45,11 @@ public record DashboardSnapshot(
         }
     }
 
-    public record TaskMetrics(int total, int active, int completed) {
+    public record TaskMetrics(int total, int active, int completed, boolean atLimit) {
+        public TaskMetrics(int total, int active, int completed) {
+            this(total, active, completed, false);
+        }
+
         public TaskMetrics {
             if (total < 0 || active < 0 || completed < 0 || active > total || completed > total) {
                 throw new IllegalArgumentException("task metrics must be non-negative and consistent");
@@ -53,7 +57,11 @@ public record DashboardSnapshot(
         }
     }
 
-    public record CalendarMetrics(int eventCount, String status) {
+    public record CalendarMetrics(int eventCount, String status, boolean atLimit) {
+        public CalendarMetrics(int eventCount, String status) {
+            this(eventCount, status, false);
+        }
+
         public CalendarMetrics {
             if (eventCount < 0 || eventCount > 100_000) {
                 throw new IllegalArgumentException("eventCount must be bounded");
@@ -64,7 +72,12 @@ public record DashboardSnapshot(
         }
     }
 
-    public record FinanceMetrics(int budgetCount, int transactionCount, String status) {
+    public record FinanceMetrics(
+            int budgetCount, int transactionCount, String status, boolean budgetsAtLimit, boolean transactionsAtLimit) {
+        public FinanceMetrics(int budgetCount, int transactionCount, String status) {
+            this(budgetCount, transactionCount, status, false, false);
+        }
+
         public FinanceMetrics {
             if (budgetCount < 0 || budgetCount > 100_000 || transactionCount < 0 || transactionCount > 100_000) {
                 throw new IllegalArgumentException("finance metrics must be bounded");
@@ -74,7 +87,7 @@ public record DashboardSnapshot(
             }
         }
 
-        /** Finance is partial only when the REST budget read succeeded and the transaction read failed. */
+        /** Finance is partial when the budget read succeeded and the transaction read failed. */
         public String transactionStatus() {
             return "AVAILABLE".equals(status) ? "AVAILABLE" : "UNAVAILABLE";
         }

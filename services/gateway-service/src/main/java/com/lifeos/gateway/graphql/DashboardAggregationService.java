@@ -2,8 +2,10 @@ package com.lifeos.gateway.graphql;
 
 import com.lifeos.gateway.auth.GatewayAuthenticatedSubject;
 import com.lifeos.gateway.routing.GatewayUpstreamException;
-import com.lifeos.gateway.routing.GatewayUpstreamResilience;
 import com.lifeos.gateway.routing.GatewayUpstreamResilience.DashboardSource;
+import com.lifeos.gateway.routing.GatewayUpstreamResilience;
+import com.lifeos.grpc.v1.DashboardCoverage;
+import com.lifeos.grpc.v1.DashboardRequestValidator;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.micrometer.observation.Observation;
@@ -54,7 +56,8 @@ public class DashboardAggregationService {
             int periodDays, String authorization, GatewayAuthenticatedSubject subject, String correlationId)
             throws InterruptedException {
         Objects.requireNonNull(subject, "dashboard requires an authenticated subject");
-        int period = Math.clamp(periodDays, 1, 90);
+        int period = Math.clamp(periodDays, DashboardRequestValidator.MINIMUM_PERIOD_DAYS,
+                DashboardRequestValidator.MAXIMUM_PERIOD_DAYS);
         long started = System.nanoTime();
         long aggregateDeadline = started + aggregateTimeout.toNanos();
         var request = grpc == null ? null : DashboardGrpcClient.request(subject, period, correlationId);
@@ -62,26 +65,63 @@ public class DashboardAggregationService {
                 ? rest.tasks(authorization, correlationId, deadline) : grpc.tasks(request, deadline));
         var calendar = new SourceCall<>(DashboardSource.CALENDAR, deadline -> grpc == null
                 ? rest.calendar(authorization, correlationId, deadline) : grpc.calendar(request, deadline));
-        var finance = new SourceCall<>(DashboardSource.FINANCE, deadline -> grpc == null
-                ? rest.finance(authorization, correlationId, deadline) : grpc.finance(request, deadline));
+        var finance = new SourceCall<>(DashboardSource.FINANCE, deadline -> grpc.finance(request, deadline));
+        var budgets = new SourceCall<>(DashboardSource.FINANCE_BUDGETS,
+                deadline -> rest.budgets(authorization, correlationId, deadline));
+        var transactions = new SourceCall<>(DashboardSource.FINANCE_TRANSACTIONS,
+                deadline -> rest.transactions(authorization, correlationId, deadline));
 
         try (var scope = StructuredTaskScope.open(StructuredTaskScope.Joiner.awaitAll(),
                 config -> config.withTimeout(aggregateTimeout))) {
-            scope.fork(() -> tasks.run(aggregateDeadline));
-            scope.fork(() -> calendar.run(aggregateDeadline));
-            scope.fork(() -> finance.run(aggregateDeadline));
+            scope.fork(() -> tasks.run(sourceDeadline(aggregateDeadline)));
+            scope.fork(() -> calendar.run(sourceDeadline(aggregateDeadline)));
+            scope.fork(() -> {
+                long deadline = sourceDeadline(aggregateDeadline);
+                if (grpc != null) {
+                    finance.run(deadline);
+                } else {
+                    budgets.run(deadline);
+                    if (budgets.value() != null) {
+                        transactions.run(deadline);
+                    }
+                }
+            });
             scope.join();
         } catch (StructuredTaskScope.TimeoutException ignored) {
             // Closing the scope cancels and joins outstanding work. Each completed source retains its result.
         }
 
-        var sources = List.of(tasks.status(started), calendar.status(started), finance.status(started));
+        var financeMetrics = grpc == null ? restFinanceMetrics(budgets.value(), transactions.value()) : finance.value();
+        int financeLatency = grpc == null ? budgets.elapsedMillis() + transactions.elapsedMillis()
+                : finance.status(started).latencyMillis();
+        String financeAvailability = financeMetrics == null ? UNAVAILABLE : financeMetrics.status();
+        var financeStatus = new DashboardSnapshot.SourceStatus(
+                DashboardSource.FINANCE.tag(), financeAvailability, financeLatency,
+                grpc == null ? null : finance.status(started).observedAt());
+        var sources = List.of(tasks.status(started), calendar.status(started), financeStatus);
         boolean complete = sources.stream().allMatch(source -> source.status().equals(AVAILABLE));
         boolean unavailable = sources.stream().allMatch(source -> source.status().equals(UNAVAILABLE));
         var status = complete ? DashboardSnapshot.AggregateStatus.COMPLETE
                 : unavailable ? DashboardSnapshot.AggregateStatus.UNAVAILABLE : DashboardSnapshot.AggregateStatus.PARTIAL;
         return new DashboardSnapshot(
-                Instant.now().toString(), period, status, tasks.value(), calendar.value(), finance.value(), sources);
+                Instant.now().toString(), period, status, tasks.value(), calendar.value(), financeMetrics, sources);
+    }
+
+    private long sourceDeadline(long aggregateDeadline) {
+        long now = System.nanoTime();
+        return now + Math.min(sourceTimeout.toNanos(), aggregateDeadline - now);
+    }
+
+    private static DashboardSnapshot.FinanceMetrics restFinanceMetrics(
+            DashboardCoverage budgets, DashboardCoverage transactions) {
+        if (budgets == null) {
+            return null;
+        }
+        if (transactions == null) {
+            return new DashboardSnapshot.FinanceMetrics(budgets.count(), 0, "PARTIAL", budgets.atLimit(), false);
+        }
+        return new DashboardSnapshot.FinanceMetrics(
+                budgets.count(), transactions.count(), AVAILABLE, budgets.atLimit(), transactions.atLimit());
     }
 
     static long remainingNanos(long deadline) throws TimeoutException {
@@ -99,11 +139,7 @@ public class DashboardAggregationService {
         return timeout;
     }
 
-    record Observed<T>(T value, String observedAt, Exception partialFailure) {
-        Observed(T value, String observedAt) {
-            this(value, observedAt, null);
-        }
-    }
+    record Observed<T>(T value, String observedAt) {}
 
     @FunctionalInterface
     private interface Read<T> {
@@ -123,9 +159,8 @@ public class DashboardAggregationService {
             this.read = read;
         }
 
-        void run(long aggregateDeadline) {
+        void run(long deadline) {
             long started = System.nanoTime();
-            long deadline = started + Math.min(sourceTimeout.toNanos(), aggregateDeadline - started);
             try (var parent = parentTrace.makeCurrent()) {
                 Observation observation = Observation.start("gateway.dashboard.source", observations)
                         .lowCardinalityKeyValue("source", source.tag());
@@ -135,11 +170,6 @@ public class DashboardAggregationService {
                         try {
                             remainingNanos(deadline);
                             var observed = read.fetch(deadline);
-                            if (observed.partialFailure() != null) {
-                                // Publish completed metrics and still record the dependency failure.
-                                result = observed;
-                                throw observed.partialFailure();
-                            }
                             remainingNanos(deadline);
                             result = observed;
                             permit.recordSuccess();
@@ -183,9 +213,13 @@ public class DashboardAggregationService {
             return status == null ? sourceStatus(aggregateStarted) : status;
         }
 
+        int elapsedMillis() {
+            return status == null ? 0 : status.latencyMillis();
+        }
+
         private DashboardSnapshot.SourceStatus sourceStatus(long started) {
             int elapsed = (int) Math.min(120_000, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
-            String availability = result == null ? UNAVAILABLE : result.partialFailure() == null ? AVAILABLE : "PARTIAL";
+            String availability = result == null ? UNAVAILABLE : AVAILABLE;
             return new DashboardSnapshot.SourceStatus(source.tag(), availability, elapsed,
                     result == null ? null : result.observedAt());
         }

@@ -79,11 +79,12 @@ class GatewayAuthenticationClientTest {
         assertThat(subject.accountId()).isEqualTo(accountId);
         assertThat(subject.sessionId()).isEqualTo(sessionId);
         assertThat(subject.authenticationMethod()).isEqualTo("PASSWORD");
+        assertThat(subject.accessTokenProof()).isEqualTo(ACCESS_TOKEN_PROOF);
         identityServer.verify();
     }
 
     @Test
-    void propagatesTheBoundCorrelationIdWithoutRetainingCredentialMaterial() throws Exception {
+    void propagatesTheBoundCorrelationIdAndRedactsTheSubject() throws Exception {
         UUID accountId = UUID.randomUUID();
         UUID sessionId = UUID.randomUUID();
         String correlationId = "11111111-1111-4111-8111-111111111111";

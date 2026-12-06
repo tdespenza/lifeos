@@ -132,6 +132,8 @@ For the current personal-tenancy model, `tenantId` must exactly equal `recipient
 
 Calendar's first real producer uses the additive `NotificationRequestedV2` type/topic `com.lifeos.notification.requested.v2` / `lifeos.notification.requested.v2`. V2 includes a canonical `eventTimeZone`; the distinct listener validates it, applies the same inbox dedupe and tenant/key checks, and persists that non-sensitive time-zone fact while V1 remains unchanged. Calendar's source content is generic (`Calendar reminder` / `An upcoming calendar event is starting soon.`), never a private event title, body, or location.
 
+The isolated local broker proof is documented in [Calendar's API guide](calendar-service.md#local-broker-verification). It checks durable Notification work and replay, with the delivery worker disabled; it does not exercise a provider.
+
 Channel outcomes are emitted through the notification-owned transactional outbox as `com.lifeos.notification.delivery-status.v1` on `lifeos.notification.delivery-status.v1`. Its key is also recipient account ID and its body contains only safe outcome metadata.
 
 ## Reliability and operations

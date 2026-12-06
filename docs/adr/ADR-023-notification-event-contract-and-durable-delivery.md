@@ -47,4 +47,4 @@ Calendar now produces only its due reminder commands through its own durable out
 
 ## Validation
 
-The module has contract/unit tests, real H2 inbox/migration tests, and an opt-in PostgreSQL Testcontainers migration test when Docker is available. Calendar tests create privacy-safe V2 outbox records, while notification tests prove V2 listener/inbox handling and time-zone persistence. The required next end-to-end validation is a Calendar-produced Kafka record through a configured staging provider and a consumer replay showing one notification/delivery set for repeated CloudEvents IDs.
+The module has contract/unit tests, real H2 inbox/migration tests, and an opt-in PostgreSQL Testcontainers migration test when Docker is available. Calendar tests create privacy-safe V2 outbox records, while notification tests prove V2 listener/inbox handling and time-zone persistence. The [local broker proof](../api/calendar-service.md#local-broker-verification) runs both services through Kafka and checks a committed replay and singular durable work set, including recovery before Calendar's retry cap. A configured staging provider and end-user delivery remain unproven.

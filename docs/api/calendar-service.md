@@ -134,6 +134,27 @@ The source-outbox payload is deliberately generic:
 
 No event title, description, location, invitee, task/goal name, endpoint, token, or raw user preference enters this contract. `notification-service` retains V1 support unchanged and consumes V2 via a distinct listener/topic; it stores the V1-compatible delivery representation plus the time-zone fact. A broker acknowledgement may be duplicated after a crash, so Notification's inbox deduplicates the CloudEvents ID. Calendar does not claim that Goal lifecycle events create a notification.
 
+## Local broker verification
+
+Run `python3 test-infrastructure/calendar-notification/run.py` with JDK 25, Python 3,
+Docker Compose, and access to the image and dependency registries. The command builds both
+service jars and images, then creates a unique, internal Compose network with separate PostgreSQL
+17 databases, Kafka, and a synthetic Identity stub. No host ports are published. It removes its
+containers, volumes, images, network, and scratch Gradle home on completion; missing dependencies,
+timeouts, failed assertions, and teardown failures cause a nonzero exit.
+
+The network-local driver verifies the Calendar HTTP-to-Kafka-to-Notification path, privacy-safe V2
+fields, and persisted identity and timezone. It waits for the Notification group's replay offset
+to commit, checks that the corresponding V2 dead-letter partition did not advance, and compares
+the durable rows for the original notification and its REALTIME work. It stops and restarts the
+same broker after observing a pending retry while independent Calendar reads and writes succeed.
+It also checks that a reminder over 60 seconds late expires before outboxing. Polling deadlines
+are at most 120 seconds, broker startup is bounded at 180 seconds, topic creation at 90 seconds,
+and scenario driver phases at 180–300 seconds. The test-only retry cap is raised to keep the
+recovery case pending. Calendar retains event-start expiry on already-outboxed work. A dead-lettered
+row is not automatically replayed. This is local broker-to-database evidence, not staging or
+provider-delivery evidence.
+
 ## Deployment and migration prerequisites
 
 `calendar-service` listens on `8085`; its health/probe/Prometheus management listener is loopback `9085`. Required configuration includes `CALENDAR_DATASOURCE_URL`, `CALENDAR_DATASOURCE_USERNAME`, `CALENDAR_DATASOURCE_PASSWORD`, `CALENDAR_IDEMPOTENCY_SECRET`, `CALENDAR_AUDIT_CLIENT_FINGERPRINT_SECRET`, and `IDENTITY_CALENDAR_WORKLOAD_TOKEN`. Kafka deployment must configure `LIFEOS_KAFKA_BOOTSTRAP_SERVERS` and topic ACLs for Calendar's V2 producer. The Calendar outbox/dead-letter retention policy is a separate local operational obligation. The production image is `infrastructure/docker/calendar-service.Dockerfile` and runs as non-root.

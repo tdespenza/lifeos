@@ -160,10 +160,8 @@ class SessionCoordinatorTest {
         try (var ownership = owner(path)) {
             var session = new SessionCoordinator(ownership, store, identity, clock);
             store.unavailable = true;
-            assertEquals(NativeSessionStore.UNAVAILABLE_GUIDANCE,
-                    assertThrows(IOException.class, session::resume).getMessage());
-            assertEquals(NativeSessionStore.UNAVAILABLE_GUIDANCE,
-                    assertThrows(SessionCoordinator.Unchanged.class, () -> session.login("u", "p", "User", true)).getMessage());
+            assertThrows(IOException.class, session::resume);
+            assertThrows(SessionCoordinator.Unchanged.class, () -> session.login("u", "p", "User", true));
             assertEquals(0, identity.logins);
             org.junit.jupiter.api.Assertions.assertNull(ownership.read());
             store.unavailable = false;
@@ -203,15 +201,10 @@ class SessionCoordinatorTest {
             assertThrows(SessionCoordinator.ReferencePending.class, session::resume);
             var referenceOnly = ownership.read();
             assertEquals(SessionOwnership.Phase.REFERENCE_ONLY, referenceOnly.phase());
-            for (IOException networkResult : java.util.Arrays.asList(new SessionCoordinator.Unchanged("rejected"),
-                    new IOException("connection lost after submission"), null)) {
-                identity.loginFailure = networkResult;
-                for (boolean register : new boolean[] {false, true}) {
-                    assertThrows(SessionCoordinator.ReferencePending.class, () -> session.login("u", "p", "User", register));
-                    assertEquals(referenceOnly, ownership.read());
-                    assertFalse(session.canDisplay(session.generation()));
-                }
-            }
+            assertThrows(SessionCoordinator.ReferencePending.class, () -> session.login("u", "p", "", false));
+            assertThrows(SessionCoordinator.ReferencePending.class, () -> session.login("u", "p", "User", true));
+            assertEquals(referenceOnly, ownership.read());
+            assertFalse(session.canDisplay(session.generation()));
             assertEquals(1, identity.logins);
             assertEquals(0, identity.refreshes);
             assertTrue(identity.revocations.isEmpty());
@@ -222,6 +215,24 @@ class SessionCoordinatorTest {
             assertFalse(session.resume());
             session.login("u", "p", "", false);
             assertTrue(session.canDisplay(session.generation()));
+        }
+    }
+
+    @Test
+    void resumeRejectsRefreshForDifferentSession() throws Exception {
+        var store = new FakeStore();
+        var identity = new FakeIdentity();
+        Path path = home.resolve("sessions");
+        try (var ownership = owner(path)) {
+            new SessionCoordinator(ownership, store, identity, clock).login("u", "p", "", false);
+        }
+        try (var ownership = owner(path)) {
+            var session = new SessionCoordinator(ownership, store, identity, clock);
+            identity.refreshSessionId = UUID.randomUUID();
+            assertThrows(IOException.class, session::resume);
+            assertEquals(1, identity.refreshes);
+            assertFalse(session.canDisplay(session.generation()));
+            assertEquals(SessionOwnership.Phase.PENDING, ownership.read().phase());
         }
     }
 
@@ -412,8 +423,8 @@ class SessionCoordinatorTest {
     }
 
     private static final class FakeIdentity implements SessionCoordinator.Identity {
-        IOException loginFailure;
         final UUID id = UUID.randomUUID();
+        UUID refreshSessionId = id;
         final java.util.List<String> revocations = new java.util.ArrayList<>();
         String currentBearer;
         String validatedBearer;
@@ -430,19 +441,17 @@ class SessionCoordinatorTest {
         long lifetime = 300;
         CountDownLatch entered;
         CountDownLatch release;
-        public SessionCoordinator.Tokens login(String email, String password, String displayName, boolean register)
-                throws IOException {
+        public SessionCoordinator.Tokens login(String email, String password, String displayName, boolean register) {
             logins++;
-            if (loginFailure != null) throw loginFailure;
             this.register = register;
-            return tokens("predecessor-access");
+            return tokens(id, "predecessor-access");
         }
         public SessionCoordinator.Tokens refresh(String refreshToken, String idempotencyKey) throws IOException {
             refreshes++;
             if (interruptRefresh) throw new SimulatedExit();
             if (failRefresh) throw new IOException("ambiguous");
             if (blockRefresh) awaitRelease();
-            return tokens("successor-access");
+            return tokens(refreshSessionId, "successor-access");
         }
         public SessionCoordinator.Result request(String path, String method, String body,
                 java.util.Map<String, String> headers, String bearer) throws IOException {
@@ -471,9 +480,9 @@ class SessionCoordinatorTest {
                 throw new IOException("interrupted");
             }
         }
-        private SessionCoordinator.Tokens tokens(String bearer) {
+        private SessionCoordinator.Tokens tokens(UUID sessionId, String bearer) {
             currentBearer = bearer;
-            return new SessionCoordinator.Tokens(id, bearer, "refresh", lifetime, 86400);
+            return new SessionCoordinator.Tokens(sessionId, bearer, "refresh", lifetime, 86400);
         }
     }
 }

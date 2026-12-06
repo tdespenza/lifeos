@@ -12,6 +12,7 @@ import com.sun.jna.NativeLibrary;
 import com.sun.jna.Pointer;
 import com.sun.jna.ptr.PointerByReference;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -25,8 +26,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 import javafx.application.Platform;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonBar;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.DialogPane;
@@ -213,6 +216,17 @@ class MacDesktopJourneyTest {
                 assertEquals(requests, fixture.requests.get(), "Locked storage should block authentication");
                 assertNull(new NativeSessionStore(new MacKeychain(SessionOwnership.namespace(ORIGIN), locked)).read());
                 assertProfileRedacted();
+                try (var save = new Run("save-for-discard", lockedPath)) {
+                    save.finish();
+                }
+                check(Keychains.INSTANCE.SecKeychainLock(locked));
+                try (var discard = new Run("locked-discard", lockedPath)) {
+                    discard.finish();
+                }
+                check(Keychains.INSTANCE.SecKeychainUnlock(locked, KEYCHAIN_PASSWORD.length, KEYCHAIN_PASSWORD, (byte) 1));
+                try (var reopened = new Run("signed-out-after-discard", lockedPath)) {
+                    reopened.finish();
+                }
             } finally {
                 Keychains.INSTANCE.SecKeychainDelete(locked);
                 MacKeychain.CoreFoundation.INSTANCE.CFRelease(locked);
@@ -390,7 +404,7 @@ class MacDesktopJourneyTest {
             try {
                 switch (action) {
                     case "resume", "end-saved", "signed-out", "locked-startup", "empty-locked", "locked-reopen",
-                            "reference-preview", "second-instance" -> { }
+                            "reference-preview", "second-instance", "locked-discard", "signed-out-after-discard" -> { }
                     default -> signIn(stage, action.equals("register"), "synthetic-password");
                 }
                 switch (action) {
@@ -406,8 +420,8 @@ class MacDesktopJourneyTest {
                         confirmTask(stage, events);
                         Files.createFile(events.resolve("rendered"));
                     }
-                    case "save", "save-for-locked-startup" -> awaitWorkspace(stage);
-                    case "signed-out" -> awaitAuthentication(stage, false, false);
+                    case "save", "save-for-locked-startup", "save-for-discard" -> awaitWorkspace(stage);
+                    case "signed-out", "signed-out-after-discard" -> awaitAuthentication(stage, false, false);
                     case "second-instance" -> await(() -> fx(() -> {
                         var scene = stage.getScene();
                         return scene.lookup("#authentication-status") instanceof Label status
@@ -455,16 +469,34 @@ class MacDesktopJourneyTest {
                     case "locked-reopen", "reference-preview" -> {
                         awaitDeferredReference(stage);
                         verifyGuide(stage, "#remote-logout-guide", "remote-logout-recovery", openedDocument);
-                        if (action.equals("reference-preview")) cancelReferenceDiscard(stage);
+                        if (action.equals("reference-preview")) {
+                            resolveDiscardDialog(stage, false);
+                            awaitDeferredReference(stage);
+                        }
                         fire(stage, "#retrieve-session-reference");
                         await(() -> fx(() -> usableButton(stage.getScene(), "#copy-session-reference")));
                         if (action.equals("locked-reopen")) {
                             verifyNarrowRecovery(stage);
                             copySessionReference(stage);
                             awaitAuthentication(stage, false, true);
-                        } else if (fx(() -> stage.getScene().lookup("#sign-in") != null)) {
-                            throw new AssertionError("Viewing the reference enabled sign-in before copying or discarding");
+                        } else {
+                            fx(() -> {
+                                var copy = (Button) stage.getScene().lookup("#copy-session-reference");
+                                if (copyOnLocalClipboard(copy, false) != null
+                                        || stage.getScene().lookup("#sign-in") != null
+                                        || !usableButton(stage.getScene(), "#copy-session-reference")) {
+                                    throw new AssertionError("Failed copy must leave recovery available");
+                                }
+                                return null;
+                            });
                         }
+                    }
+                    case "locked-discard" -> {
+                        awaitAuthentication(stage, true, true);
+                        fire(stage, "#end-saved-sign-in");
+                        awaitDeferredReference(stage);
+                        resolveDiscardDialog(stage, true);
+                        awaitAuthentication(stage, false, true);
                     }
                     case "logout", "remote-logout", "logout-delete-fails" -> {
                         awaitWorkspace(stage);
@@ -512,6 +544,15 @@ class MacDesktopJourneyTest {
                         await(() -> Files.exists(events.resolve("healthy")));
                         retry(stage);
                         awaitWorkspace(stage);
+                        if (action.equals("resume")) {
+                            selectSessions(stage);
+                            startConfirmation(stage);
+                            fx(() -> {
+                                var dialog = findDialog(stage, "Enter the exact extracted action text").orElseThrow();
+                                ((TextField) dialog.lookup(".text-field")).setText("Synthetic protected action draft");
+                                return null;
+                            });
+                        }
                         Files.createFile(events.resolve("restored"));
                         if (action.equals("expiry")) {
                             await(() -> Files.exists(events.resolve("expired")));
@@ -520,6 +561,9 @@ class MacDesktopJourneyTest {
                             retry(stage);
                         }
                         awaitAuthentication(stage, false, true);
+                        if (fx(() -> findDialog(stage, "Enter the exact extracted action text").isPresent())) {
+                            throw new AssertionError("Protected action dialog stayed open after revocation");
+                        }
                         Files.createFile(events.resolve("recovered"));
                     }
                     case "vault-failure" -> {
@@ -640,15 +684,17 @@ class MacDesktopJourneyTest {
             }));
         }
 
-        private static void cancelReferenceDiscard(Stage stage) throws InterruptedException {
+        private static void resolveDiscardDialog(Stage stage, boolean discard) throws InterruptedException {
             Platform.runLater(() -> ((Button) stage.getScene().lookup("#discard-session-reference")).fire());
             await(() -> fx(() -> {
-                var pane = findDialog(stage, "Discard session reference?");
+                var pane = findDialog(stage, dialog -> dialog.getButtonTypes().contains(ButtonType.CANCEL));
                 if (pane.isEmpty()) return false;
-                ((Button) pane.get().lookupButton(ButtonType.CANCEL)).fire();
+                ButtonType choice = discard ? pane.get().getButtonTypes().stream()
+                        .filter(type -> type.getButtonData() == ButtonBar.ButtonData.OK_DONE).findFirst().orElseThrow()
+                        : ButtonType.CANCEL;
+                ((Button) pane.get().lookupButton(choice)).fire();
                 return true;
             }));
-            awaitDeferredReference(stage);
         }
 
         private static void assertStoreGuidance(Stage stage) {
@@ -673,7 +719,7 @@ class MacDesktopJourneyTest {
                         || !visible(field) || field.isEditable()) {
                     throw new AssertionError("Local sign-out result and copyable recovery reference must be visible");
                 }
-                String copied = copyOnLocalClipboard(copy);
+                String copied = copyOnLocalClipboard(copy, true);
                 if (!DesktopTlsFixture.SESSION.equals(copied) || !field.getText().equals(copied)) {
                     throw new AssertionError("Copy did not put the signed-out session reference on the clipboard");
                 }
@@ -681,7 +727,7 @@ class MacDesktopJourneyTest {
             });
         }
 
-        private static String copyOnLocalClipboard(Button copy) throws ReflectiveOperationException {
+        private static String copyOnLocalClipboard(Button copy, boolean allowWrite) throws ReflectiveOperationException {
             // Route the production handler through JavaFX's in-process clipboard without touching the user's pasteboard.
             var system = Clipboard.class.getDeclaredField("systemClipboard");
             var local = Clipboard.class.getDeclaredMethod("getLocalClipboardImpl");
@@ -692,8 +738,20 @@ class MacDesktopJourneyTest {
             try {
                 Clipboard clipboard = Clipboard.getSystemClipboard();
                 clipboard.clear();
-                copy.fire();
-                return clipboard.getString();
+                var peer = Clipboard.class.getDeclaredField("peer");
+                peer.setAccessible(true);
+                Object original = peer.get(clipboard);
+                if (!allowWrite) {
+                    Class<?> type = peer.getType();
+                    peer.set(clipboard, Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type},
+                            (proxy, method, args) -> method.getName().equals("putContent") ? false : method.invoke(original, args)));
+                }
+                try {
+                    copy.fire();
+                    return clipboard.getString();
+                } finally {
+                    peer.set(clipboard, original);
+                }
             } finally {
                 system.set(null, previous);
             }
@@ -724,15 +782,8 @@ class MacDesktopJourneyTest {
             }
         }
 
-        @SuppressWarnings("unchecked")
         private static void confirmTask(Stage stage, Path events) throws Exception {
-            fx(() -> {
-                var navigation = (ListView<String>) stage.getScene().getRoot().lookupAll(".list-view").stream()
-                        .filter(node -> "Primary navigation".equals(node.getAccessibleText()))
-                        .findFirst().orElseThrow();
-                navigation.getSelectionModel().select("Sessions");
-                return null;
-            });
+            selectSessions(stage);
             startConfirmation(stage);
             String statusBefore = fx(() -> ((Label) stage.getScene().lookup("#destination-status")).getText());
             Files.createFile(events.resolve("confirm-dialog"));
@@ -747,6 +798,17 @@ class MacDesktopJourneyTest {
             fillDialog(stage, "Enter the exact extracted action text", "Synthetic action");
             // Successful confirmation reloads the destination.
             await(() -> fx(() -> labelContains(stage, "Source loaded")));
+        }
+
+        @SuppressWarnings("unchecked")
+        private static void selectSessions(Stage stage) {
+            fx(() -> {
+                var navigation = (ListView<String>) stage.getScene().getRoot().lookupAll(".list-view").stream()
+                        .filter(node -> "Primary navigation".equals(node.getAccessibleText()))
+                        .findFirst().orElseThrow();
+                navigation.getSelectionModel().select("Sessions");
+                return null;
+            });
         }
 
         private static void startConfirmation(Stage stage) throws Exception {
@@ -768,9 +830,13 @@ class MacDesktopJourneyTest {
         }
 
         private static java.util.Optional<DialogPane> findDialog(Stage stage, String header) {
+            return findDialog(stage, pane -> header.equals(pane.getHeaderText()));
+        }
+
+        private static java.util.Optional<DialogPane> findDialog(Stage stage, Predicate<DialogPane> matches) {
             return Window.getWindows().stream().filter(window -> window != stage && window.isShowing())
                     .map(window -> window.getScene().lookup(".dialog-pane")).filter(DialogPane.class::isInstance)
-                    .map(DialogPane.class::cast).filter(pane -> header.equals(pane.getHeaderText())).findFirst();
+                    .map(DialogPane.class::cast).filter(matches).findFirst();
         }
 
         private static Button button(Stage stage, String text) {

@@ -27,7 +27,12 @@ import com.lifeos.documentvault.storage.QdrantDocumentIndex;
 import com.lifeos.documentvault.proof.DocumentProofRequestResponse;
 import com.lifeos.documentvault.proof.DocumentProofRequestService;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -151,6 +156,60 @@ public class DocumentVaultManagementService {
             metrics.record("read", "unavailable");
             throw exception;
         }
+    }
+
+    /** Issues complete bounded evidence after owner-scoped READ authorization. */
+    public DocumentEvidence evidence(DocumentVaultSubject subject, UUID documentId, int maxCharacters) {
+        VaultDocument document = requireOwnedDocument(subject, documentId);
+        authorize(subject, DocumentVaultAuthorizationActions.READ, DocumentVaultAuthorizationResource.fromDocument(document));
+        if (maxCharacters < 1 || maxCharacters > 8192 || !List.of("text/plain", "text/csv", "text/markdown")
+                .contains(document.getContentType())) {
+            throw new DocumentResourceUnavailableException();
+        }
+        long version = document.getVersion();
+        byte[] bytes = objectStore.read(document.getObjectReference(), document.getContentLength(),
+                document.getChecksumSha256(), 8192, Duration.ofSeconds(2));
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException exception) {
+            throw new DocumentResourceUnavailableException();
+        }
+        if (text.isBlank() || text.length() > maxCharacters || text.codePoints()
+                .anyMatch(value -> Character.isISOControl(value) && value != '\n' && value != '\r' && value != '\t')) {
+            throw new DocumentResourceUnavailableException();
+        }
+        List<EvidenceChunk> chunks = new ArrayList<>();
+        for (int offset = 0; offset < text.length();) {
+            if (chunks.size() == 8) {
+                throw new DocumentResourceUnavailableException();
+            }
+            int end = Math.min(offset + 1024, text.length());
+            if (end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))
+                    && Character.isLowSurrogate(text.charAt(end))) {
+                end--;
+            }
+            UUID chunkId = UUID.nameUUIDFromBytes((documentId + ":" + version + ":" + chunks.size() + ":utf8-v1")
+                    .getBytes(StandardCharsets.UTF_8));
+            chunks.add(new EvidenceChunk(chunks.size(), chunkId, text.substring(offset, end)));
+            offset = end;
+        }
+        if (documentRepository.findOwnedVersion(documentId, subject.accountId(), subject.tenantId())
+                .filter(current -> current == version).isEmpty()) {
+            throw new DocumentResourceUnavailableException();
+        }
+        auditService.record(DocumentVaultAuditEventType.DOCUMENT_READ, subject.accountId(), "READ");
+        metrics.record("evidence", "success");
+        return new DocumentEvidence(documentId, version, text.length(), List.copyOf(chunks));
+    }
+
+    public record DocumentEvidence(UUID documentId, long documentVersion, int totalCharacters, List<EvidenceChunk> chunks) {
+        @Override public String toString() { return "DocumentEvidence[redacted]"; }
+    }
+
+    public record EvidenceChunk(int ordinal, UUID chunkId, String text) {
+        @Override public String toString() { return "EvidenceChunk[redacted]"; }
     }
 
     /** Updates editable metadata behind one strong representation precondition and durable replay. */

@@ -226,7 +226,7 @@ public class AssistantController {
     public AssistantDtos.DocumentSummaryResponse summarizeDocument(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorizationHeader,
             @PathVariable UUID documentId,
-            @Valid @RequestBody(required = false) AssistantDtos.DocumentSummaryRequest request) {
+            @RequestBody(required = false) AssistantDtos.DocumentSummaryRequest request) {
         AssistantSubject subject = authenticate(authorizationHeader);
         var summary = groundedQuestionService.summarize(
                 subject, documentId, request == null ? null : request.maxOutputTokens());

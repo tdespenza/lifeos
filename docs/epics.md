@@ -138,7 +138,7 @@ provider/ledger operation. Only the specific capabilities that are actually impl
 - FR38: Store document metadata [DONE — versioned title/tags/timestamp/source/classification with strong ETags]
 - FR39: Store files via a secure storage reference rather than embedding them in the database [DONE — opaque reference/checksum/size metadata only; no byte column]
 - FR40: Allow a user to search documents [PARTIAL — bounded owner metadata plus privacy-safe UTF-8 text/CSV/Markdown/HTML, well-formed PDF, DOCX, PPTX, XLSX, and PNG/JPEG dimension-token search; an opt-in local Tesseract OCR boundary is implemented with strict process/output limits, while deployment-approved OCR binaries, other binary extraction, and exhaustive full-text indexing remain pending]
-- FR41: Generate an AI summary of a document [PARTIAL — owner-filtered Qdrant retrieval, explicit DOCUMENTS consent, latest-version source attribution, deterministic local summary, and audit boundary exist; reviewed production provider, embedding quality, and deployment remain]
+- FR41: Generate an AI summary of a document [PARTIAL — bounded complete UTF-8 evidence from Vault, DOCUMENTS consent, source attribution and local generation exist; production adapter and provider deployment remain]
 - FR42: Request a blockchain proof-of-existence for a document [PARTIAL — Document Vault durably reserves an owner-scoped request and publishes a versioned CloudEvent through a leased, retrying Kafka outbox relay with a durable dead-letter path; Trust Ledger now has an opt-in durable consumer/projection that records `PENDING_EXTERNAL_ANCHOR`; Besu/Web3j anchoring and verification status remain pending]
 
 #### Media Streaming Service
@@ -1967,7 +1967,7 @@ So that recommendations and tool actions can be explained and investigated.
 Users upload, search, and get AI summaries of their documents, with tamper-evident proof-of-existence available on request.
 
 - **FRs covered:** FR37, FR38, FR39, FR40, FR41, FR42, FR54
-- **Status:** FR37–FR39 are done. FR40 is a bounded owner-metadata and privacy-safe UTF-8 text/CSV/Markdown/HTML/PDF/DOCX/PPTX/XLSX token-search foundation with dimension-token support and an opt-in bounded PNG/JPEG Tesseract OCR adapter; deployment-approved OCR binaries, other binary extraction, and exhaustive indexing remain pending. FR41/FR54 now have an opt-in owner-filtered Qdrant projection/retrieval boundary; FR41 additionally requires the Profile `DOCUMENTS` consent category, pins summaries to one latest document version, and returns source chunk IDs. Reviewed model/embedding deployment, production Qdrant, and provider-backed generation remain partial/pending.
+- **Status:** FR37–FR39 are done. FR40 is a bounded owner-metadata and privacy-safe UTF-8 text/CSV/Markdown/HTML/PDF/DOCX/PPTX/XLSX token-search foundation with dimension-token support and an opt-in bounded PNG/JPEG Tesseract OCR adapter; deployment-approved OCR binaries, other binary extraction, and exhaustive indexing remain pending. FR54 has an opt-in owner-filtered Qdrant projection. FR41 uses Vault-authorized complete bounded UTF-8 evidence and Profile `DOCUMENTS` consent; other formats and production adapter/provider deployment remain pending.
 - **Implementation notes:** Depends on Epic 1, Epic 8 (FR42), and Epic 10 (FR41, FR54). Upload/metadata/search (FR37–40) can ship as the epic's first stories without waiting on AI or blockchain; FR41/FR42/FR54 are later stories within this same epic once their dependencies exist.
 
 ### Story 11.1: Secure document upload [DONE]
@@ -2051,10 +2051,12 @@ So that I can understand it without reading every page first.
 **Traceability:** FR41; NFR1–NFR4, NFR10–NFR16, NFR19, NFR21–NFR28; ADR-003, ADR-009, ADR-011, ADR-018.
 
 **Current bounded implementation:** the assistant requires active Profile AI consent with the
-`DOCUMENTS` context category, reads only owner-filtered Qdrant chunks from one latest document
-version, and returns the source chunk UUIDs used. When `LOCAL_DETERMINISTIC` is explicitly enabled,
+`DOCUMENTS` context category and receives a complete authorized UTF-8 text snapshot from Vault,
+including the metadata version and source chunk UUIDs. Plain text, CSV and Markdown are supported,
+capped at 8,192 bytes and the configured prompt budget. The provider receives safety-redacted text.
+When `LOCAL_DETERMINISTIC` is explicitly enabled,
 the extractive result is labeled `local-deterministic/rules-v1`; the default provider remains
-disabled and production model/embedding deployment is still pending.
+disabled and production object-store adapter and model deployment are still pending.
 
 **Acceptance Criteria:**
 

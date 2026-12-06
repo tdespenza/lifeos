@@ -21,6 +21,7 @@ import com.lifeos.documentvault.idempotency.DocumentIdempotencyUnavailableExcept
 import com.lifeos.documentvault.idempotency.DocumentVersionConflictException;
 import com.lifeos.documentvault.storage.DocumentContentType;
 import com.lifeos.documentvault.storage.DocumentObjectStore;
+import com.lifeos.documentvault.storage.DocumentSourceText;
 import com.lifeos.documentvault.storage.StagedDocumentObject;
 import com.lifeos.documentvault.storage.StoredDocumentObject;
 import com.lifeos.documentvault.storage.QdrantDocumentIndex;
@@ -28,14 +29,17 @@ import com.lifeos.documentvault.proof.DocumentProofRequestResponse;
 import com.lifeos.documentvault.proof.DocumentProofRequestService;
 import java.io.InputStream;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 
@@ -56,6 +60,7 @@ public class DocumentVaultManagementService {
     private final Clock clock;
     private final DocumentProofRequestService proofRequestService;
     private final QdrantDocumentIndex qdrantDocumentIndex;
+    private final DocumentSourceText sourceText;
 
     public DocumentVaultManagementService(
             VaultDocumentRepository documentRepository,
@@ -67,7 +72,8 @@ public class DocumentVaultManagementService {
             DocumentVaultServiceProperties properties,
             Clock documentVaultClock,
             DocumentProofRequestService proofRequestService,
-            QdrantDocumentIndex qdrantDocumentIndex) {
+            QdrantDocumentIndex qdrantDocumentIndex,
+            DocumentSourceText sourceText) {
         this.documentRepository = documentRepository;
         this.objectStore = objectStore;
         this.accessService = accessService;
@@ -78,6 +84,7 @@ public class DocumentVaultManagementService {
         clock = documentVaultClock;
         this.proofRequestService = proofRequestService;
         this.qdrantDocumentIndex = qdrantDocumentIndex;
+        this.sourceText = sourceText;
     }
 
     /**
@@ -126,6 +133,7 @@ public class DocumentVaultManagementService {
         } finally {
             discardQuietly(staged);
         }
+        refreshProjection(subject, result.document().id(), document -> staged.searchableText());
         auditService.record(
                 DocumentVaultAuditEventType.DOCUMENT_CREATED,
                 subject.accountId(),
@@ -187,6 +195,8 @@ public class DocumentVaultManagementService {
             metrics.record("metadata_update", "unavailable");
             throw exception;
         }
+        refreshProjection(subject, documentId,
+                document -> sourceText.read(document, Duration.ofSeconds(5)).text());
         auditService.record(
                 DocumentVaultAuditEventType.DOCUMENT_METADATA_UPDATED,
                 subject.accountId(),
@@ -262,6 +272,27 @@ public class DocumentVaultManagementService {
         return result;
     }
 
+    /** Called after the durable command commits, including on matching retries. */
+    private void refreshProjection(
+            DocumentVaultSubject subject, UUID documentId, Function<VaultDocument, String> projectionText) {
+        if (!qdrantDocumentIndex.isEnabled()) {
+            return;
+        }
+        try {
+            loadProjectionSource(subject, documentId).ifPresent(document -> qdrantDocumentIndex.index(
+                    document,
+                    () -> projectionText.apply(document),
+                    () -> loadProjectionSource(subject, documentId).map(VaultDocument::getVersion)
+                            .orElse(document.getVersion())));
+        } catch (RuntimeException exception) {
+            metrics.record("vector_index", "unavailable");
+        }
+    }
+
+    private Optional<VaultDocument> loadProjectionSource(DocumentVaultSubject subject, UUID documentId) {
+        return documentRepository.findByIdAndOwnerAccountIdAndTenantId(documentId, subject.accountId(), subject.tenantId());
+    }
+
     private DocumentView completeUpload(
             DocumentVaultSubject subject,
             UUID documentId,
@@ -273,7 +304,6 @@ public class DocumentVaultManagementService {
                 .orElse(null);
         if (existing != null) {
             if (matchesUpload(existing, staged, metadata)) {
-                qdrantDocumentIndex.index(existing, staged.searchableText());
                 return DocumentView.from(existing);
             }
             throw new DocumentIdempotencyUnavailableException();
@@ -292,7 +322,6 @@ public class DocumentVaultManagementService {
                 DocumentSearchTokenHasher.encode(properties.getIdempotencySecret(), staged.searchableText()),
                 clock.instant());
         documentRepository.saveAndFlush(document);
-        qdrantDocumentIndex.index(document, staged.searchableText());
         return DocumentView.from(document);
     }
 

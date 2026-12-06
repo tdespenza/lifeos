@@ -157,7 +157,7 @@ provider/ledger operation. Only the specific capabilities that are actually impl
 #### AI Orchestrator Service
 
 - FR53: Provide an AI life-assistant interaction surface [PARTIAL — owner-scoped bounded interaction, dependency-free deterministic local provider, and optional OpenAI-compatible provider adapter are implemented; model-provider deployment remains]
-- FR54: Answer questions grounded in the user's own documents (RAG) [PARTIAL — explicit DOCUMENTS consent, owner-filtered Qdrant retrieval, bounded snippets, source IDs, and insufficient-evidence refusal exist; production embedding/provider deployment and broad ingestion remain]
+- FR54: Answer questions grounded in the user's own documents (RAG) [PARTIAL — Story 11.7 supports consented, tenant-filtered candidate retrieval and Vault-verified extracts with source IDs and fail-closed degradation. Production embedding quality, broad ingestion and deployment remain pending.]
 - FR55: Generate goal-planning recommendations [PARTIAL — deterministic owner-scoped task/goal ranking is implemented; provider-backed recommendations and broader context remain]
 - FR56: Generate financial insights [PARTIAL — AI exposes a bounded owner-scoped Finance aggregate projection with deterministic categories and limitations; provider-backed explanations and forecasts remain unavailable]
 - FR57: Summarize sessions/journals [PARTIAL — consent-gated, bounded Profile journal projection and deterministic digest are implemented; Media now exposes a bounded deterministic post-session artifact and explicit TaskGoal confirmation path, while provider deployment remains]
@@ -1967,7 +1967,7 @@ So that recommendations and tool actions can be explained and investigated.
 Users upload, search, and get AI summaries of their documents, with tamper-evident proof-of-existence available on request.
 
 - **FRs covered:** FR37, FR38, FR39, FR40, FR41, FR42, FR54
-- **Status:** FR37–FR39 are done. FR40 is a bounded owner-metadata and privacy-safe UTF-8 text/CSV/Markdown/HTML/PDF/DOCX/PPTX/XLSX token-search foundation with dimension-token support and an opt-in bounded PNG/JPEG Tesseract OCR adapter; deployment-approved OCR binaries, other binary extraction, and exhaustive indexing remain pending. FR41/FR54 now have an opt-in owner-filtered Qdrant projection/retrieval boundary; FR41 additionally requires the Profile `DOCUMENTS` consent category, pins summaries to one latest document version, and returns source chunk IDs. Reviewed model/embedding deployment, production Qdrant, and provider-backed generation remain partial/pending.
+- **Status:** FR37–FR39 are done. FR40 is a bounded owner-metadata and privacy-safe UTF-8 text/CSV/Markdown/HTML/PDF/DOCX/PPTX/XLSX token-search foundation with dimension-token support and an opt-in bounded PNG/JPEG Tesseract OCR adapter; deployment-approved OCR binaries, other binary extraction, and exhaustive indexing remain pending. FR54 has opt-in owner/tenant-filtered Qdrant retrieval, a current Vault source check, and labeled extractive answers. FR41 requires the Profile `DOCUMENTS` consent category, pins summaries to one latest document version, and returns source chunk IDs. Reviewed model/embedding deployment, production Qdrant, and provider-backed generation remain partial/pending.
 - **Implementation notes:** Depends on Epic 1, Epic 8 (FR42), and Epic 10 (FR41, FR54). Upload/metadata/search (FR37–40) can ship as the epic's first stories without waiting on AI or blockchain; FR41/FR42/FR54 are later stories within this same epic once their dependencies exist.
 
 ### Story 11.1: Secure document upload [DONE]
@@ -2101,6 +2101,10 @@ So that the AI assistant can use my knowledge without mixing it with another use
 **Given** vector search or source storage is unavailable
 **When** the question is processed
 **Then** the assistant refuses unsupported claims and returns a safe degraded response with dependency telemetry.
+
+**Implementation:** Qdrant returns candidate coordinates. Vault authorizes the current source and
+reconstructs bounded excerpts from the private object. The assistant labels excerpts with source
+IDs and discloses insufficient evidence. See [ADR-033](adr/ADR-033-bounded-qdrant-document-grounding.md).
 
 ### Epic 12: Video Coaching & Journaling
 

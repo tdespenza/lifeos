@@ -24,6 +24,8 @@ import java.util.UUID;
 
 /** Holds an origin's exclusive ownership and its non-secret durable session marker. */
 final class SessionOwnership implements AutoCloseable {
+    private static final String ALREADY_OPEN = "A LifeOS window is already open for this server. "
+            + "Return to that window, or close it before trying again.";
     private static final Set<PosixFilePermission> DIRECTORY_MODE = PosixFilePermissions.fromString("rwx------");
     private static final Set<PosixFilePermission> FILE_MODE = PosixFilePermissions.fromString("rw-------");
     private final Path directory;
@@ -79,12 +81,12 @@ final class SessionOwnership implements AutoCloseable {
             validate(lockPath, parent, windows, false);
             channel = FileChannel.open(lockPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
             FileLock lock = channel.tryLock();
-            if (lock == null) throw new IOException("Another LifeOS instance owns this origin");
+            if (lock == null) throw new IOException(ALREADY_OPEN);
             return new SessionOwnership(directory, namespace, windows, channel, lock);
         } catch (IOException | RuntimeException exception) {
             if (channel != null) channel.close();
             if (exception instanceof OverlappingFileLockException) {
-                throw new IOException("Another LifeOS instance owns this origin", exception);
+                throw new IOException(ALREADY_OPEN, exception);
             }
             throw exception;
         }

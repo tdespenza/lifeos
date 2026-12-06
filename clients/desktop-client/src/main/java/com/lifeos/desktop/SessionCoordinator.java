@@ -202,22 +202,27 @@ final class SessionCoordinator implements AutoCloseable {
         return new Logout(invalidated, revoked, deleteCredential(), sessionId, false);
     }
 
-    synchronized Logout retrieveLogoutReference() throws IOException {
-        SessionOwnership.Marker marker = requirePendingReference();
-        UUID reference;
+    synchronized UUID retrieveLogoutReference() throws IOException {
+        return readLogoutReference(requirePendingReference());
+    }
+
+    private UUID readLogoutReference(SessionOwnership.Marker marker) throws IOException {
         try {
-            reference = matchingRecord(marker).sessionId;
+            return matchingRecord(marker).sessionId;
         } catch (StorageUnavailable unavailable) {
             throw new IOException(UNAVAILABLE_GUIDANCE);
         } catch (IOException invalidRecord) {
             throw new IOException("No signed-out session reference is available in the credential store.");
         }
-        return clearPendingReference(reference);
     }
 
-    synchronized Logout discardLogoutReference() throws IOException {
-        requirePendingReference();
-        return clearPendingReference(null);
+    synchronized Logout completeLogoutReference(UUID copiedReference) throws IOException {
+        SessionOwnership.Marker marker = requirePendingReference();
+        if (copiedReference != null && !copiedReference.equals(readLogoutReference(marker))) {
+            throw new IOException("The saved session reference has changed.");
+        }
+        ownership.write(SessionOwnership.Phase.PENDING, UUID.randomUUID());
+        return new Logout(true, false, deleteCredential(), copiedReference, false);
     }
 
     private SessionOwnership.Marker requirePendingReference() throws IOException {
@@ -226,11 +231,6 @@ final class SessionCoordinator implements AutoCloseable {
             throw new IOException("No signed-out session reference is available.");
         }
         return marker;
-    }
-
-    private Logout clearPendingReference(UUID reference) throws IOException {
-        ownership.write(SessionOwnership.Phase.PENDING, UUID.randomUUID());
-        return new Logout(true, false, deleteCredential(), reference, false);
     }
 
     private boolean deleteCredential() {
@@ -464,9 +464,10 @@ final class SessionCoordinator implements AutoCloseable {
 
     static final class SessionCapacityReached extends Unchanged {
         SessionCapacityReached() {
-            super("Your account cannot open another session. Use the guide to revoke a session you choose. "
+            super("Your account cannot open another session. Resume an existing session and use the guide to revoke a session. "
                     + "Keep any usable access token until revocation is confirmed. "
-                    + "Contact your LifeOS administrator if you have no usable session.");
+                    + "If you have no usable session, retry after one expires. "
+                    + "Contact your LifeOS administrator if the limit persists.");
         }
     }
 

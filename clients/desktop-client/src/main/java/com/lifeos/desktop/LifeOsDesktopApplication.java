@@ -22,12 +22,16 @@ import javafx.collections.FXCollections;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
+import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonBar;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
+import javafx.scene.control.ScrollPane;
 import javafx.scene.control.TextField;
 import javafx.scene.control.TextInputDialog;
 import javafx.scene.input.Clipboard;
@@ -35,6 +39,7 @@ import javafx.scene.input.ClipboardContent;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
 import javafx.util.Duration;
@@ -44,7 +49,7 @@ public final class LifeOsDesktopApplication extends Application {
     private static final ObjectMapper JSON = new ObjectMapper();
     // The versioned procedure works for preview builds and remains available after the review branch is removed.
     private static final String CLIENT_GUIDE = "https://github.com/tdespenza/lifeos/blob/"
-            + "40f3f8ab99548dc2f5e7b128f2a847b988da9fcf/docs/clients.md";
+            + "7c518c235c9dade42af337cc0ee5acef64cbbe44/docs/clients.md";
     private final ExecutorService worker = Executors.newSingleThreadExecutor(
             Thread.ofPlatform().daemon().name("LifeOS session").factory());
     private final Timeline maintenance = new Timeline(new KeyFrame(Duration.seconds(1), event -> maintainSession()));
@@ -92,6 +97,8 @@ public final class LifeOsDesktopApplication extends Application {
     private void start(Stage primaryStage, SessionWork<SessionCoordinator> open) {
         stage = primaryStage;
         stage.setTitle("LifeOS");
+        stage.setMinWidth(360);
+        stage.setMinHeight(340);
         stage.setOnCloseRequest(event -> {
             if (signingOut) event.consume();
         });
@@ -236,7 +243,9 @@ public final class LifeOsDesktopApplication extends Application {
         card.getChildren().add(status);
         card.getChildren().add(capacityGuide);
         if (logout != null && !logout.revoked()) {
-            if (logout.sessionId() != null) card.getChildren().add(sessionReference(logout.sessionId()));
+            if (logout.sessionId() != null) {
+                card.getChildren().add(sessionReference(logout.sessionId(), status, () -> { }));
+            }
             card.getChildren().add(logoutGuide());
         }
         card.getChildren().add(submit);
@@ -280,30 +289,39 @@ public final class LifeOsDesktopApplication extends Application {
         VBox centered = new VBox(card);
         centered.setAlignment(Pos.CENTER);
         centered.setPadding(new Insets(24));
-        stage.setScene(new Scene(centered, 760, 480));
+        ScrollPane scroll = new ScrollPane(centered);
+        scroll.setFitToWidth(true);
+        scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        stage.setScene(new Scene(scroll, 760, 480));
     }
 
     private static void setAuthenticationStatus(Label status, String message, boolean error) {
         status.setText(message == null ? "" : message);
+        status.setMinHeight(Region.USE_PREF_SIZE);
         Label indicator = error ? new Label("Error") : null;
         if (indicator != null) indicator.setId("authentication-error");
         status.setGraphic(indicator);
     }
 
-    private static HBox sessionReference(UUID reference) {
+    private static VBox sessionReference(UUID reference, Label status, Runnable onCopied) {
         TextField field = new TextField(reference.toString());
         field.setId("session-reference");
         field.setEditable(false);
         field.setAccessibleText("Session reference");
         Button copy = new Button("Copy session reference");
         copy.setId("copy-session-reference");
+        copy.setMinWidth(Region.USE_PREF_SIZE);
         copy.setOnAction(event -> {
             ClipboardContent content = new ClipboardContent();
             content.putString(field.getText());
-            Clipboard.getSystemClipboard().setContent(content);
+            if (Clipboard.getSystemClipboard().setContent(content)) {
+                onCopied.run();
+            } else {
+                setAuthenticationStatus(status, "Could not copy the session reference. Try again.", true);
+                status.requestFocus();
+            }
         });
-        HBox.setHgrow(field, Priority.ALWAYS);
-        return new HBox(8, field, copy);
+        return new VBox(8, field, copy);
     }
 
     private void showWorkspace(long generation) {
@@ -375,6 +393,10 @@ public final class LifeOsDesktopApplication extends Application {
     }
 
     private void showReferenceRecovery() {
+        showReferenceRecovery(null);
+    }
+
+    private void showReferenceRecovery(UUID reference) {
         hideWorkspace();
         Label title = new Label("Signed out on this desktop.");
         title.setId("local-sign-out-result");
@@ -382,35 +404,68 @@ public final class LifeOsDesktopApplication extends Application {
         status.setId("authentication-status");
         status.setWrapText(true);
         status.setFocusTraversable(true);
-        setAuthenticationStatus(status, "Remote sign-out could not be confirmed. Unlock your system credential store, "
-                + "then retrieve the session reference. Discarding the reference leaves the remote session active.", true);
+        String nextStep = reference == null ? "Unlock your system credential store, then retrieve the session reference."
+                : "Copy the reference for remote revocation. It remains available here until you copy or discard it.";
+        setAuthenticationStatus(status, "Remote sign-out could not be confirmed. " + nextStep, true);
         var busy = new javafx.beans.property.SimpleBooleanProperty();
-        Button retrieve = referenceAction("Retrieve session reference", "retrieve-session-reference",
-                session::retrieveLogoutReference, status, busy);
-        Button discard = referenceAction("Discard session reference", "discard-session-reference",
-                session::discardLogoutReference, status, busy);
-        showCard(new VBox(12, title, status, new HBox(8, retrieve, discard), logoutGuide()));
+        VBox card = new VBox(12, title, status);
+        if (reference == null) {
+            Button retrieve = new Button("Retrieve session reference");
+            retrieve.setId("retrieve-session-reference");
+            retrieve.disableProperty().bind(busy);
+            retrieve.setOnAction(event -> resolveReference(session::retrieveLogoutReference, this::showReferenceRecovery,
+                    status, busy));
+            card.getChildren().add(retrieve);
+        } else {
+            VBox copy = sessionReference(reference, status, () -> resolveReference(
+                    () -> session.completeLogoutReference(reference), this::showLogoutResult, status, busy));
+            copy.disableProperty().bind(busy);
+            card.getChildren().add(copy);
+        }
+        Button discard = new Button("Discard session reference");
+        discard.setId("discard-session-reference");
+        discard.disableProperty().bind(busy);
+        discard.setOnAction(event -> {
+            if (confirmDiscardReference()) {
+                resolveReference(() -> session.completeLogoutReference(null), this::showDiscardedReference, status, busy);
+            }
+        });
+        card.getChildren().addAll(discard, logoutGuide());
+        showCard(card);
         status.requestFocus();
     }
 
-    private Button referenceAction(String text, String id, SessionWork<SessionCoordinator.Logout> action, Label status,
+    private boolean confirmDiscardReference() {
+        var discard = new ButtonType("Discard reference", ButtonBar.ButtonData.OK_DONE);
+        var dialog = new Alert(Alert.AlertType.CONFIRMATION,
+                "This desktop will permanently lose the session reference. The remote session may still be active.",
+                ButtonType.CANCEL, discard);
+        dialog.initOwner(stage);
+        dialog.setTitle("LifeOS");
+        dialog.setHeaderText("Discard session reference?");
+        ((Button) dialog.getDialogPane().lookupButton(discard)).setDefaultButton(false);
+        ((Button) dialog.getDialogPane().lookupButton(ButtonType.CANCEL)).setDefaultButton(true);
+        return dialog.showAndWait().filter(discard::equals).isPresent();
+    }
+
+    private void showDiscardedReference(SessionCoordinator.Logout result) {
+        String status = "Session reference discarded. Remote sign-out remains unconfirmed.";
+        if (!result.deleted()) status += " Restore access to your credential store before signing in again.";
+        showAuthentication("Signed out on this desktop.", status, null, result);
+    }
+
+    private <T> void resolveReference(SessionWork<T> action, Consumer<T> complete, Label status,
             javafx.beans.property.BooleanProperty busy) {
-        Button button = new Button(text);
-        button.setId(id);
-        button.disableProperty().bind(busy);
-        button.setOnAction(event -> {
-            busy.set(true);
-            run(action, (result, failure) -> {
-                if (failure == null) {
-                    showLogoutResult(result);
-                } else {
-                    setAuthenticationStatus(status, failure.getMessage(), true);
-                    status.requestFocus();
-                    busy.set(false);
-                }
-            });
+        busy.set(true);
+        run(action, (result, failure) -> {
+            if (failure == null) {
+                complete.accept(result);
+            } else {
+                setAuthenticationStatus(status, failure.getMessage(), true);
+                status.requestFocus();
+                busy.set(false);
+            }
         });
-        return button;
     }
 
     private Hyperlink logoutGuide() {

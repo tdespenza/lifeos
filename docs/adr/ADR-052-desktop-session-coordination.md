@@ -83,8 +83,8 @@ to ordinary files or logs.
 When the vault cannot be read during sign-out and no reference is in memory,
 a durable reference-only marker keeps the matching record in the vault and
 blocks refresh, sign-in, and account creation across restarts. After unlocking,
-the user can retrieve the exact reference. They can also explicitly discard
-it. Both actions clear the reference-only marker and attempt to delete the
+the user can display the exact reference. Copying it successfully or explicitly
+discarding it clears the reference-only marker and attempts to delete the
 record before exposing sign-in. Neither action contacts Identity.
 
 ## Consequences

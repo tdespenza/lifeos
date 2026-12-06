@@ -215,7 +215,10 @@ class SessionCoordinatorTest {
             assertEquals(1, identity.logins);
             assertEquals(0, identity.refreshes);
             assertTrue(identity.revocations.isEmpty());
-            assertEquals(identity.id, session.retrieveLogoutReference().sessionId());
+            UUID reference = session.retrieveLogoutReference();
+            assertEquals(identity.id, reference);
+            assertEquals(referenceOnly, ownership.read());
+            assertEquals(reference, session.completeLogoutReference(reference).sessionId());
             assertFalse(session.resume());
             session.login("u", "p", "", false);
             assertTrue(session.canDisplay(session.generation()));
@@ -233,7 +236,7 @@ class SessionCoordinatorTest {
             assertThrows(SessionCoordinator.Unchanged.class, session::resume);
             assertTrue(session.beginLogout().get().referencePending());
             assertTrue(session.beginLogout().get().referencePending());
-            assertFalse(session.discardLogoutReference().referencePending());
+            assertFalse(session.completeLogoutReference(null).referencePending());
             assertThrows(IOException.class, session::retrieveLogoutReference);
             store.unavailable = false;
             assertFalse(session.resume());

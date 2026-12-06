@@ -34,6 +34,7 @@ import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
+import javafx.scene.control.ScrollPane;
 import javafx.scene.control.TextField;
 import javafx.scene.input.Clipboard;
 import javafx.stage.Stage;
@@ -50,7 +51,7 @@ import org.junit.jupiter.api.io.TempDir;
 class MacDesktopJourneyTest {
     private static final ApiOrigin ORIGIN = origin(DesktopTlsFixture.HOST);
     private static final URI CLIENT_GUIDE = URI.create("https://github.com/tdespenza/lifeos/blob/"
-            + "40f3f8ab99548dc2f5e7b128f2a847b988da9fcf/docs/clients.md");
+            + "7c518c235c9dade42af337cc0ee5acef64cbbe44/docs/clients.md");
     private static final String PROTECTED_RECORD = "Synthetic workspace record";
     private static final byte[] KEYCHAIN_PASSWORD = "synthetic-keychain".getBytes(StandardCharsets.US_ASCII);
     @TempDir Path scratch;
@@ -89,6 +90,7 @@ class MacDesktopJourneyTest {
                 assertEquals(1, fixture.logins.get());
                 assertEquals(0, fixture.refreshes.get());
                 assertEquals(1, fixture.mutations.get());
+                bootAndExit("second-instance");
                 first.crash();
             }
             assertStored(keychain, DesktopTlsFixture.REFRESH);
@@ -202,6 +204,9 @@ class MacDesktopJourneyTest {
                     startup.finish();
                 }
                 check(Keychains.INSTANCE.SecKeychainUnlock(locked, KEYCHAIN_PASSWORD.length, KEYCHAIN_PASSWORD, (byte) 1));
+                try (var preview = new Run("reference-preview", lockedPath)) {
+                    preview.finish();
+                }
                 try (var reopened = new Run("locked-reopen", lockedPath)) {
                     reopened.finish();
                 }
@@ -384,7 +389,8 @@ class MacDesktopJourneyTest {
             });
             try {
                 switch (action) {
-                    case "resume", "end-saved", "signed-out", "locked-startup", "empty-locked", "locked-reopen" -> { }
+                    case "resume", "end-saved", "signed-out", "locked-startup", "empty-locked", "locked-reopen",
+                            "reference-preview", "second-instance" -> { }
                     default -> signIn(stage, action.equals("register"), "synthetic-password");
                 }
                 switch (action) {
@@ -402,12 +408,19 @@ class MacDesktopJourneyTest {
                     }
                     case "save", "save-for-locked-startup" -> awaitWorkspace(stage);
                     case "signed-out" -> awaitAuthentication(stage, false, false);
+                    case "second-instance" -> await(() -> fx(() -> {
+                        var scene = stage.getScene();
+                        return scene.lookup("#authentication-status") instanceof Label status
+                                && status.getText().contains("Return to that window")
+                                && !usableButton(scene, "#sign-in");
+                    }));
                     case "capacity" -> {
                         awaitAuthentication(stage, false, true);
                         if (!fx(() -> {
                             String status = ((Label) stage.getScene().lookup("#authentication-status")).getText();
                             return status.contains("another session") && status.contains("access token")
-                                    && status.contains("revocation is confirmed") && status.contains("administrator");
+                                    && status.contains("revocation is confirmed") && status.contains("expires")
+                                    && status.contains("administrator");
                         })) throw new AssertionError("Session capacity did not explain how to free a slot or get help");
                         verifyGuide(stage, "#session-capacity-guide", "free-a-session-slot", openedDocument);
                     }
@@ -439,12 +452,19 @@ class MacDesktopJourneyTest {
                             assertStoreGuidance(stage);
                         }
                     }
-                    case "locked-reopen" -> {
+                    case "locked-reopen", "reference-preview" -> {
                         awaitDeferredReference(stage);
                         verifyGuide(stage, "#remote-logout-guide", "remote-logout-recovery", openedDocument);
+                        if (action.equals("reference-preview")) cancelReferenceDiscard(stage);
                         fire(stage, "#retrieve-session-reference");
                         await(() -> fx(() -> usableButton(stage.getScene(), "#copy-session-reference")));
-                        copySessionReference(stage);
+                        if (action.equals("locked-reopen")) {
+                            verifyNarrowRecovery(stage);
+                            copySessionReference(stage);
+                            awaitAuthentication(stage, false, true);
+                        } else if (fx(() -> stage.getScene().lookup("#sign-in") != null)) {
+                            throw new AssertionError("Viewing the reference enabled sign-in before copying or discarding");
+                        }
                     }
                     case "logout", "remote-logout", "logout-delete-fails" -> {
                         awaitWorkspace(stage);
@@ -602,6 +622,33 @@ class MacDesktopJourneyTest {
                 }
                 return null;
             });
+        }
+
+        private static void verifyNarrowRecovery(Stage stage) throws InterruptedException {
+            fx(() -> {
+                stage.setWidth(360);
+                stage.setHeight(340);
+                return null;
+            });
+            await(() -> fx(() -> {
+                var scene = stage.getScene();
+                if (scene.getWidth() > 365 || !(scene.getRoot() instanceof ScrollPane scroll)) return false;
+                var copy = (Button) scene.lookup("#copy-session-reference");
+                var status = (Label) scene.lookup("#authentication-status");
+                return scroll.getContent().getBoundsInLocal().getHeight() > scroll.getViewportBounds().getHeight()
+                        && copy.getWidth() >= copy.prefWidth(-1) && status.getHeight() >= status.prefHeight(status.getWidth());
+            }));
+        }
+
+        private static void cancelReferenceDiscard(Stage stage) throws InterruptedException {
+            Platform.runLater(() -> ((Button) stage.getScene().lookup("#discard-session-reference")).fire());
+            await(() -> fx(() -> {
+                var pane = findDialog(stage, "Discard session reference?");
+                if (pane.isEmpty()) return false;
+                ((Button) pane.get().lookupButton(ButtonType.CANCEL)).fire();
+                return true;
+            }));
+            awaitDeferredReference(stage);
         }
 
         private static void assertStoreGuidance(Stage stage) {

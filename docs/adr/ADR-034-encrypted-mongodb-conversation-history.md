@@ -23,8 +23,10 @@ content and returns a fail-closed `503` for history reads. When enabled, the Mon
   conversation scope needed for reads;
 - enforces a maximum of 100 entries (configurable within a hard bound), a 32 KiB message limit,
   and TTL retention (30 days by default);
-- never sends the bearer, raw prompt, or raw output to MongoDB, and writes the PII-redacted prompt
-  rather than the original request;
+- appends the PII-redacted prompt and encrypted completion only after the PostgreSQL generation
+  audit commits, with a separate audit record for subsequent history failures;
+- carries the existing Mongo document identity internally so the summary audit can identify the
+  messages that contributed to the bounded transcript;
 - exposes only an owner-scoped history endpoint and uses the same generic unavailable response for
   disabled, unreachable, or invalid storage.
 

@@ -162,7 +162,7 @@ provider/ledger operation. Only the specific capabilities that are actually impl
 - FR56: Generate financial insights [PARTIAL — AI exposes a bounded owner-scoped Finance aggregate projection with deterministic categories and limitations; provider-backed explanations and forecasts remain unavailable]
 - FR57: Summarize sessions/journals [PARTIAL — consent-gated, bounded Profile journal projection and deterministic digest are implemented; Media now exposes a bounded deterministic post-session artifact and explicit TaskGoal confirmation path, while provider deployment remains]
 - FR58: Support AI tool-calling to take actions on the user's behalf [PARTIAL — confirmed, idempotent DRAFT_TASK and DRAFT_GOAL execution plus a privacy-minimized confirmation ledger are implemented through Task/Goal; DRAFT_FINANCIAL_NOTE is a confirmed non-mutating proposal pending a Finance destination contract]
-- FR59: Log every AI decision for auditability (prompt template id, retrieved context ids, model provider/name, output summary, confidence score, safety flags) [PARTIAL — immutable redacted audit facts now include deterministic anchor-ready SHA-256 commitments; no live provider decision exists]
+- FR59: Log every AI decision for auditability (prompt template id, retrieved context ids, model provider/name, output summary, confidence score, safety flags) [IMPLEMENTED for current assistant paths — correlation-linked redacted decisions and operator investigation; production validation pending]
 
 #### Algorithm Engine Service
 
@@ -378,7 +378,7 @@ The baseline UX contract is in [`docs/ux-designs/DESIGN.md`](ux-designs/DESIGN.m
 - FR56: Epic 10 - Financial insights (consumes Epic 7)
 - FR57: Epic 10 - Session/journal summaries
 - FR58: Epic 10 - AI tool-calling
-- FR59: Epic 10 - AI decision audit logging [PARTIAL — current redacted audit facts only]
+- FR59: Epic 10 - AI decision audit logging [IMPLEMENTED for current assistant paths; production validation pending]
 - FR60: Epic 9 - Reusable algorithm implementations [DONE]
 - FR61: Epic 9 - Algorithm benchmarking [DONE — smoke benchmark, not a capacity result]
 - FR62: Epic 9 - Interview-practice examples [DONE]
@@ -1820,9 +1820,9 @@ So that I can explain both implementation and system context.
 Users get an AI assistant that gives goal-planning recommendations, financial insights, and session summaries, with every AI decision logged for auditability.
 
 - **FRs covered:** FR53, FR55, FR56, FR57, FR58, FR59
-- **Status:** FR53 and the redacted audit/safety foundation for FR59 are partial: the authenticated
-  conversation surface, bounded provider SPI, and fail-closed audit behavior exist, but no model
-  provider or production deployment is present. New audit rows also persist deterministic
+- **Status:** FR59 covers current assistant decision paths with correlation-linked, redacted audit
+  rows and an authorized operator investigation query. FR53 and production model, retrieval, and
+  deployment validation remain partial. New audit rows also persist deterministic
   anchor-ready SHA-256 commitments and a transactional hash-only outbox envelope; the opt-in leased
   Kafka relay and Trust Ledger projection are implemented, while ACL/retention and the external
   anchor workflow for FR67 remain pending. FR55 has a deterministic owner-scoped task/goal

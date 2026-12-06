@@ -1,14 +1,17 @@
 package com.lifeos.assistant.recommendation;
 
+import com.lifeos.assistant.audit.AssistantAuditDecision;
 import com.lifeos.assistant.audit.AssistantAuditOutcome;
-import com.lifeos.assistant.audit.AssistantAuditRecord;
+import com.lifeos.assistant.audit.AssistantAuditRecord.ContextId;
+import com.lifeos.assistant.audit.AssistantAuditRecord.ContextState;
+import com.lifeos.assistant.audit.AssistantAuditRecord.Output;
+import com.lifeos.assistant.audit.AssistantAuditRecord.Template;
+import com.lifeos.assistant.audit.AssistantAuditRecord.ToolState;
 import com.lifeos.assistant.audit.AssistantAuditRequestKind;
 import com.lifeos.assistant.audit.AssistantAuditService;
 import com.lifeos.assistant.authorization.AssistantSubject;
-import com.lifeos.assistant.observability.RequestContext;
 import com.lifeos.assistant.tool.AssistantTaskGoalClient;
-import com.lifeos.assistant.tool.AssistantTaskToolDeniedException;
-import com.lifeos.assistant.tool.AssistantTaskToolUnavailableException;
+import com.lifeos.assistant.tool.AssistantTaskToolException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
@@ -33,40 +36,44 @@ public class AssistantRecommendationService {
     }
 
     public List<Recommendation> recommend(AssistantSubject subject, Integer requestedMaxResults) {
-        int maxResults = requestedMaxResults == null ? DEFAULT_MAX_RESULTS : requestedMaxResults;
-        if (maxResults < 1 || maxResults > MAX_RESULTS) {
-            throw new AssistantRecommendationUnavailableException();
-        }
-        long started = System.nanoTime();
-        AssistantTaskGoalClient.PlanningSnapshot snapshot;
-        try {
-            snapshot = taskGoalClient.planningSnapshot(subject, Math.max(maxResults, MAX_RESULTS));
-        } catch (AssistantTaskToolDeniedException exception) {
-            audit(subject, AssistantAuditOutcome.TOOL_REJECTED, "PLANNING_DENIED", List.of(), started, 0);
-            throw new AssistantRecommendationDeniedException();
-        } catch (AssistantTaskToolUnavailableException exception) {
-            audit(subject, AssistantAuditOutcome.PROVIDER_FAILED, "PLANNING_UNAVAILABLE", List.of(), started, 0);
-            throw new AssistantRecommendationUnavailableException(exception);
-        }
-        if (snapshot == null || snapshot.facts() == null) {
-            audit(subject, AssistantAuditOutcome.PROVIDER_FAILED, "PLANNING_UNAVAILABLE", List.of(), started, 0);
-            throw new AssistantRecommendationUnavailableException();
-        }
-        Instant now = Instant.now();
-        List<Recommendation> recommendations = snapshot.facts().stream()
-                .filter(fact -> fact != null && fact.resourceId() != null && fact.title() != null)
-                .sorted(priorityOrder(now))
-                .limit(maxResults)
-                .map(fact -> toRecommendation(fact, now))
-                .toList();
-        audit(
-                subject,
-                AssistantAuditOutcome.ALLOWED,
-                recommendations.isEmpty() ? "NO_ACTIONABLE_ITEMS" : "GOAL_RECOMMENDATIONS",
-                recommendations.stream().map(Recommendation::resourceId).toList(),
-                started,
-                recommendations.stream().mapToInt(recommendation -> recommendation.title().length()).sum());
-        return recommendations;
+        var decision = new AssistantAuditDecision(auditService, AssistantAuditRequestKind.GENERATION_REQUEST,
+                Template.RECOMMENDATIONS, subject.accountId(), null);
+        decision.context(ContextState.NOT_REACHED);
+        return decision.run(() -> {
+            int maxResults = requestedMaxResults == null ? DEFAULT_MAX_RESULTS : requestedMaxResults;
+            if (maxResults < 1 || maxResults > MAX_RESULTS) {
+                decision.failure(AssistantAuditOutcome.INVALID_REQUEST);
+                throw new AssistantRecommendationUnavailableException();
+            }
+            decision.context(ContextState.UNAVAILABLE);
+            AssistantTaskGoalClient.PlanningSnapshot snapshot;
+            try {
+                snapshot = taskGoalClient.planningSnapshot(subject, MAX_RESULTS);
+            } catch (AssistantTaskToolException exception) {
+                if (exception.disposition() == ToolState.DENIED) {
+                    throw new AssistantRecommendationDeniedException();
+                }
+                throw new AssistantRecommendationUnavailableException(exception);
+            }
+            if (snapshot == null || snapshot.facts() == null || snapshot.facts().size() > MAX_RESULTS) {
+                throw new AssistantRecommendationUnavailableException();
+            }
+            Instant now = Instant.now();
+            var candidates = snapshot.facts().stream()
+                    .filter(fact -> fact != null && fact.resourceId() != null && fact.title() != null)
+                    .toList();
+            decision.context(candidates.stream().map(fact -> new ContextId(fact.resourceId(), null)).toList());
+            List<Recommendation> recommendations = candidates.stream()
+                    .sorted(priorityOrder(now))
+                    .limit(maxResults)
+                    .map(fact -> toRecommendation(fact, now))
+                    .toList();
+            decision.returnedContext(recommendations.stream().map(Recommendation::resourceId).toList());
+            decision.localResult("deterministic-planner", "priority-deadline-ranker-v1",
+                    recommendations.isEmpty() ? Output.NO_ACTIONABLE_ITEMS : Output.GOAL_RECOMMENDATIONS,
+                    recommendations.stream().mapToInt(recommendation -> recommendation.title().length()).sum());
+            return recommendations;
+        });
     }
 
     private static Comparator<AssistantTaskGoalClient.PlanningFact> priorityOrder(Instant now) {
@@ -97,43 +104,6 @@ public class AssistantRecommendationService {
         }
         return new Recommendation(
                 fact.resourceType(), fact.resourceId(), fact.title(), reason, fact.priority(), fact.dueAt());
-    }
-
-    private void audit(
-            AssistantSubject subject,
-            AssistantAuditOutcome outcome,
-            String summary,
-            List<UUID> sourceIds,
-            long started,
-            int outputCharacters) {
-        String correlationId = RequestContext.CORRELATION_ID.isBound()
-                ? RequestContext.CORRELATION_ID.get()
-                : "unbound";
-        String contextIds = sourceIds.isEmpty()
-                ? "NONE"
-                : sourceIds.stream().limit(12).map(UUID::toString).reduce((left, right) -> left + "," + right).orElse("NONE");
-        auditService.record(new AssistantAuditRecord(
-                null,
-                subject.accountId(),
-                AssistantAuditRequestKind.GENERATION_REQUEST,
-                outcome,
-                "assistant-goal-planning-recommendations-v1",
-                "goal-planning",
-                13,
-                7,
-                0,
-                contextIds,
-                "NONE",
-                "deterministic-planner",
-                "priority-deadline-ranker-v1",
-                summary,
-                null,
-                outputCharacters,
-                null,
-                "NONE",
-                "NOT_REQUESTED",
-                Math.max(0L, (System.nanoTime() - started) / 1_000_000L),
-                correlationId));
     }
 
     public record Recommendation(

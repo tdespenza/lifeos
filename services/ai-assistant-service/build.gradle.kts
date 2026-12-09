@@ -1,7 +1,14 @@
+import info.solidsoft.gradle.pitest.PitestPluginExtension
+
 plugins {
     java
     id("org.springframework.boot")
     id("io.spring.dependency-management")
+}
+
+extensions.configure<PitestPluginExtension> {
+    // The integration suite runs production Flyway DDL. Avoid starting PostgreSQL again for mutation workers.
+    excludedTestClasses.add("com.lifeos.assistant.migration.AssistantPostgresAuditMigrationTest")
 }
 
 dependencies {

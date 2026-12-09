@@ -1,14 +1,17 @@
 package com.lifeos.assistant.analytics;
 
+import com.lifeos.assistant.audit.AssistantAuditDecision;
 import com.lifeos.assistant.audit.AssistantAuditOutcome;
-import com.lifeos.assistant.audit.AssistantAuditRecord;
+import com.lifeos.assistant.audit.AssistantAuditRecord.ContextState;
+import com.lifeos.assistant.audit.AssistantAuditRecord.Output;
+import com.lifeos.assistant.audit.AssistantAuditRecord.Template;
 import com.lifeos.assistant.audit.AssistantAuditRequestKind;
 import com.lifeos.assistant.audit.AssistantAuditService;
 import com.lifeos.assistant.authorization.AssistantSubject;
 import com.lifeos.assistant.journal.AssistantJournalClient;
-import com.lifeos.assistant.observability.RequestContext;
+import com.lifeos.assistant.journal.AssistantJournalDeniedException;
+import com.lifeos.assistant.journal.AssistantJournalUnavailableException;
 import java.util.List;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /** Maps bounded Analytics insights into deterministic, non-mutating assistant recommendations. */
@@ -18,7 +21,6 @@ public class AssistantAnalyticsRecommendationService {
     private final AssistantJournalClient profileClient;
     private final AssistantAuditService auditService;
 
-    @Autowired
     public AssistantAnalyticsRecommendationService(
             AssistantAnalyticsClient client,
             AssistantJournalClient profileClient,
@@ -28,35 +30,49 @@ public class AssistantAnalyticsRecommendationService {
         this.auditService = auditService;
     }
 
-    AssistantAnalyticsRecommendationService(AssistantAnalyticsClient client, AssistantAuditService auditService) {
-        this(client, null, auditService);
+    public AnalyticsRecommendations recommend(AssistantSubject subject, Integer requestedPeriodDays) {
+        var decision = new AssistantAuditDecision(auditService, AssistantAuditRequestKind.GENERATION_REQUEST,
+                Template.ANALYTICS, subject.accountId(), null);
+        decision.context(ContextState.NOT_REACHED);
+        return decision.run(() -> {
+            int periodDays = requestedPeriodDays == null ? 30 : requestedPeriodDays;
+            if (periodDays < 1 || periodDays > 90) {
+                decision.failure(AssistantAuditOutcome.INVALID_REQUEST);
+                throw new AssistantAnalyticsUnavailableException();
+            }
+            requireConsent(subject);
+            decision.context(ContextState.UNAVAILABLE);
+            AssistantAnalyticsClient.AnalyticsSnapshot snapshot = client.insights(subject, periodDays);
+            if (snapshot == null || snapshot.insights() == null || snapshot.limitations() == null) {
+                throw new AssistantAnalyticsUnavailableException();
+            }
+            List<Recommendation> recommendations = snapshot.insights().stream()
+                    .map(insight -> new Recommendation(
+                            insight.key(), message(insight), insight.score(), insight.evidenceKeys(), periodDays))
+                    .toList();
+            decision.context(ContextState.AGGREGATE);
+            decision.localResult("deterministic-analytics-insights", "bounded-analytics-v1",
+                    Output.ANALYTICS_RECOMMENDATIONS, 0);
+            return new AnalyticsRecommendations(recommendations, snapshot.truncated(), snapshot.limitations());
+        });
     }
 
-    public AnalyticsRecommendations recommend(AssistantSubject subject, Integer requestedPeriodDays) {
-        int periodDays = requestedPeriodDays == null ? 30 : requestedPeriodDays;
-        if (periodDays < 1 || periodDays > 90) throw new AssistantAnalyticsUnavailableException();
+    private void requireConsent(AssistantSubject subject) {
         try {
-            if (profileClient != null) {
-                AssistantJournalClient.PersonalizationSnapshot consent = profileClient.personalization(subject);
-                if (!consent.consentGranted()
-                        || !consent.personalizationEnabled()
-                        || !consent.allowedContextCategories().contains("ANALYTICS")) {
-                    throw new AssistantAnalyticsDeniedException();
-                }
+            var consent = profileClient.personalization(subject);
+            if (consent == null || consent.allowedContextCategories() == null) {
+                throw new AssistantAnalyticsUnavailableException();
             }
-            AssistantAnalyticsClient.AnalyticsSnapshot snapshot = client.insights(subject, periodDays);
-            List<Recommendation> recommendations = snapshot.insights().stream()
-                    .map(i -> new Recommendation(i.key(), message(i), i.score(), i.evidenceKeys(), periodDays))
-                    .toList();
-            auditService.record(new AssistantAuditRecord(
-                    null, subject.accountId(), AssistantAuditRequestKind.GENERATION_REQUEST, AssistantAuditOutcome.ALLOWED,
-                    "assistant-analytics-recommendations-v1", "analytics-recommendations", 0, 0, 0, "NONE", "NONE",
-                    "deterministic-analytics-insights", "bounded-analytics-v1", "ANALYTICS_RECOMMENDATIONS", null,
-                    recommendations.size(), null, "NONE", "NOT_REQUESTED", 0,
-                    RequestContext.CORRELATION_ID.isBound() ? RequestContext.CORRELATION_ID.get() : "unbound"));
-            return new AnalyticsRecommendations(recommendations, snapshot.truncated(), snapshot.limitations());
-        } catch (AssistantAnalyticsDeniedException exception) { throw exception;
-        } catch (AssistantAnalyticsUnavailableException exception) { throw exception; }
+            if (!consent.consentGranted()
+                    || !consent.personalizationEnabled()
+                    || !consent.allowedContextCategories().contains("ANALYTICS")) {
+                throw new AssistantAnalyticsDeniedException();
+            }
+        } catch (AssistantJournalDeniedException exception) {
+            throw new AssistantAnalyticsDeniedException();
+        } catch (AssistantJournalUnavailableException exception) {
+            throw new AssistantAnalyticsUnavailableException(exception);
+        }
     }
 
     private static String message(AssistantAnalyticsClient.Insight insight) {

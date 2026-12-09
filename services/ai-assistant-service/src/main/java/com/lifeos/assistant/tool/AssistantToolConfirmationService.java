@@ -5,10 +5,10 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.UUID;
-import org.springframework.stereotype.Service;
-import org.springframework.dao.DataAccessException;
-import org.springframework.transaction.TransactionTimedOutException;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionException;
 
 /** Records explicit tool confirmation without retaining title, dates, or other raw request data. */
 @Service
@@ -25,7 +25,7 @@ public class AssistantToolConfirmationService {
         this.transactions = new AssistantToolConfirmationTransactions(repository);
     }
 
-    public void confirm(
+    public UUID confirm(
             UUID conversationId,
             UUID ownerAccountId,
             AssistantToolOperation operation,
@@ -38,16 +38,19 @@ public class AssistantToolConfirmationService {
         var existing = findExisting(conversationId, ownerAccountId, keyHash);
         if (existing.isPresent()) {
             requireMatching(existing.get().getRequestFingerprint(), requestFingerprint);
-            return;
+            return existing.get().getId();
         }
         try {
-            transactions.reserve(conversationId, ownerAccountId, operation, keyHash, requestFingerprint);
+            return transactions.reserve(conversationId, ownerAccountId, operation, keyHash, requestFingerprint).getId();
         } catch (org.springframework.dao.DataIntegrityViolationException exception) {
             var winner = findExisting(conversationId, ownerAccountId, keyHash);
             if (winner.isEmpty()) {
-                throw exception;
+                throw new AssistantToolConfirmationUnavailableException(exception);
             }
             requireMatching(winner.get().getRequestFingerprint(), requestFingerprint);
+            return winner.get().getId();
+        } catch (DataAccessException | TransactionException exception) {
+            throw new AssistantToolConfirmationUnavailableException(exception);
         }
     }
 
@@ -55,7 +58,7 @@ public class AssistantToolConfirmationService {
             UUID conversationId, UUID ownerAccountId, String keyHash) {
         try {
             return transactions.findExisting(conversationId, ownerAccountId, keyHash);
-        } catch (DataAccessException | TransactionTimedOutException exception) {
+        } catch (DataAccessException | TransactionException exception) {
             throw new AssistantToolConfirmationUnavailableException(exception);
         }
     }

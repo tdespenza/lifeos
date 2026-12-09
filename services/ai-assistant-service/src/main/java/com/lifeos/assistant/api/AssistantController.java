@@ -1,6 +1,10 @@
 package com.lifeos.assistant.api;
 
+import com.lifeos.assistant.analytics.AssistantAnalyticsRecommendationService;
+import com.lifeos.assistant.audit.AssistantAuditDecision;
 import com.lifeos.assistant.audit.AssistantAuditOutcome;
+import com.lifeos.assistant.audit.AssistantAuditRecord.Template;
+import com.lifeos.assistant.audit.AssistantAuditRequestKind;
 import com.lifeos.assistant.audit.AssistantAuditService;
 import com.lifeos.assistant.authorization.AssistantAccessService;
 import com.lifeos.assistant.authorization.AssistantAuthenticationFailure;
@@ -9,15 +13,19 @@ import com.lifeos.assistant.authorization.AssistantSubject;
 import com.lifeos.assistant.conversation.AssistantConversation;
 import com.lifeos.assistant.conversation.AssistantConversationService;
 import com.lifeos.assistant.conversation.AssistantGenerationResult;
+import com.lifeos.assistant.finance.AssistantFinancialInsightService;
 import com.lifeos.assistant.history.AssistantConversationHistoryStore;
+import com.lifeos.assistant.journal.AssistantJournalSummaryService;
+import com.lifeos.assistant.recommendation.AssistantRecommendationService;
+import com.lifeos.assistant.retrieval.GroundedQuestionService;
 import com.lifeos.assistant.tool.AssistantTaskGoalClient;
 import com.lifeos.assistant.tool.AssistantToolExecutionService;
 import com.lifeos.assistant.tool.AssistantToolIdempotencyKey;
 import com.lifeos.assistant.tool.AssistantToolOperation;
 import jakarta.validation.Valid;
 import java.net.URI;
-import java.util.UUID;
 import java.util.List;
+import java.util.UUID;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.validation.annotation.Validated;
@@ -27,11 +35,6 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RestController;
-import com.lifeos.assistant.retrieval.GroundedQuestionService;
-import com.lifeos.assistant.recommendation.AssistantRecommendationService;
-import com.lifeos.assistant.finance.AssistantFinancialInsightService;
-import com.lifeos.assistant.journal.AssistantJournalSummaryService;
-import com.lifeos.assistant.analytics.AssistantAnalyticsRecommendationService;
 
 /** Public authenticated API for owner-scoped assistant conversation metadata and requests. */
 @RestController
@@ -249,8 +252,6 @@ public class AssistantController {
                     List<String> idempotencyKeys,
             @Valid @RequestBody AssistantDtos.ToolExecutionRequest request) {
         AssistantSubject subject = authenticate(authorizationHeader);
-        conversationService.readConversation(subject, conversationId);
-        String idempotencyKey = AssistantToolIdempotencyKey.requireSingle(idempotencyKeys);
         AssistantTaskGoalClient.TaskCreationResult result = toolExecutionService.execute(
                 subject,
                 conversationId,
@@ -258,7 +259,7 @@ public class AssistantController {
                 request.title(),
                 request.priority(),
                 request.dueAt(),
-                idempotencyKey,
+                idempotencyKeys,
                 request.confirmed());
         AssistantDtos.ToolExecutionResponse response = new AssistantDtos.ToolExecutionResponse(
                 result.id(),
@@ -288,12 +289,20 @@ public class AssistantController {
         try {
             return accessService.authenticate(authorizationHeader);
         } catch (AssistantAuthenticationFailure exception) {
-            auditService.recordAuthenticationFailure(AssistantAuditOutcome.AUTHENTICATION_FAILED);
+            auditAuthenticationFailure(AssistantAuditOutcome.AUTHENTICATION_FAILED);
             throw exception;
         } catch (AssistantIdentityDependencyUnavailable exception) {
-            auditService.recordAuthenticationFailure(AssistantAuditOutcome.IDENTITY_UNAVAILABLE);
+            auditAuthenticationFailure(AssistantAuditOutcome.IDENTITY_UNAVAILABLE);
+            throw exception;
+        } catch (RuntimeException exception) {
+            auditAuthenticationFailure(AssistantAuditOutcome.INTERNAL_FAILURE);
             throw exception;
         }
+    }
+
+    private void auditAuthenticationFailure(AssistantAuditOutcome outcome) {
+        new AssistantAuditDecision(auditService, AssistantAuditRequestKind.AUTHENTICATION, Template.NOT_APPLICABLE,
+                null, null).append(outcome);
     }
 
     private static AssistantDtos.ConversationResponse conversationResponse(AssistantConversation conversation) {

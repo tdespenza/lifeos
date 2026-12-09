@@ -10,7 +10,7 @@ import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
-/** Workload-authenticated, non-retrying TaskGoal adapter for confirmed task creation. */
+/** Workload-authenticated, non-retrying Task/Goal adapter for confirmed mutations and planning facts. */
 final class RestClientAssistantTaskGoalClient implements AssistantTaskGoalClient {
 
     private static final String PATH = "/api/v1/internal/assistant/tasks";
@@ -33,73 +33,76 @@ final class RestClientAssistantTaskGoalClient implements AssistantTaskGoalClient
     @Override
     public TaskCreationResult createTask(
             AssistantSubject subject, String title, Integer priority, Instant dueAt, String idempotencyKey) {
-        if (!properties.configured() || !permits.tryAcquire()) {
-            throw new AssistantTaskToolUnavailableException();
-        }
-        try {
-            RestClient.RequestBodySpec request = restClient.post()
-                    .uri(PATH)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .header(WORKLOAD_IDENTITY, properties.getWorkloadIdentity())
-                    .header(WORKLOAD_TOKEN, properties.getWorkloadToken())
-                    .header("Idempotency-Key", idempotencyKey)
-                    .body(new AssistantTaskMutationRequest(
-                            subject.accountId(),
-                            subject.sessionId(),
-                            subject.authenticationMethod(),
-                            subject.accessTokenProof(),
-                            title,
-                            priority,
-                            dueAt));
-            if (RequestContext.CORRELATION_ID.isBound()) {
-                request.header("X-Correlation-ID", RequestContext.CORRELATION_ID.get());
-            }
-            return request.retrieve().body(TaskCreationResult.class);
-        } catch (RestClientResponseException exception) {
-            if (exception.getStatusCode().value() == 401 || exception.getStatusCode().value() == 403) {
-                throw new AssistantTaskToolDeniedException();
-            }
-            throw new AssistantTaskToolUnavailableException(exception);
-        } catch (RuntimeException exception) {
-            throw new AssistantTaskToolUnavailableException(exception);
-        } finally {
-            permits.release();
-        }
+        return mutate(PATH, new AssistantMutationRequest(subject, title, priority, dueAt),
+                idempotencyKey, TaskCreationResult.class);
     }
 
     @Override
     public TaskCreationResult createGoal(
             AssistantSubject subject, String title, Integer priority, Instant dueAt, String idempotencyKey) {
+        GoalCreationResponse response = mutate(GOAL_PATH, new AssistantMutationRequest(subject, title, priority, dueAt),
+                idempotencyKey, GoalCreationResponse.class);
+        return new TaskCreationResult(
+                response.id(), response.title(), response.status(), response.version(), response.createdAt(),
+                response.updatedAt(), response.completedAt(), null, response.priority(), response.dueAt());
+    }
+
+    private <T> T mutate(String path, AssistantMutationRequest command, String idempotencyKey, Class<T> responseType) {
         if (!properties.configured() || !permits.tryAcquire()) {
-            throw new AssistantTaskToolUnavailableException();
+            throw AssistantTaskToolException.notDispatched(null);
         }
         try {
+            RestClient.RequestBodySpec request = mutationRequest(path, command, idempotencyKey);
+            T response;
+            try {
+                response = request.retrieve().body(responseType);
+            } catch (RestClientResponseException exception) {
+                throw taskGoalRejection(exception);
+            } catch (RuntimeException exception) {
+                throw AssistantTaskToolException.indeterminate(exception);
+            }
+            if (response == null) {
+                throw AssistantTaskToolException.indeterminate(null);
+            }
+            return response;
+        } finally {
+            permits.release();
+        }
+    }
+
+    private RestClient.RequestBodySpec mutationRequest(
+            String path, AssistantMutationRequest command, String idempotencyKey) {
+        try {
             RestClient.RequestBodySpec request = restClient.post()
-                    .uri(GOAL_PATH)
+                    .uri(path)
                     .contentType(MediaType.APPLICATION_JSON)
                     .header(WORKLOAD_IDENTITY, properties.getWorkloadIdentity())
                     .header(WORKLOAD_TOKEN, properties.getWorkloadToken())
-                    .header("Idempotency-Key", idempotencyKey)
-                    .body(new AssistantGoalMutationRequest(
-                            subject.accountId(), subject.sessionId(), subject.authenticationMethod(), subject.accessTokenProof(), title, priority, dueAt));
-            if (RequestContext.CORRELATION_ID.isBound()) request.header("X-Correlation-ID", RequestContext.CORRELATION_ID.get());
-            GoalCreationResponse response = request.retrieve().body(GoalCreationResponse.class);
-            if (response == null) throw new AssistantTaskToolUnavailableException();
-            return new TaskCreationResult(
-                    response.id(), response.title(), response.status(), response.version(), response.createdAt(), response.updatedAt(),
-                    response.completedAt(), null, response.priority(), response.dueAt());
-        } catch (RestClientResponseException exception) {
-            if (exception.getStatusCode().value() == 401 || exception.getStatusCode().value() == 403) throw new AssistantTaskToolDeniedException();
-            throw new AssistantTaskToolUnavailableException(exception);
+                    .header(AssistantToolIdempotencyKey.HEADER_NAME, idempotencyKey)
+                    .body(command);
+            if (RequestContext.CORRELATION_ID.isBound()) {
+                request.header("X-Correlation-ID", RequestContext.CORRELATION_ID.get());
+            }
+            return request;
         } catch (RuntimeException exception) {
-            throw new AssistantTaskToolUnavailableException(exception);
-        } finally { permits.release(); }
+            throw AssistantTaskToolException.notDispatched(exception);
+        }
+    }
+
+    private static AssistantTaskToolException taskGoalRejection(RestClientResponseException exception) {
+        // Internal mutation endpoints reject invalid requests, denied subjects and key conflicts before writing.
+        return switch (exception.getStatusCode().value()) {
+            case 400 -> AssistantTaskToolException.rejected();
+            case 401, 403 -> AssistantTaskToolException.denied();
+            case 409 -> AssistantTaskToolException.idempotencyConflict();
+            default -> AssistantTaskToolException.indeterminate(exception);
+        };
     }
 
     @Override
     public PlanningSnapshot planningSnapshot(AssistantSubject subject, int maxResults) {
         if (!properties.configured() || !permits.tryAcquire()) {
-            throw new AssistantTaskToolUnavailableException();
+            throw AssistantTaskToolException.notDispatched(null);
         }
         try {
             RestClient.RequestBodySpec request = restClient.post()
@@ -118,18 +121,15 @@ final class RestClientAssistantTaskGoalClient implements AssistantTaskGoalClient
             }
             return request.retrieve().body(PlanningSnapshot.class);
         } catch (RestClientResponseException exception) {
-            if (exception.getStatusCode().value() == 401 || exception.getStatusCode().value() == 403) {
-                throw new AssistantTaskToolDeniedException();
-            }
-            throw new AssistantTaskToolUnavailableException(exception);
+            throw taskGoalRejection(exception);
         } catch (RuntimeException exception) {
-            throw new AssistantTaskToolUnavailableException(exception);
+            throw AssistantTaskToolException.indeterminate(exception);
         } finally {
             permits.release();
         }
     }
 
-    private record AssistantTaskMutationRequest(
+    private record AssistantMutationRequest(
             UUID subjectId,
             UUID sessionId,
             String authenticationMethod,
@@ -137,11 +137,12 @@ final class RestClientAssistantTaskGoalClient implements AssistantTaskGoalClient
             String title,
             Integer priority,
             Instant dueAt) {
-    }
 
-    private record AssistantGoalMutationRequest(
-            UUID subjectId, UUID sessionId, String authenticationMethod, String accessTokenProof,
-            String title, Integer priority, Instant dueAt) {}
+        AssistantMutationRequest(AssistantSubject subject, String title, Integer priority, Instant dueAt) {
+            this(subject.accountId(), subject.sessionId(), subject.authenticationMethod(),
+                    subject.accessTokenProof(), title, priority, dueAt);
+        }
+    }
 
     private record GoalCreationResponse(
             UUID id, String title, String status, long version, Instant createdAt, Instant updatedAt,

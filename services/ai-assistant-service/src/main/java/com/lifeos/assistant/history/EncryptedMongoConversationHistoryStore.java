@@ -24,6 +24,7 @@ import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 import org.bson.Document;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
@@ -42,20 +43,29 @@ public class EncryptedMongoConversationHistoryStore implements AssistantConversa
     private final ConversationHistoryProperties properties;
     private final SecureRandom random = new SecureRandom();
 
+    @Autowired
     public EncryptedMongoConversationHistoryStore(ConversationHistoryProperties properties) {
+        this(properties, createClient(properties));
+    }
+
+    EncryptedMongoConversationHistoryStore(ConversationHistoryProperties properties, MongoClient client) {
         this.properties = properties;
+        this.client = client;
         key = new SecretKeySpec(Base64.getDecoder().decode(properties.getEncryptionKey()), "AES");
+        MongoDatabase database = client.getDatabase(properties.getDatabase());
+        collection = database.getCollection(properties.getCollection());
+        collection.createIndex(Indexes.ascending("ownerAccountId", "conversationId", "createdAt"));
+        collection.createIndex(Indexes.ascending("expiresAt"), new IndexOptions().expireAfter(0L, java.util.concurrent.TimeUnit.SECONDS));
+    }
+
+    private static MongoClient createClient(ConversationHistoryProperties properties) {
         MongoClientSettings settings = MongoClientSettings.builder()
                 .applyConnectionString(new ConnectionString(properties.getUri()))
                 .applyToSocketSettings(builder -> builder
                         .connectTimeout(properties.getConnectTimeout().toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS)
                         .readTimeout(properties.getConnectTimeout().toMillis(), java.util.concurrent.TimeUnit.MILLISECONDS))
                 .build();
-        client = MongoClients.create(settings);
-        MongoDatabase database = client.getDatabase(properties.getDatabase());
-        collection = database.getCollection(properties.getCollection());
-        collection.createIndex(Indexes.ascending("ownerAccountId", "conversationId", "createdAt"));
-        collection.createIndex(Indexes.ascending("expiresAt"), new IndexOptions().expireAfter(0L, java.util.concurrent.TimeUnit.SECONDS));
+        return MongoClients.create(settings);
     }
 
     @Override
@@ -97,7 +107,9 @@ public class EncryptedMongoConversationHistoryStore implements AssistantConversa
                 byte[] nonce = Base64.getDecoder().decode(document.getString("nonce"));
                 byte[] ciphertext = Base64.getDecoder().decode(document.getString("ciphertext"));
                 String content = new String(cipher(Cipher.DECRYPT_MODE, nonce).doFinal(ciphertext), StandardCharsets.UTF_8);
-                result.add(new HistoryEntry(document.getString("role"), content,
+                // Keep the Mongo identity reversible for authorized investigation of retained messages.
+                ByteBuffer id = ByteBuffer.allocate(16).putInt(0).put(document.getObjectId("_id").toByteArray());
+                result.add(new HistoryEntry(new UUID(id.getLong(0), id.getLong(8)), document.getString("role"), content,
                         document.getDate("createdAt").toInstant()));
             }
             return List.copyOf(result);

@@ -1,7 +1,6 @@
 package com.lifeos.assistant.audit;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.lifeos.assistant.observability.RequestContext;
 import com.lifeos.events.v1.AiAuditHashRequestedV1;
 import com.lifeos.events.v1.CloudEventV1;
 import com.lifeos.events.v1.EventContract;
@@ -40,23 +39,12 @@ public class AiAuditHashEventFactory {
                 "assistant-audit/" + auditEvent.getId(),
                 now,
                 "application/json",
-                correlationId(auditEvent.getId()),
+                UUID.fromString(auditEvent.getCorrelationId()),
                 command);
         try {
             return objectMapper.writeValueAsString(event);
         } catch (Exception exception) {
-            throw new AssistantAuditUnavailableException(exception);
+            throw new IllegalStateException("Audit commitment serialization failed", exception);
         }
-    }
-
-    private static UUID correlationId(UUID fallback) {
-        if (RequestContext.CORRELATION_ID.isBound()) {
-            try {
-                return UUID.fromString(RequestContext.CORRELATION_ID.get());
-            } catch (IllegalArgumentException ignored) {
-                // CorrelationIdFilter normally guarantees a UUID; use the immutable audit id off-request.
-            }
-        }
-        return fallback;
     }
 }

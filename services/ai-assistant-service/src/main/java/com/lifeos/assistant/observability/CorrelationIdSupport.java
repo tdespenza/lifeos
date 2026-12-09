@@ -31,6 +31,11 @@ public final class CorrelationIdSupport {
         return UUID.randomUUID().toString();
     }
 
+    public static UUID currentOrGenerate() {
+        String current = RequestContext.CORRELATION_ID.orElse("");
+        return isValid(current) ? UUID.fromString(current) : UUID.randomUUID();
+    }
+
     public static boolean isValid(String value) {
         return value != null && CANONICAL_UUID.matcher(value).matches();
     }

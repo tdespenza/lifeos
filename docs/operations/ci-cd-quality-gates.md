@@ -64,6 +64,9 @@ Run `mutationTest` to exercise PIT locally. CI gets the same task paths from
 reports are available. The aggregate Mutation testing check gates staging deployment and
 requires the entire matrix to succeed.
 
+The Assistant's PostgreSQL migration test runs in the regular integration suite. Its PIT job
+runs the H2 and HTTP tests without provisioning a PostgreSQL container in mutation workers.
+
 The three live-environment tasks validate their inputs before making a request and fail closed
 when invoked without a configured target. They are not part of ordinary local `check`:
 

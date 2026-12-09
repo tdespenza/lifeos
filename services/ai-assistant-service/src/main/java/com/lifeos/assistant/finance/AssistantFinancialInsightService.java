@@ -1,14 +1,16 @@
 package com.lifeos.assistant.finance;
 
+import com.lifeos.assistant.audit.AssistantAuditDecision;
 import com.lifeos.assistant.audit.AssistantAuditOutcome;
-import com.lifeos.assistant.audit.AssistantAuditRecord;
+import com.lifeos.assistant.audit.AssistantAuditRecord.ContextState;
+import com.lifeos.assistant.audit.AssistantAuditRecord.Output;
+import com.lifeos.assistant.audit.AssistantAuditRecord.Template;
 import com.lifeos.assistant.audit.AssistantAuditRequestKind;
 import com.lifeos.assistant.audit.AssistantAuditService;
 import com.lifeos.assistant.authorization.AssistantSubject;
-import com.lifeos.assistant.observability.RequestContext;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
-import java.util.UUID;
 import org.springframework.stereotype.Service;
 
 /** Returns bounded Finance aggregates without exposing raw postings or requiring a model. */
@@ -28,75 +30,29 @@ public class AssistantFinancialInsightService {
 
     public FinancialInsight insight(
             AssistantSubject subject, LocalDate from, LocalDate to, String currency) {
-        if (from == null || to == null || currency == null || currency.isBlank()
-                || from.isAfter(to) || from.plusDays(MAX_RANGE_DAYS).isBefore(to)) {
-            throw new AssistantFinanceUnavailableException();
-        }
-        long started = System.nanoTime();
-        try {
-            AssistantFinanceClient.FinancialInsightSnapshot snapshot = financeClient.insights(
-                    subject, from, to, currency);
-            if (snapshot == null) {
+        var decision = new AssistantAuditDecision(auditService, AssistantAuditRequestKind.GENERATION_REQUEST,
+                Template.FINANCE, subject.accountId(), null);
+        decision.context(ContextState.NOT_REACHED);
+        return decision.run(() -> {
+            if (from == null || to == null || currency == null || currency.isBlank()
+                    || from.isAfter(to) || ChronoUnit.DAYS.between(from, to) > MAX_RANGE_DAYS) {
+                decision.failure(AssistantAuditOutcome.INVALID_REQUEST);
                 throw new AssistantFinanceUnavailableException();
             }
-            audit(
-                    subject,
-                    AssistantAuditOutcome.ALLOWED,
-                    "FINANCE_INSIGHTS",
-                    List.of(),
-                    started,
-                    snapshot.categories().size());
+            decision.context(ContextState.UNAVAILABLE);
+            AssistantFinanceClient.FinancialInsightSnapshot snapshot = financeClient.insights(
+                    subject, from, to, currency);
+            if (snapshot == null || snapshot.categories() == null || snapshot.limitations() == null) {
+                throw new AssistantFinanceUnavailableException();
+            }
+            decision.context(ContextState.AGGREGATE);
+            decision.localResult("deterministic-finance-aggregate", "bounded-minor-unit-aggregate-v1",
+                    Output.FINANCE_INSIGHTS, 0);
             return new FinancialInsight(
-                    snapshot.currency(),
-                    snapshot.from(),
-                    snapshot.to(),
-                    snapshot.incomeMinor(),
-                    snapshot.expenseMinor(),
-                    snapshot.netMinor(),
-                    snapshot.categories(),
-                    snapshot.truncated(),
-                    snapshot.limitations());
-        } catch (AssistantFinanceDeniedException exception) {
-            audit(subject, AssistantAuditOutcome.TOOL_REJECTED, "FINANCE_DENIED", List.of(), started, 0);
-            throw exception;
-        } catch (AssistantFinanceUnavailableException exception) {
-            audit(subject, AssistantAuditOutcome.PROVIDER_FAILED, "FINANCE_UNAVAILABLE", List.of(), started, 0);
-            throw exception;
-        }
-    }
-
-    private void audit(
-            AssistantSubject subject,
-            AssistantAuditOutcome outcome,
-            String summary,
-            List<UUID> sourceIds,
-            long started,
-            int outputCharacters) {
-        String correlationId = RequestContext.CORRELATION_ID.isBound()
-                ? RequestContext.CORRELATION_ID.get()
-                : "unbound";
-        auditService.record(new AssistantAuditRecord(
-                null,
-                subject.accountId(),
-                AssistantAuditRequestKind.GENERATION_REQUEST,
-                outcome,
-                "assistant-finance-insights-v1",
-                "finance-insights",
-                15,
-                8,
-                0,
-                sourceIds.isEmpty() ? "NONE" : sourceIds.stream().map(UUID::toString).limit(12).reduce((a, b) -> a + "," + b).orElse("NONE"),
-                "NONE",
-                "deterministic-finance-aggregate",
-                "bounded-minor-unit-aggregate-v1",
-                summary,
-                null,
-                outputCharacters,
-                null,
-                "NONE",
-                "NOT_REQUESTED",
-                Math.max(0L, (System.nanoTime() - started) / 1_000_000L),
-                correlationId));
+                    snapshot.currency(), snapshot.from(), snapshot.to(), snapshot.incomeMinor(),
+                    snapshot.expenseMinor(), snapshot.netMinor(), snapshot.categories(),
+                    snapshot.truncated(), snapshot.limitations());
+        });
     }
 
     public record FinancialInsight(

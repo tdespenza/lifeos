@@ -26,12 +26,14 @@ class AssistantAnalyticsRecommendationServiceTest {
 
     @Test
     void mapsBoundedInsightsToNonMutatingRecommendations() {
+        when(profileClient.personalization(SUBJECT)).thenReturn(
+                new AssistantJournalClient.PersonalizationSnapshot(true, true, List.of("ANALYTICS")));
         when(client.insights(SUBJECT, 30)).thenReturn(new AssistantAnalyticsClient.AnalyticsSnapshot(
                 List.of(new AssistantAnalyticsClient.Insight(
                         "focus-time", 42, List.of("focus.minutes"), "analytics-v1")), false, List.of()));
 
         AssistantAnalyticsRecommendationService.AnalyticsRecommendations result =
-                new AssistantAnalyticsRecommendationService(client, auditService).recommend(SUBJECT, null);
+                new AssistantAnalyticsRecommendationService(client, profileClient, auditService).recommend(SUBJECT, null);
 
         assertThat(result.recommendations()).singleElement().satisfies(recommendation -> {
             assertThat(recommendation.key()).isEqualTo("focus-time");

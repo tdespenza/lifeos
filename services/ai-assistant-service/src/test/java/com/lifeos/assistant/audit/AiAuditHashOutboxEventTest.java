@@ -3,16 +3,18 @@ package com.lifeos.assistant.audit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.lifeos.assistant.tool.AssistantToolOperation;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
 class AiAuditHashOutboxEventTest {
 
     private static final String CLIENT_DIGEST = "a".repeat(64);
-    private static final String AUDIT_DIGEST = "b".repeat(64);
 
     @Test
     void leasesAreSingleUseAndCanBeFinalizedExactlyOnce() {
@@ -56,23 +58,27 @@ class AiAuditHashOutboxEventTest {
                 UUID.randomUUID(),
                 AssistantAuditRequestKind.GENERATION_REQUEST,
                 AssistantAuditOutcome.ALLOWED,
-                "general",
+                AssistantAuditRecord.Template.GENERAL,
                 "bounded input",
                 13,
                 4,
                 8,
-                "NONE",
-                "NONE",
+                AssistantAuditRecord.ContextState.NOT_APPLICABLE,
+                List.of(),
+                List.of(),
+                Set.of(),
                 "provider",
                 "model",
-                "OUTPUT_RETURNED_ONCE",
+                AssistantAuditRecord.Output.CONVERSATION_RESPONSE,
                 "bounded output",
                 14,
                 new BigDecimal("0.8000"),
-                "NONE",
-                "NOT_RUN",
+                AssistantToolOperation.NONE,
+                AssistantAuditRecord.ToolState.NOT_REQUESTED,
+                null,
+                null,
                 20,
-                "correlation");
-        return new AssistantRequestAuditEvent(record, null, null, CLIENT_DIGEST, AUDIT_DIGEST);
+                UUID.randomUUID());
+        return new AssistantRequestAuditEvent(record, null, null, CLIENT_DIGEST, "not-invoked", "not-invoked");
     }
 }

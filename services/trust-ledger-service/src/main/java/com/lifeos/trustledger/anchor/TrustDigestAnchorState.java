@@ -5,5 +5,8 @@ public enum TrustDigestAnchorState {
     PENDING_EXTERNAL_ANCHOR,
     SUBMITTING,
     CONFIRMED,
+    PENDING,
+    SUBMITTED,
+    INDETERMINATE,
     FAILED
 }

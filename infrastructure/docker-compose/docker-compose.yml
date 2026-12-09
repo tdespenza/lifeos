@@ -106,7 +106,9 @@ services:
           lifeos.notification.requested.v2.DLT \
           lifeos.notification.delivery-status.v1 \
           lifeos.document.proof.requested.v1 \
-          lifeos.document.proof.requested.v1.DLT; do
+          lifeos.document.proof.requested.v1.DLT \
+          lifeos.trust.merkle-root-anchor.requested.v1 \
+          lifeos.trust.merkle-root-anchor.requested.v1.DLT; do
           /opt/kafka/bin/kafka-topics.sh \
             --bootstrap-server kafka:29092 \
             --create \
@@ -117,15 +119,16 @@ services:
             --config retention.ms=604800000
         done
 
-  # Local-only private Besu development node. The `dev` network is intentionally single-node and
-  # must never be used as a production consensus topology. The checked-in contract source and
-  # deployment helper provision only digest/minimal metadata; no document bytes enter the chain.
+  # Single-validator, local-only QBFT. The two prefunded accounts have public test keys.
   besu:
     image: hyperledger/besu:26.7.1
     profiles: ["blockchain"]
+    entrypoint: ["/bin/bash", "/etc/lifeos/besu/start-local-validator.sh"]
     command:
-      - "--network=dev"
-      - "--data-path=/var/lib/besu"
+      - /var/lib/besu
+      - "--p2p-interface=127.0.0.1"
+      - "--discovery-enabled=false"
+      - "--nat-method=NONE"
       - "--rpc-http-enabled"
       - "--rpc-http-host=0.0.0.0"
       - "--rpc-http-api=ETH,NET,WEB3,TXPOOL"
@@ -134,7 +137,8 @@ services:
     ports:
       - "127.0.0.1:8545:8545"
     volumes:
-      - besu-data:/var/lib/besu
+      - besu-qbft-data:/var/lib/besu
+      - ./besu:/etc/lifeos/besu:ro
 
   # This profile is deliberately separate from the default PostgreSQL/Redis developer path.
   # It is a local-only reference stack; production must supply managed credentials,
@@ -252,7 +256,7 @@ volumes:
   grafana-data:
   qdrant-data:
   mongo-data:
-  besu-data:
+  besu-qbft-data:
 
 networks:
   observability:

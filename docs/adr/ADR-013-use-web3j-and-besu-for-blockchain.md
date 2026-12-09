@@ -18,7 +18,7 @@ The project also has a secondary, explicit goal: demonstrate blockchain engineer
 
 ## Decision Made
 
-Run a private Hyperledger Besu network (IBFT 2.0 or QBFT consensus, single- or few-node for this deployment) and use Web3j as the Java client to deploy a Solidity smart contract that anchors Merkle roots of document hashes. Documents and their hashes stay in the private data store; only the Merkle root and minimal metadata (timestamp, document ID reference, proof version) are written on-chain.
+Run a private Hyperledger Besu network (IBFT 2.0 or QBFT consensus, single- or few-node for this deployment) and use Web3j as the Java client to deploy a Solidity smart contract that anchors Merkle roots of document hashes. Documents and their hashes stay in the private data store; the registry stores the Merkle root and its first block timestamp. See [ADR-052](ADR-052-durable-merkle-root-anchoring.md) for the transaction and confirmation policy.
 
 ## Why
 
@@ -43,10 +43,9 @@ If LifeOS ever needed cross-organization document verification — e.g., a legal
 
 ## How We Will Validate It
 
-The repository now provides a loopback-only single-node Besu `blockchain` Compose profile, a
-digest-only `AnchorRegistry` Solidity source, and a bounded readiness helper in
-`scripts/start-local-blockchain.sh`. These are explicitly development foundations; they do not
-substitute for the multi-node, key-managed, TLS-protected deployment required by this decision.
+The repository provides a loopback-only single-validator QBFT Compose profile, the digest-only
+`AnchorRegistry` Solidity contract, and an isolated [local chain exercise](../operations/local-blockchain.md).
+Production requires a multi-node, key-managed, TLS-protected deployment.
 
 - **Throughput/latency benchmark:** measure end-to-end anchoring latency (hash generation → Merkle proof → transaction inclusion) under a synthetic load of 100 concurrent document uploads; target p95 anchor-confirmation time under 5 seconds on the private network (IBFT block time tuned accordingly), verified via an OpenTelemetry trace spanning the async anchoring pipeline.
 - **Verification correctness test:** an automated integration test that uploads N documents, tampers with one off-chain copy, and asserts the Merkle-proof verification against the on-chain root fails exactly for the tampered document and passes for all others (zero false positives/negatives across a 10,000-document synthetic corpus).

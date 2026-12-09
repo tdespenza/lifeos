@@ -1,6 +1,6 @@
 # Trust Ledger service API
 
-Base URL through the gateway once the route is enabled: `http://localhost:8080`
+Gateway base URL: `http://localhost:8080`. The authenticated `/api/v1/trust` route forwards these endpoints.
 
 Service URL for local direct development: `http://localhost:8087`
 
@@ -13,13 +13,8 @@ When the opt-in Kafka consumer is enabled, it also durably consumes Document Vau
 the request/event UUID and recorded as `PENDING_EXTERNAL_ANCHOR`. An additional opt-in consumer
 accepts AI Assistant's hash-only `com.lifeos.ai.audit.hash.requested.v1` CloudEvent and records
 `PENDING_EXTERNAL_ANCHOR` in a separate table, with event-id deduplication and conflict rejection.
-It never stores prompt/completion content or calls Besu. The service does not persist document bytes,
-expose a public account selector, contact Besu, or claim that a root is anchored unless the explicit
-anchor workflow below is enabled. Besu/Web3j anchoring is now a durable opt-in workflow; owner-scoped
-anchor receipt status is available for credential verification, while Kafka operation, the external
-AI-audit anchor worker, and full anchored credential issuance/verification remain separate follow-up
-work. Completed-goal certificate issuance (FR68) now has a reviewed owner-scoped projection
-contract; external confirmation still requires an enabled Besu/Web3j adapter.
+The service also accepts durable Merkle-root anchor requests for FR65. The asynchronous worker
+anchors only a root and reports confirmation after checking the canonical Besu receipt.
 
 ## Authentication and authorization
 
@@ -35,6 +30,8 @@ authorization decision.
 | `POST /api/v1/trust/document-proofs` | `trust:document-proof-create` |
 | `POST /api/v1/trust/merkle-proofs` | `trust:merkle-proof-create` |
 | `POST /api/v1/trust/merkle-proofs/verify` | `trust:proof-verify` |
+| `POST /api/v1/trust/merkle-root-anchors` | `trust:anchor-create` |
+| `GET /api/v1/trust/merkle-root-anchors/{trackingId}` | `trust:credential-verify` |
 | `POST /api/v1/trust/document-proof-requests/{requestId}/anchor` | `trust:anchor-create` |
 | `GET /api/v1/trust/document-proof-requests/{requestId}/anchor` | `trust:credential-verify` |
 | `POST /api/v1/trust/document-proof-requests/{requestId}/verify` | `trust:credential-verify` |
@@ -56,8 +53,55 @@ They are disabled by default; enabling them requires the Trust Ledger database a
 topics plus `.DLT`. Malformed records receive two one-second retries and then go to the `.DLT` topic.
 AI commitments use a distinct topic/group from document proofs.
 Anchor and certificate mutations require a durable idempotency key and use a short database claim
-before the external call. The current anchor endpoint is deliberately separate from the pure proof
-operations and does not claim a successful anchor until a chain receipt is confirmed.
+before the external call. Submit the Merkle root explicitly after generating the proof.
+
+### Merkle-root anchors
+
+Send `POST /api/v1/trust/merkle-root-anchors` with the bearer credential, an `Idempotency-Key`
+of 1–128 ASCII characters from `A–Z a–z 0–9 . _ ~ -`, and one JSON string field `root`.
+Use the nonzero, lowercase 64-hex `root` from `POST /api/v1/trust/merkle-proofs` with no
+`0x` prefix. Additional fields return `400`.
+
+The response is `202 Accepted` with a `trackingId`, `state`, and a relative `Location`
+of `/api/v1/trust/merkle-root-anchors/{trackingId}`. A matching owner, tenant, key and root
+returns the current state and the same ID. Reusing the key for another root returns
+`409 IDEMPOTENCY_KEY_CONFLICT`.
+
+If the POST returns `503 ANCHOR_UNAVAILABLE` without a tracking ID, wait for the delay in
+`Retry-After` and resubmit the unchanged root with the original `Idempotency-Key`. Use the
+tracking ID and Location from the successful response.
+
+Poll the Location with the same bearer owner credentials. An unknown or cross-owner ID returns
+the same empty `404` response. A prepared broadcast exposes its transaction hash. Confirmed
+status includes `chainId`, `blockNumber`, `blockHash`, and the applied `confirmationDepth`.
+
+| State | Meaning |
+| --- | --- |
+| `PENDING` | The request is durable and awaiting a signer, worker or initial RPC access. |
+| `SUBMITTED` | A signed transaction may have been broadcast or is awaiting receipt/depth. |
+| `CONFIRMED` | The expected call succeeded in a canonical block with sufficient depth and verified registry evidence. |
+| `FAILED` | Definitive rejection, canonical revert, or pre-submission failure after bounded retry. |
+| `INDETERMINATE` | Chain evidence is missing or inconsistent, or the retry budget or confirmation window expired. |
+
+Keep polling the original `Location` with backoff while the state is `PENDING`, `SUBMITTED`,
+or `INDETERMINATE`, up to your application's wait limit. An `INDETERMINATE` request can still
+confirm while the worker reconciles it. If your wait limit expires, give the original tracking
+ID to the operator so they can check whether another attempt is due or recovery is required.
+The worker allows one hour to reach confirmation depth after it first observes a canonical receipt.
+
+For `FAILED`, stop automated polling and ask the operator to check the recorded failure and
+signer reservation. If you retry the HTTP POST, use the original root and idempotency key to
+recover its tracking ID and current state. A fresh key creates a separate request, even for the
+same root.
+
+Keep the Merkle root with the proof. With authorized Besu RPC access, use the configured chain
+and `AnchorRegistry` contract address to call `isAnchored(bytes32)` with that root through
+`eth_call` at a canonical block. If it returns true, call `anchoredAt(bytes32)` at the same
+block to read the first anchor timestamp as Unix seconds. When another request anchors an
+existing root, its confirmed receipt can refer to a later block. The registry keeps the
+timestamp of the first successful anchor.
+
+See the [blockchain runbook](../operations/local-blockchain.md) for opt-in configuration and recovery.
 
 ### `POST /api/v1/trust/document-proof-requests/{requestId}/anchor`
 

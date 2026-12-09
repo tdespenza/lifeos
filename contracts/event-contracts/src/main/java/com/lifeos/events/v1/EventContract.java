@@ -50,6 +50,12 @@ public final class EventContract {
     public static final String AI_AUDIT_HASH_REQUESTED_V1_TOPIC =
             "lifeos.ai.audit.hash.requested.v1";
 
+    public static final String MERKLE_ROOT_ANCHOR_REQUESTED_V1_TYPE =
+            "com.lifeos.trust.merkle-root-anchor.requested.v1";
+
+    public static final String MERKLE_ROOT_ANCHOR_REQUESTED_V1_TOPIC =
+            "lifeos.trust.merkle-root-anchor.requested.v1";
+
     private EventContract() {
     }
 }

@@ -50,9 +50,13 @@ public class TrustLedgerExceptionHandler {
 
     @ExceptionHandler(TrustAnchorUnavailableException.class)
     public ResponseEntity<ProblemDetail> anchorUnavailable() {
+        return anchorUnavailableResponse("External anchoring is unavailable");
+    }
+
+    static ResponseEntity<ProblemDetail> anchorUnavailableResponse(String detail) {
         return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .header(HttpHeaders.RETRY_AFTER, "1")
-                .body(problem(HttpStatus.SERVICE_UNAVAILABLE, "ANCHOR_UNAVAILABLE", "External anchoring is unavailable"));
+                .body(problem(HttpStatus.SERVICE_UNAVAILABLE, "ANCHOR_UNAVAILABLE", detail));
     }
 
     @ExceptionHandler(TaskGoalCertificateUnavailableException.class)

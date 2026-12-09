@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.lifeos.trustledger.access.TrustSubject;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.transaction.PlatformTransactionManager;
 
 @ExtendWith(MockitoExtension.class)
@@ -42,6 +44,12 @@ class TrustDigestAnchorServiceTest {
     @Mock
     private PlatformTransactionManager transactionManager;
 
+    @Mock
+    private TrustRootAnchorOutbox rootOutbox;
+
+    @Mock
+    private JdbcClient jdbc;
+
     private TrustDigestAnchorService service;
     private TrustSubject subject;
 
@@ -51,7 +59,10 @@ class TrustDigestAnchorServiceTest {
                 repository,
                 anchorClient,
                 Clock.fixed(NOW, ZoneOffset.UTC),
-                transactionManager);
+                transactionManager,
+                new TrustAnchorMetrics(new SimpleMeterRegistry()),
+                rootOutbox,
+                jdbc);
         subject = new TrustSubject(ACCOUNT_ID, SESSION_ID, "MEDIA_SUBJECT_PROOF", PROOF);
     }
 

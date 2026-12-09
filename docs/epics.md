@@ -174,7 +174,7 @@ provider/ledger operation. Only the specific capabilities that are actually impl
 
 - FR63: Generate a hash-based proof of existence for a document [DONE — bounded, stateless SHA-256 proof generation without storing document bytes]
 - FR64: Generate Merkle proofs across a batch of document hashes [DONE — bounded deterministic Merkle paths and local verification]
-- FR65: Anchor a Merkle root on the blockchain [PARTIAL — durable owner-scoped digest-only Besu/Web3j anchor workflow with receipt-confirmed state is implemented behind explicit configuration; a loopback-only single-node Besu profile and digest-only AnchorRegistry source are reproducible locally, while contract deployment, signing-key management, multi-node consensus, and production evidence remain]
+- FR65: Anchor a Merkle root on the blockchain [PARTIAL — authenticated Merkle-root tracking, transactional outbox, and canonical Besu receipt confirmation are implemented; production signing-key management and multi-validator deployment remain]
 - FR66: Verify a credential against a previously anchored proof [PARTIAL — owner-scoped anchor receipt status and local path verification exist; credential issuance, chain-proof binding, and production ledger verification remain]
 - FR67: Anchor AI audit hashes on the blockchain [PARTIAL — every new redacted AI audit row has a durable deterministic SHA-256 commitment and transactional hash-only outbox; an opt-in leased Kafka relay and Trust Ledger deduplicating `PENDING_EXTERNAL_ANCHOR` projection are implemented; Kafka ACL/retention and Besu/Web3j anchor workflow remain pending]
 - FR68: Issue goal-achievement certificate proofs [PARTIAL — owner-scoped completion projection,
@@ -298,7 +298,7 @@ provider/ledger operation. Only the specific capabilities that are actually impl
 - Use Redis as the shared cache/session/rate-limit/lock/pub-sub layer across all services (ADR-010) [PARTIAL — identity authentication rate limiting and short-lived OIDC/WebAuthn state]
 - Use Qdrant as the dedicated vector database for embeddings/RAG/semantic search (ADR-011) [PARTIAL — opt-in owner-filtered Qdrant projection/retrieval and bounded grounding endpoints exist; production embedding quality, hosted provisioning, and broad ingestion remain]
 - Use WebRTC (SFU architecture) for live sessions and transcode recordings to HLS via ffmpeg for playback (ADR-012) [PARTIAL — bounded media control-plane/HLS contracts and an opt-in local-development ffmpeg source-to-HLS adapter exist; production SFU, recording capture, object storage, worker deployment, and staging evidence remain]
-- Run a private Hyperledger Besu network with Web3j as the Java client; anchor only Merkle roots and minimal metadata on-chain, never private data (ADR-013) [PARTIAL — loopback-only single-node Besu development profile, digest-only AnchorRegistry source, bounded readiness helper, and Web3j adapter exist; production multi-node consensus, deployment/key controls, and staging evidence remain]
+- Run a private Hyperledger Besu network with Web3j as the Java client; anchor only Merkle roots and minimal metadata on-chain, never private data (ADR-013) [PARTIAL — single-validator Besu development profile, digest-only AnchorRegistry, a disposable end-to-end exercise, and the Web3j adapter exist; production multi-node consensus, deployment/key controls, and staging evidence remain]
 - Build the desktop client with JavaFX on Java 25, AOT-compiled via GraalVM Native Image (ADR-014) [PARTIAL — JavaFX Java 25 shell exists; authenticated product workflows and GraalVM packaging remain]
 - Build iOS and Android clients with Flutter, sharing REST/GraphQL contracts with other clients (ADR-015) [PARTIAL — bounded Flutter shell exists; full shared-client workflows and release packaging remain]
 - Use Kafka as the default event backbone, with Pulsar as an acceptable substitute (ADR-016) [PARTIAL — versioned event contracts, Calendar/Notification Kafka adapters, and a local Compose eventing profile exist; production broker controls and broader producers remain]
@@ -1617,8 +1617,8 @@ Users can get tamper-evident proof that a document, credential, or achievement i
 - **FRs covered:** FR63, FR64, FR65, FR66, FR67, FR68
 - **Status:** [PARTIAL] — `contracts:trust-ledger` and `trust-ledger-service` implement bounded,
   authenticated stateless document hashing, Merkle construction, and local path verification
-  (FR63–FR64). They never persist document bytes or label a root as anchored. Besu/Web3j
-  anchoring, credential ledger checks, and AI audit anchoring remain separate durable workflow work.
+  (FR63–FR64). The authenticated root anchor workflow (FR65) confirms against Besu when enabled.
+  Credential ledger checks and AI audit anchoring remain separate workflow work.
   Goal certificates now have a durable owner-scoped completion projection and digest-only issuance
   path; the broker relay/ACL, external anchor worker, and deployed-chain verification remain
   pending. AI commitments now have a distinct opt-in Trust Ledger projection.
@@ -1662,12 +1662,12 @@ So that many proofs can be verified against one root efficiently.
 **When** verification is requested
 **Then** verification fails deterministically without allocating unbounded memory.
 
-### Story 8.3: Blockchain root anchoring [PARTIAL]
+### Story 8.3: Blockchain root anchoring [DONE]
 
-**Current boundary:** the owner-scoped anchor endpoint, durable idempotency/receipt state,
-and Web3j/Besu adapter are implemented behind explicit configuration. The default remains
-fail-closed and reports `PENDING_EXTERNAL_ANCHOR` until a reviewed private network,
-contract, signing key, and deployment configuration are present.
+**Current boundary:** the Merkle-root endpoint returns a durable tracking ID, with receipt and
+confirmation depth verified by the opt-in Web3j/Besu worker. Requests remain `PENDING`
+when the worker is disabled. Production private-network and signing deployment remain pending.
+See [ADR-052](adr/ADR-052-durable-merkle-root-anchoring.md).
 
 As an authenticated user,
 I want a Merkle root anchored to the private Besu network,

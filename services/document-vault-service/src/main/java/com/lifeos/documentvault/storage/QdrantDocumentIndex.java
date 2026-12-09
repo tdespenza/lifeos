@@ -1,14 +1,12 @@
 package com.lifeos.documentvault.storage;
 
+import com.lifeos.contracts.documentembedding.DocumentEmbedding;
 import com.lifeos.documentvault.config.QdrantDocumentProperties;
 import com.lifeos.documentvault.domain.VaultDocument;
 import com.lifeos.documentvault.service.DocumentVaultMetrics;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -21,6 +19,9 @@ import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
+import java.util.concurrent.Semaphore;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 /** Optional, best-effort vector projection; the Postgres document row remains authoritative. */
 @Component
@@ -30,6 +31,7 @@ public class QdrantDocumentIndex {
     private final QdrantDocumentProperties properties;
     private final DocumentVaultMetrics metrics;
     private final AtomicBoolean collectionReady = new AtomicBoolean();
+    private final Semaphore searchPermits = new Semaphore(32);
 
     @Autowired
     public QdrantDocumentIndex(
@@ -130,24 +132,98 @@ public class QdrantDocumentIndex {
     }
 
     private float[] embed(String text) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] bytes = digest.digest(text.getBytes(StandardCharsets.UTF_8));
-            float[] vector = new float[properties.getVectorSize()];
-            for (int index = 0; index < vector.length; index++) {
-                int first = bytes[index % bytes.length] & 0xff;
-                int second = bytes[(index * 7 + 3) % bytes.length] & 0xff;
-                vector[index] = ((first / 255.0f) * 2.0f) - 1.0f + ((second / 255.0f) - 0.5f) * 0.05f;
-            }
-            return vector;
-        } catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 is required", exception);
-        }
+        return DocumentEmbedding.embed(text, properties.getVectorSize());
     }
 
     private void addApiKey(HttpHeaders headers) {
         if (StringUtils.hasText(properties.getApiKey())) {
             headers.set("api-key", properties.getApiKey());
+        }
+    }
+
+    public enum Status {
+        AVAILABLE, DISABLED, UNAVAILABLE
+    }
+
+    public record Candidate(java.util.UUID documentId, long version, double score) {
+    }
+
+    public record SearchResult(Status status, List<Candidate> candidates, boolean truncated) {
+    }
+
+    /** Admits searches without waiting for a permit and rejects malformed or cross-scope results. */
+    public SearchResult search(java.util.UUID owner, String tenant, String query) {
+        long started = System.nanoTime();
+        Status status = Status.UNAVAILABLE;
+        boolean acquired = false;
+        try {
+            if (!properties.isEnabled()) {
+                status = Status.DISABLED;
+                return new SearchResult(status, List.of(), false);
+            }
+            acquired = searchPermits.tryAcquire();
+            if (!acquired) {
+                return new SearchResult(status, List.of(), false);
+            }
+            int limit = properties.getMaxSearchCandidates();
+            JsonNode response = restClient.post()
+                    .uri("/collections/{collection}/points/search", properties.getCollection())
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .headers(this::addApiKey)
+                    .body(Map.of(
+                            "vector", embed(query),
+                            "limit", limit,
+                            "with_payload", List.of("document_id", "document_version", "owner_account_id", "tenant_id"),
+                            "with_vector", false,
+                            "filter", Map.of("must", List.of(
+                                    Map.of("key", "owner_account_id", "match", Map.of("value", owner.toString())),
+                                    Map.of("key", "tenant_id", "match", Map.of("value", tenant))))))
+                    .exchange((request, upstream) -> {
+                        // Close the transport stream before Spring closes the response and tries to drain it.
+                        try (var body = upstream.getBody()) {
+                            if (!upstream.getStatusCode().is2xxSuccessful()) {
+                                throw new IllegalArgumentException("vector request failed");
+                            }
+                            // Only point coordinates, scope and scores are expected in this response.
+                            int maxResponseBytes = 1024 * (limit + 1);
+                            byte[] bytes = body.readNBytes(maxResponseBytes + 1);
+                            if (bytes.length > maxResponseBytes) {
+                                throw new IllegalArgumentException("vector response exceeded its byte limit");
+                            }
+                            return JsonMapper.shared().readTree(bytes);
+                        }
+                    });
+            JsonNode points = response.path("result");
+            if (!points.isArray() || points.size() > limit) {
+                throw new IllegalArgumentException("invalid vector response");
+            }
+            List<Candidate> candidates = new ArrayList<>(points.size());
+            for (JsonNode point : points) {
+                JsonNode payload = point.path("payload");
+                JsonNode score = point.path("score");
+                JsonNode version = payload.path("document_version");
+                if (!score.isNumber() || !Double.isFinite(score.asDouble()) || !version.isIntegralNumber()
+                        || !version.canConvertToLong() || version.asLong() < 0
+                        || !owner.toString().equals(payload.path("owner_account_id").asText(null))
+                        || !tenant.equals(payload.path("tenant_id").asText(null))) {
+                    throw new IllegalArgumentException("invalid vector point");
+                }
+                String id = payload.path("document_id").asText(null);
+                var documentId = java.util.UUID.fromString(id);
+                if (!documentId.toString().equals(id)) {
+                    throw new IllegalArgumentException("invalid document ID");
+                }
+                candidates.add(new Candidate(documentId, version.asLong(), score.asDouble()));
+            }
+            status = Status.AVAILABLE;
+            return new SearchResult(status, List.copyOf(candidates), candidates.size() == limit);
+        } catch (RuntimeException exception) {
+            return new SearchResult(Status.UNAVAILABLE, List.of(), false);
+        } finally {
+            if (acquired) {
+                searchPermits.release();
+            }
+            metrics.recordVectorSearch(status.name().toLowerCase(java.util.Locale.ROOT), System.nanoTime() - started);
         }
     }
 }

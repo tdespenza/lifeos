@@ -5,6 +5,7 @@ plugins {
 }
 
 dependencies {
+    implementation(project(":contracts:document-embedding"))
     implementation(project(":contracts:event-contracts"))
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-actuator")

@@ -201,6 +201,32 @@ class GatewayControllerTest {
     }
 
     @Test
+    void forwardsAuthenticatedDocumentSearchLimitations() throws Exception {
+        useRoute(new GatewayProperties.Route("document-vault", "/api/v1/documents", "https://documents.test", true));
+        UUID accountId = UUID.randomUUID();
+        UUID sessionId = UUID.randomUUID();
+        identity.expect(requestTo("https://identity.test/api/v1/auth/validate"))
+                .andRespond(withSuccess("""
+                        {"accountId":"%s","sessionId":"%s","authenticationMethod":"PASSWORD",
+                         "accessTokenProof":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+                        """.formatted(accountId, sessionId), MediaType.APPLICATION_JSON));
+        upstream.expect(requestTo("https://documents.test/api/v1/documents/search?q=lifeos&size=20"))
+                .andExpect(header(HttpHeaders.AUTHORIZATION, "Bearer signed-access-token"))
+                .andRespond(withSuccess("""
+                        {"results":[],"vectorStatus":"UNAVAILABLE","indexFreshness":"UNKNOWN",
+                         "catalogTruncated":false,"vectorCandidatesTruncated":true}
+                        """, MediaType.APPLICATION_JSON));
+        mockMvc.perform(get("/api/v1/documents/search?q=lifeos&size=20")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer signed-access-token"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.vectorStatus").value("UNAVAILABLE"))
+                .andExpect(jsonPath("$.indexFreshness").value("UNKNOWN"))
+                .andExpect(jsonPath("$.vectorCandidatesTruncated").value(true));
+        identity.verify();
+        upstream.verify();
+    }
+
+    @Test
     void mapsExpiredOrRevokedIdentityRejectionsToUnauthorizedWithoutForwarding() throws Exception {
         useProtectedRoute();
         identity.expect(requestTo("https://identity.test/api/v1/auth/validate"))

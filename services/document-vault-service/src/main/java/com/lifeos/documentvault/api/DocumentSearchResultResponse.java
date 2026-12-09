@@ -4,6 +4,7 @@ import com.lifeos.documentvault.domain.DocumentSource;
 import com.lifeos.documentvault.service.DocumentSearchResult;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.List;
 
 /** Search result exposes relevance and source metadata but never an object-store locator. */
 public record DocumentSearchResultResponse(
@@ -12,7 +13,9 @@ public record DocumentSearchResultResponse(
         DocumentSource source,
         Instant documentTimestamp,
         long version,
-        int relevance) {
+        int relevance,
+        List<String> matchSources,
+        Double vectorScore) {
 
     static DocumentSearchResultResponse from(DocumentSearchResult result) {
         return new DocumentSearchResultResponse(
@@ -21,6 +24,6 @@ public record DocumentSearchResultResponse(
                 result.source(),
                 result.documentTimestamp(),
                 result.version(),
-                result.relevance());
+                result.relevance(), result.matchSources(), result.vectorScore());
     }
 }

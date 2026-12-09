@@ -4,7 +4,9 @@ import com.lifeos.assistant.audit.AssistantAuditOutcome;
 import com.lifeos.assistant.audit.AssistantAuditRecord;
 import com.lifeos.assistant.audit.AssistantAuditRequestKind;
 import com.lifeos.assistant.audit.AssistantAuditService;
+import com.lifeos.assistant.audit.AssistantAuditUnavailableException;
 import com.lifeos.assistant.authorization.AssistantSubject;
+import com.lifeos.assistant.conversation.AssistantRequestMetrics;
 import com.lifeos.assistant.config.AiAssistantProperties;
 import com.lifeos.assistant.journal.AssistantJournalClient;
 import com.lifeos.assistant.journal.AssistantJournalDeniedException;
@@ -35,6 +37,8 @@ public class GroundedQuestionService {
     private final AssistantAuditService auditService;
     private final AiAssistantProperties properties;
     private final AssistantJournalClient profileClient;
+    private final AssistantVaultClient vaultClient;
+    private final AssistantRequestMetrics metrics;
 
     public GroundedQuestionService(
             QdrantVectorStore vectorStore,
@@ -42,17 +46,20 @@ public class GroundedQuestionService {
             AssistantGenerationService generationService,
             AssistantAuditService auditService,
             AiAssistantProperties properties,
-            AssistantJournalClient profileClient) {
+            AssistantJournalClient profileClient, AssistantVaultClient vaultClient, AssistantRequestMetrics metrics) {
         this.vectorStore = vectorStore;
         this.safetyService = safetyService;
         this.generationService = generationService;
         this.auditService = auditService;
         this.properties = properties;
         this.profileClient = profileClient;
+        this.vaultClient = vaultClient;
+        this.metrics = metrics;
     }
 
     public GroundedAnswer answer(AssistantSubject subject, String query, Integer requestedOutputTokens, int limit) {
         long started = System.nanoTime();
+        int outputTokens = requestedOutputTokens == null ? properties.getMaxOutputTokens() : requestedOutputTokens;
         requireDocumentConsent(subject);
         AssistantPromptSafetyAssessment safety = safetyService.assess(query);
         if (safety.disposition() != AssistantPromptDisposition.SAFE) {
@@ -60,16 +67,15 @@ public class GroundedQuestionService {
         }
         QdrantVectorStore.SearchResult search = vectorStore.search(subject.accountId(), query, limit);
         if (!search.available()) {
-            audit(subject, query, safety, List.of(), AssistantAuditOutcome.PROVIDER_FAILED, "NOT_GENERATED", 0, started);
+            audit(subject, query, safety, List.of(), AssistantAuditOutcome.PROVIDER_FAILED, "NOT_GENERATED", 0, started, outputTokens, null);
             throw new GroundedAnswerUnavailableException();
         }
         if (search.chunks().isEmpty()) {
-            audit(subject, query, safety, List.of(), AssistantAuditOutcome.ALLOWED, "INSUFFICIENT_EVIDENCE", 0, started);
+            audit(subject, query, safety, List.of(), AssistantAuditOutcome.ALLOWED, "INSUFFICIENT_EVIDENCE", 0, started, outputTokens, null);
             return new GroundedAnswer(
                     "I could not find enough indexed evidence in your documents to answer that safely.",
                     List.of(), false, true, "NONE", "NONE", null);
         }
-        int outputTokens = requestedOutputTokens == null ? properties.getMaxOutputTokens() : requestedOutputTokens;
         if (outputTokens < 1 || outputTokens > properties.getMaxOutputTokens()) {
             throw new GroundedAnswerUnavailableException();
         }
@@ -86,81 +92,144 @@ public class GroundedQuestionService {
                     outputTokens));
         } catch (AssistantProviderNotConfiguredException exception) {
             audit(subject, query, safety, sourceIds(search), AssistantAuditOutcome.PROVIDER_NOT_CONFIGURED,
-                    "NOT_GENERATED", 0, started, null);
+                    "NOT_GENERATED", 0, started, outputTokens, null);
             throw exception;
-        } catch (AssistantProviderTimeoutException | AssistantProviderBusyException exception) {
+        } catch (AssistantProviderTimeoutException exception) {
             audit(subject, query, safety, sourceIds(search), AssistantAuditOutcome.PROVIDER_TIMEOUT,
-                    "NOT_GENERATED", 0, started, null);
+                    "NOT_GENERATED", 0, started, outputTokens, null);
+            throw exception;
+        } catch (AssistantProviderBusyException exception) {
+            audit(subject, query, safety, sourceIds(search), AssistantAuditOutcome.TOOL_FAILED,
+                    "NOT_GENERATED", 0, started, outputTokens, null);
             throw exception;
         } catch (AssistantProviderFailureException exception) {
             audit(subject, query, safety, sourceIds(search), AssistantAuditOutcome.PROVIDER_FAILED,
-                    "NOT_GENERATED", 0, started, null);
+                    "NOT_GENERATED", 0, started, outputTokens, null);
             throw exception;
         }
         List<UUID> sourceIds = search.chunks().stream().map(QdrantVectorStore.RetrievedChunk::documentId).distinct().toList();
-        audit(subject, query, safety, sourceIds, AssistantAuditOutcome.ALLOWED, "GROUNDED_ANSWER", response.text().length(), started, response.text());
+        audit(subject, query, safety, sourceIds, AssistantAuditOutcome.ALLOWED, "GROUNDED_ANSWER", response.text().length(), started, outputTokens, response);
         return new GroundedAnswer(
                 response.text(), sourceIds, true, false, response.providerId(), response.modelName(), response.confidenceScore());
     }
 
     public DocumentSummary summarize(AssistantSubject subject, UUID documentId, Integer requestedOutputTokens) {
         long started = System.nanoTime();
-        requireDocumentConsent(subject);
-        QdrantVectorStore.SearchResult search = vectorStore.fetchDocument(subject.accountId(), documentId);
-        if (!search.available() || search.chunks().isEmpty()) {
-            throw new GroundedAnswerUnavailableException();
-        }
-        long version = search.chunks().stream()
-                .mapToLong(QdrantVectorStore.RetrievedChunk::documentVersion)
-                .max()
-                .orElse(0L);
-        List<QdrantVectorStore.RetrievedChunk> chunks = search.chunks().stream()
-                .filter(chunk -> chunk.documentId().equals(documentId))
-                .filter(chunk -> chunk.documentVersion() == version)
-                .limit(8)
-                .toList();
-        if (version < 0L || chunks.isEmpty()) {
-            throw new GroundedAnswerUnavailableException();
-        }
-        String context = chunks.stream()
-                .map(chunk -> "[document=" + chunk.documentId() + ",chunk=" + chunk.chunkId() + "] " + chunk.snippet())
-                .collect(Collectors.joining("\n"));
         int outputTokens = requestedOutputTokens == null ? properties.getMaxOutputTokens() : requestedOutputTokens;
         if (outputTokens < 1 || outputTokens > properties.getMaxOutputTokens()) {
+            summaryAudit(subject, documentId, List.of(), 0, null, AssistantAuditOutcome.OUTPUT_LIMIT_REJECTED,
+                    "OUTPUT_LIMIT_REJECTED", null, started);
             throw new GroundedAnswerUnavailableException();
         }
-        AssistantPromptSafetyAssessment safety = safetyService.assess("Summarize document " + documentId);
+        try {
+            requireDocumentConsent(subject);
+        } catch (GroundedDocumentDeniedException exception) {
+            summaryAudit(subject, documentId, List.of(), outputTokens, null, AssistantAuditOutcome.TOOL_REJECTED,
+                    "CONSENT_DENIED", null, started);
+            throw exception;
+        } catch (GroundedAnswerUnavailableException exception) {
+            summaryAudit(subject, documentId, List.of(), outputTokens, null, AssistantAuditOutcome.TOOL_FAILED,
+                    "CONSENT_UNAVAILABLE", null, started);
+            throw exception;
+        }
+        String instruction = "Summarize only the document evidence below. Do not infer missing facts.\n";
+        int promptLimit = Math.min(properties.getMaxMessageCharacters(), properties.getMaxEstimatedInputTokens() * 2);
+        int minimumSourceOverhead = "Document: ".length() + 36 + "\nChunks in order: ".length()
+                + 36 + "\nEvidence:\n".length();
+        int evidenceBudget = Math.min(8192, promptLimit - instruction.length() - minimumSourceOverhead);
+        if (evidenceBudget < 1) {
+            summaryAudit(subject, documentId, List.of(), outputTokens, null, AssistantAuditOutcome.TOOL_FAILED,
+                    "PROMPT_LIMIT", null, started);
+            throw new GroundedAnswerUnavailableException();
+        }
+        AssistantVaultClient.Evidence evidence;
+        try {
+            evidence = vaultClient.evidence(subject, documentId, evidenceBudget);
+        } catch (GroundedAnswerUnavailableException exception) {
+            summaryAudit(subject, documentId, List.of(), outputTokens, null, AssistantAuditOutcome.TOOL_FAILED,
+                    "EVIDENCE_UNAVAILABLE", null, started);
+            throw exception;
+        }
+        AssistantPromptSafetyAssessment evidenceSafety = safetyService.assess(evidence.chunks().stream()
+                .map(AssistantVaultClient.Chunk::text).collect(Collectors.joining()));
+        if (evidenceSafety.disposition() != AssistantPromptDisposition.SAFE) {
+            summaryAudit(subject, documentId, evidence.chunks(), outputTokens, evidenceSafety, AssistantAuditOutcome.PROMPT_REJECTED,
+                    "PROMPT_REJECTED", null, started);
+            throw new GroundedAnswerUnavailableException();
+        }
+        String sources = evidence.chunks().stream().map(chunk -> chunk.chunkId().toString())
+                .collect(Collectors.joining(","));
+        String prompt = instruction + "Document: " + documentId + "\nChunks in order: " + sources
+                + "\nEvidence:\n" + evidenceSafety.providerPrompt();
+        java.util.Set<UUID> trustedSourceIds = evidence.chunks().stream().map(AssistantVaultClient.Chunk::chunkId)
+                .collect(Collectors.toSet());
+        trustedSourceIds.add(documentId);
+        AssistantPromptSafetyAssessment promptSafety = safetyService.assess(prompt, trustedSourceIds);
+        java.util.Set<com.lifeos.assistant.safety.AssistantSafetyFlag> combinedFlags = new java.util.HashSet<>(promptSafety.flags());
+        combinedFlags.addAll(evidenceSafety.flags());
+        AssistantPromptSafetyAssessment safety = new AssistantPromptSafetyAssessment(promptSafety.providerPrompt(),
+                promptSafety.inputCharacters(), promptSafety.estimatedInputTokens(), combinedFlags, promptSafety.disposition());
+        if (safety.disposition() != AssistantPromptDisposition.SAFE
+                || safety.providerPrompt().codePointCount(0, safety.providerPrompt().length()) > promptLimit
+                || !safety.providerPrompt().contains(documentId.toString())
+                || evidence.chunks().stream().anyMatch(chunk -> !safety.providerPrompt().contains(chunk.chunkId().toString()))) {
+            summaryAudit(subject, documentId, evidence.chunks(), outputTokens, safety, AssistantAuditOutcome.PROMPT_REJECTED,
+                    "PROMPT_REJECTED", null, started);
+            throw new GroundedAnswerUnavailableException();
+        }
         AssistantProviderResponse response;
         try {
             response = generationService.generate(new AssistantProviderRequest(
                     "assistant-document-summary-v1",
                     com.lifeos.assistant.conversation.AssistantConversationPurpose.GENERAL,
-                    "Summarize only the document evidence below. Do not infer missing facts.\n" + context,
-                    outputTokens));
+                    safety.providerPrompt(), outputTokens));
         } catch (AssistantProviderNotConfiguredException exception) {
-            audit(subject, documentId.toString(), safety, List.of(documentId), AssistantAuditOutcome.PROVIDER_NOT_CONFIGURED,
-                    "NOT_GENERATED", 0, started, null);
+            summaryAudit(subject, documentId, evidence.chunks(), outputTokens, safety, AssistantAuditOutcome.PROVIDER_NOT_CONFIGURED,
+                    "PROVIDER_NOT_CONFIGURED", null, started);
             throw exception;
-        } catch (AssistantProviderTimeoutException | AssistantProviderBusyException exception) {
-            audit(subject, documentId.toString(), safety, List.of(documentId), AssistantAuditOutcome.PROVIDER_TIMEOUT,
-                    "NOT_GENERATED", 0, started, null);
+        } catch (AssistantProviderTimeoutException exception) {
+            summaryAudit(subject, documentId, evidence.chunks(), outputTokens, safety, AssistantAuditOutcome.PROVIDER_TIMEOUT,
+                    "PROVIDER_TIMEOUT", null, started);
+            throw exception;
+        } catch (AssistantProviderBusyException exception) {
+            summaryAudit(subject, documentId, evidence.chunks(), outputTokens, safety, AssistantAuditOutcome.TOOL_FAILED,
+                    "PROVIDER_BUSY", null, started);
             throw exception;
         } catch (AssistantProviderFailureException exception) {
-            audit(subject, documentId.toString(), safety, List.of(documentId), AssistantAuditOutcome.PROVIDER_FAILED,
-                    "NOT_GENERATED", 0, started, null);
+            summaryAudit(subject, documentId, evidence.chunks(), outputTokens, safety, AssistantAuditOutcome.PROVIDER_FAILED,
+                    "PROVIDER_FAILED", null, started);
             throw exception;
         }
-        List<UUID> chunkIds = chunks.stream().map(QdrantVectorStore.RetrievedChunk::chunkId).toList();
-        audit(subject, documentId.toString(), safety, List.of(documentId), AssistantAuditOutcome.ALLOWED,
-                "DOCUMENT_SUMMARY", response.text().length(), started, response.text());
-        return new DocumentSummary(
-                documentId,
-                version,
-                chunkIds,
-                response.text(),
-                response.providerId(),
-                response.modelName(),
-                response.confidenceScore());
+        List<UUID> chunkIds = evidence.chunks().stream().map(AssistantVaultClient.Chunk::chunkId).toList();
+        summaryAudit(subject, documentId, evidence.chunks(), outputTokens, safety, AssistantAuditOutcome.ALLOWED,
+                "DOCUMENT_SUMMARY", response, started);
+        return new DocumentSummary(documentId, evidence.documentVersion(), chunkIds, response.text(),
+                response.providerId(), response.modelName(), response.confidenceScore());
+    }
+
+    private void summaryAudit(AssistantSubject subject, UUID documentId, List<AssistantVaultClient.Chunk> chunks,
+            int outputTokens, AssistantPromptSafetyAssessment safety, AssistantAuditOutcome outcome, String result,
+            AssistantProviderResponse response, long started) {
+        String correlation = RequestContext.CORRELATION_ID.isBound() ? RequestContext.CORRELATION_ID.get() : "unbound";
+        String ids = documentId + chunks.stream().map(chunk -> "," + chunk.chunkId()).collect(Collectors.joining());
+        boolean providerInvoked = response != null || outcome == AssistantAuditOutcome.PROVIDER_TIMEOUT
+                || outcome == AssistantAuditOutcome.PROVIDER_FAILED;
+        String flags = safety == null || safety.flags().isEmpty() ? "NONE"
+                : safety.flags().stream().map(Enum::name).sorted().collect(Collectors.joining(","));
+        try {
+            auditService.record(new AssistantAuditRecord(null, subject.accountId(), AssistantAuditRequestKind.GENERATION_REQUEST,
+                    outcome, "assistant-document-summary-v1", null, safety == null ? 0 : safety.inputCharacters(),
+                    safety == null ? 0 : safety.estimatedInputTokens(), outputTokens, ids, flags,
+                    response != null ? response.providerId() : providerInvoked ? generationService.providerId() : "not-invoked",
+                    response != null ? response.modelName() : providerInvoked ? generationService.modelName() : "not-invoked", result,
+                    response == null ? null : response.text(), response == null ? 0 : response.text().length(),
+                    response == null ? null : response.confidenceScore(), "NONE", "NOT_REQUESTED",
+                    Math.max(0L, (System.nanoTime() - started) / 1_000_000L), correlation));
+            metrics.summary(result, started);
+        } catch (AssistantAuditUnavailableException exception) {
+            metrics.summary("AUDIT_UNAVAILABLE", started);
+            throw exception;
+        }
     }
 
     private void requireDocumentConsent(AssistantSubject subject) {
@@ -187,21 +256,12 @@ public class GroundedQuestionService {
             AssistantAuditOutcome outcome,
             String summary,
             int outputCharacters,
-            long started) {
-        audit(subject, query, safety, sourceIds, outcome, summary, outputCharacters, started, null);
-    }
-
-    private void audit(
-            AssistantSubject subject,
-            String query,
-            AssistantPromptSafetyAssessment safety,
-            List<UUID> sourceIds,
-            AssistantAuditOutcome outcome,
-            String summary,
-            int outputCharacters,
             long started,
-            String outputForFingerprintOnly) {
+            int outputTokens,
+            AssistantProviderResponse response) {
         String correlationId = RequestContext.CORRELATION_ID.isBound() ? RequestContext.CORRELATION_ID.get() : "unbound";
+        boolean providerInvoked = response != null || outcome == AssistantAuditOutcome.PROVIDER_TIMEOUT
+                || (outcome == AssistantAuditOutcome.PROVIDER_FAILED && !sourceIds.isEmpty());
         auditService.record(new AssistantAuditRecord(
                 null,
                 subject.accountId(),
@@ -211,15 +271,15 @@ public class GroundedQuestionService {
                 query,
                 safety.inputCharacters(),
                 safety.estimatedInputTokens(),
-                properties.getMaxOutputTokens(),
+                Math.max(0, outputTokens),
                 contextIds(sourceIds),
                 safety.flags().isEmpty() ? "NONE" : safety.flags().stream().map(Enum::name).sorted().collect(Collectors.joining(",")),
-                summary.equals("GROUNDED_ANSWER") ? generationService.providerId() : "not-invoked",
-                summary.equals("GROUNDED_ANSWER") ? generationService.modelName() : "not-invoked",
+                response != null ? response.providerId() : providerInvoked ? generationService.providerId() : "not-invoked",
+                response != null ? response.modelName() : providerInvoked ? generationService.modelName() : "not-invoked",
                 summary,
-                outputForFingerprintOnly,
+                response == null ? null : response.text(),
                 outputCharacters,
-                null,
+                response == null ? null : response.confidenceScore(),
                 "NONE",
                 "NOT_REQUESTED",
                 Math.max(0L, (System.nanoTime() - started) / 1_000_000L),

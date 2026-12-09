@@ -11,20 +11,76 @@ To build and run this project locally you need:
 
 No local Gradle install is required — use the wrapper (`./gradlew`), which pins the exact Gradle version the project builds with.
 
-## Getting started
+The desktop shell requires `LIFEOS_API_BASE_URL` to be an HTTPS origin, such as
+`https://api.example.com`, with a certificate trusted by the Java runtime. It does
+not fall back to the local HTTP gateway. Configure a TLS gateway before using
+desktop authentication; paths, credentials, queries, and fragments are not
+valid in this setting. For the local stack, follow the [local HTTPS gateway setup](docs/clients.md#local-https-gateway).
+For a gateway already trusted by your JDK, set the origin when launching:
 
 ```bash
-# Configure local-only database coordinates and credentials. This file is gitignored; do not
-# reuse development passwords or commit a populated version. The stock init script creates the
-# bounded-context databases but not separate service roles, so the template makes each service reuse the
-# LIFEOS_POSTGRES_USER and LIFEOS_POSTGRES_PASSWORD bootstrap login.
-cp infrastructure/docker-compose/.env.example infrastructure/docker-compose/.env
-# Edit infrastructure/docker-compose/.env and fill LIFEOS_POSTGRES_USER and
-# LIFEOS_POSTGRES_PASSWORD. Only replace the derived service credentials after you have explicitly
-# provisioned those database roles and grants.
+LIFEOS_API_BASE_URL=https://api.example.com ./gradlew :clients:desktop-client:run
+```
 
-# start local Postgres + Redis
-docker compose -f infrastructure/docker-compose/docker-compose.yml up -d
+Replace the example origin with your gateway. Access tokens stay in memory and
+saved sign-ins use the OS credential vault.
+
+Desktop startup requires a user-owned home on a local filesystem. The default
+Keychain must be available on macOS. Windows requires Credential Manager and a
+local NTFS profile. Linux requires libsecret (`libsecret-1.so.0`), a user D-Bus
+session, and an unlocked persistent Secret Service collection. If a second
+instance shares the configured origin, close the first and restart. See
+[ADR-052](docs/adr/ADR-052-desktop-session-coordination.md) for recovery behavior.
+
+In a macOS graphical login session with Xcode Command Line Tools installed,
+run `./gradlew -PlifeosMacDesktopJourney=true :clients:desktop-client:test`.
+The test uses the normal JavaFX startup, a scratch Keychain, and a TLS fixture
+bound to a private Unix-domain socket.
+
+## Getting started
+
+If you already have a local database, keep its matching
+`infrastructure/docker-compose/.env` and `.gradle/postgres-local-password`
+and skip the fresh setup below. If only one of these files exists, restore
+the matching configuration before starting the database. The setup block
+leaves both files alone if either is present.
+
+```bash
+if [[ -e infrastructure/docker-compose/.env || -L infrastructure/docker-compose/.env ||
+      -e .gradle/postgres-local-password || -L .gradle/postgres-local-password ]]; then
+    printf '%s\n' 'Keeping existing local database configuration. Use the credentials that match your database.'
+else
+    mkdir -p .gradle &&
+    (
+        umask 077
+        set -o noclobber
+        cat infrastructure/docker-compose/.env.example > infrastructure/docker-compose/.env &&
+        openssl rand -hex 32 > .gradle/postgres-local-password
+    )
+fi
+```
+
+For fresh setup, edit the PostgreSQL assignments in
+`infrastructure/docker-compose/.env` to match this example. Replace the
+password placeholder with the single line of hex text in
+`.gradle/postgres-local-password`.
+
+```dotenv
+LIFEOS_POSTGRES_USER=lifeos_local
+LIFEOS_POSTGRES_PASSWORD=replace_with_the_generated_hex_password
+LIFEOS_POSTGRES_CREDENTIAL_FILE=../../.gradle/postgres-local-password
+```
+
+Compose resolves the relative credential path from the directory containing
+`docker-compose.yml`, including when the checkout path contains spaces. The
+generated hex value can be read unchanged by Compose and Bash. Keep these
+local credentials out of version control. Replace the derived service
+credentials only after provisioning their roles and grants.
+
+```bash
+# Start local PostgreSQL and Redis.
+docker compose --env-file infrastructure/docker-compose/.env \
+    -f infrastructure/docker-compose/docker-compose.yml up -d --wait postgres redis
 
 # Make the same bootstrap-derived datasource values available to bootRun in this shell.
 set -a

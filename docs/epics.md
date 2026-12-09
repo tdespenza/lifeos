@@ -202,7 +202,7 @@ provider/ledger operation. Only the specific capabilities that are actually impl
 #### Clients
 
 - FR81: Provide a web dashboard (Angular) [PARTIAL — standalone Angular shell now has memory-only registration/login, shared Home/Plan/Calendar/Money/Vault/Assistant/Sessions/Settings navigation, bounded Analytics metrics/trends, explicit source states, and an explicit versioned session-action confirmation affordance; full domain workflows remain]
-- FR82: Provide a desktop client (JavaFX) [PARTIAL — JavaFX shell exposes the shared destination rail, memory-only password registration/login, accessible degraded states, and a bounded session-action confirmation affordance; authenticated domain workflows, secure storage, and native packaging remain]
+- FR82: Provide a desktop client (JavaFX) [PARTIAL — JavaFX shell exposes the shared destination rail, OS-backed password sessions over HTTPS, accessible recovery states, and a bounded session-action confirmation affordance; platform qualification, full domain workflows, and native packaging remain]
 - FR83: Provide iOS and Android clients (Flutter) [PARTIAL — Flutter shell exposes shared Home/Plan/Calendar/Money/Vault/Assistant/Sessions/Settings navigation, platform-secure password auth, bounded bearer-authenticated dashboard reads, retry states, and a bounded session-action confirmation affordance; authenticated domain workflows and release packaging remain]
 
 #### Engineering Labs
@@ -310,8 +310,8 @@ provider/ledger operation. Only the specific capabilities that are actually impl
 
 The baseline UX contract is in [`docs/ux-designs/DESIGN.md`](ux-designs/DESIGN.md) and [`docs/ux-designs/EXPERIENCE.md`](ux-designs/EXPERIENCE.md). Both are currently `draft`: visual and interaction assumptions must be confirmed before client implementation is unblocked. The BMAD working run remains under the ignored `_bmad-output/planning-artifacts/ux-designs/` directory.
 
-- UX-DR1: Use one shared information architecture and terminology across Angular web, JavaFX desktop, and Flutter mobile while preserving native navigation and secure-storage conventions. [PARTIAL — all three shells expose the shared destinations and native navigation; Flutter uses platform-secure token storage, while web/desktop authenticated workflows and secure storage remain]
-- UX-DR2: Define accessible authentication flows for password, OAuth2/OIDC, and passkeys with generic errors, safe recovery, and no client-side secret leakage. [PARTIAL — web and desktop expose bounded memory-only password registration/login, web exposes passkey registration/login plus the generic one-time recovery-code flow, and mobile uses the platform secure keystore; OAuth2/OIDC and recovery communications remain]
+- UX-DR1: Use one shared information architecture and terminology across Angular web, JavaFX desktop, and Flutter mobile while preserving native navigation and secure-storage conventions. [PARTIAL — all three shells expose the shared destinations and native navigation; Flutter and JavaFX use platform credential storage; full authenticated workflows remain]
+- UX-DR2: Define accessible authentication flows for password, OAuth2/OIDC, and passkeys with generic errors, safe recovery, and no client-side secret leakage. [PARTIAL — web exposes bounded memory-only password registration/login and desktop supports password sessions with OS credential storage, web exposes passkey registration/login plus the generic one-time recovery-code flow, and mobile uses the platform secure keystore; OAuth2/OIDC and recovery communications remain]
 - UX-DR3: Define Home/Plan/Calendar/Money/Vault/Assistant/Sessions/Settings surfaces with clear ownership, freshness, partial-data, stale-data, and unauthorized states. [PARTIAL — all three shells expose the shared destinations; web has explicit source states and mobile has bounded auth/dashboard states; full data workflows remain]
 - UX-DR4: Make privacy, consent, AI uncertainty, confirmation, and destructive/revocation behavior visible and recoverable. [PARTIAL — backend consent/audit/error contracts and client neutral/unavailable states exist; authenticated side-effect UX remains]
 - UX-DR5: Meet WCAG 2.2 AA and equivalent platform guidance through keyboard/switch access, screen-reader announcements, visible focus, dynamic type, captions, and non-color state encoding. [PARTIAL — web focus/live-region/contrast/reduced-motion behavior and native accessible labels exist; full workflow audit and captions remain]
@@ -2572,6 +2572,9 @@ I want to authenticate and resume a secure session,
 So that the native client can access my authorized data.
 
 **Traceability:** FR82, FR7–FR12; NFR17–NFR26; ADR-014, ADR-020.
+
+**Status:** The JVM client implements password sign-in, secure session restoration, and
+recovery. See [ADR-052](adr/ADR-052-desktop-session-coordination.md) for platform verification.
 
 **Acceptance Criteria:**
 

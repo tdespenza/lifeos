@@ -11,6 +11,12 @@ type Trend = { metricKey: string; points: TrendPoint[]; requestedDays: number };
 type WorkspaceItem = { kind: string; id: string; title: string; detail: string; status?: string };
 type WorkspaceData = { source: string; items: WorkspaceItem[]; emptyMessage: string };
 
+class ActionRequestError extends Error {
+  constructor(readonly status: number, readonly code?: string, message = 'Action unavailable.') {
+    super(message);
+  }
+}
+
 const NAVIGATION: ReadonlyArray<{ id: Destination; label: string; description: string }> = [
   { id: 'home', label: 'Home', description: 'Priorities, reminders, and measured signals.' },
   { id: 'plan', label: 'Plan', description: 'Tasks, goals, habits, routines, and milestones.' },
@@ -149,6 +155,8 @@ const NAVIGATION: ReadonlyArray<{ id: Destination; label: string; description: s
                   <label for="assistantQuestion">Ask a bounded assistant question</label>
                   <textarea id="assistantQuestion" name="assistantQuestion" [(ngModel)]="assistantQuestion" maxlength="4000" required placeholder="What should I focus on today?"></textarea>
                   <button type="submit" class="primary" [disabled]="actionBusy || !assistantQuestion.trim()">{{ actionBusy ? 'Asking…' : 'Ask assistant' }}</button>
+                  <button *ngIf="canRetryAssistantWithDefaultBudget" type="button" class="secondary"
+                    [disabled]="actionBusy" (click)="askAssistant(true)">Retry with service default</button>
                 </form>
                 <form *ngIf="destination === 'sessions'" class="quick-form" (ngSubmit)="confirmSessionAction()" novalidate>
                   <label for="sessionId">Session ID</label>
@@ -318,7 +326,6 @@ export class DashboardComponent {
   trends: Record<string, Trend> = {};
   error?: string;
   freshness = 'Waiting for source data';
-  authenticated = false;
   authMode: 'login' | 'register' | 'recovery' = 'login';
   authBusy = false;
   authError?: string;
@@ -335,7 +342,6 @@ export class DashboardComponent {
   workspaceData?: WorkspaceData;
   workspaceLoading = false;
   workspaceError?: string;
-  actionBusy = false;
   actionMessage?: string;
   taskTitle = '';
   eventTitle = '';
@@ -344,13 +350,27 @@ export class DashboardComponent {
   transactionAmount?: number;
   transactionCategory = '';
   assistantQuestion = '';
+  private assistantBudgetRetryQuery?: string;
+  private pendingAction?: object;
   sessionId = '';
   artifactVersion = 0;
   actionItem = '';
-  private accessToken?: string;
+  private session?: { readonly accessToken: string };
   private workspaceRequestVersion = 0;
 
   constructor() {}
+
+  get authenticated(): boolean {
+    return this.session !== undefined;
+  }
+
+  get actionBusy(): boolean {
+    return this.pendingAction !== undefined;
+  }
+
+  get canRetryAssistantWithDefaultBudget(): boolean {
+    return this.assistantBudgetRetryQuery === this.assistantQuestion.trim();
+  }
 
   get currentItem() {
     return this.navigation.find((item) => item.id === this.destination) ?? this.navigation[0];
@@ -422,8 +442,7 @@ export class DashboardComponent {
       if (!response.ok) throw new Error('authentication failed');
       const result = await response.json() as { accessToken?: string };
       if (!result.accessToken) throw new Error('authentication response incomplete');
-      this.accessToken = result.accessToken;
-      this.authenticated = true;
+      this.session = { accessToken: result.accessToken };
       this.password = '';
       this.recoveryCode = '';
       this.freshness = 'Waiting for source data';
@@ -476,8 +495,7 @@ export class DashboardComponent {
       if (!assertionResponse.ok) throw new Error('passkey assertion rejected');
       const result = await assertionResponse.json() as { accessToken?: string };
       if (!result.accessToken) throw new Error('passkey response incomplete');
-      this.accessToken = result.accessToken;
-      this.authenticated = true;
+      this.session = { accessToken: result.accessToken };
       this.freshness = 'Waiting for source data';
       this.loadDashboard();
     } catch {
@@ -489,8 +507,7 @@ export class DashboardComponent {
 
   signOut(): void {
     this.workspaceRequestVersion++;
-    this.accessToken = undefined;
-    this.authenticated = false;
+    this.session = undefined;
     this.dashboard = undefined;
     this.trends = {};
     this.freshness = 'Waiting for source data';
@@ -501,6 +518,7 @@ export class DashboardComponent {
     this.workspaceData = undefined;
     this.workspaceError = undefined;
     this.workspaceLoading = false;
+    this.pendingAction = undefined;
     this.actionMessage = undefined;
     this.taskTitle = '';
     this.eventTitle = '';
@@ -509,6 +527,7 @@ export class DashboardComponent {
     this.transactionAmount = undefined;
     this.transactionCategory = '';
     this.assistantQuestion = '';
+    this.assistantBudgetRetryQuery = undefined;
     this.sessionId = '';
     this.artifactVersion = 0;
     this.actionItem = '';
@@ -611,8 +630,7 @@ export class DashboardComponent {
       title: this.taskTitle.trim(),
       priority: 3,
       dueAt: null,
-    }, 'Task created.');
-    this.taskTitle = '';
+    }, 'Task created.', () => { this.taskTitle = ''; });
   }
 
   async createCalendarEvent(): Promise<void> {
@@ -625,10 +643,11 @@ export class DashboardComponent {
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
       recurrence: null,
       reminders: [],
-    }, 'Calendar event created.');
-    this.eventTitle = '';
-    this.eventStart = '';
-    this.eventEnd = '';
+    }, 'Calendar event created.', () => {
+      this.eventTitle = '';
+      this.eventStart = '';
+      this.eventEnd = '';
+    });
   }
 
   async createTransaction(): Promise<void> {
@@ -640,67 +659,93 @@ export class DashboardComponent {
       occurredOn: new Date().toISOString().slice(0, 10),
       merchant: null,
       category: this.transactionCategory.trim(),
-    }, 'Expense recorded.');
-    this.transactionAmount = undefined;
-    this.transactionCategory = '';
+    }, 'Expense recorded.', () => {
+      this.transactionAmount = undefined;
+      this.transactionCategory = '';
+    });
   }
 
-  async askAssistant(): Promise<void> {
-    this.actionBusy = true;
-    this.actionMessage = undefined;
-    try {
-      const result = await this.postJson('/api/v1/assistant/grounded-questions', {
-        query: this.assistantQuestion.trim(),
-        maxOutputTokens: 256,
-        maxSources: 4,
-      });
-      const answer = this.isRecord(result) && typeof result['content'] === 'string'
-        ? result['content']
-        : 'The assistant returned a bounded response.';
-      this.actionMessage = answer;
-    } catch {
-      this.actionMessage = 'The assistant is unavailable or does not have enough indexed evidence.';
-    } finally {
-      this.actionBusy = false;
-    }
+  async askAssistant(useServiceBudget = false): Promise<void> {
+    const query = this.assistantQuestion.trim();
+    if (!query || (useServiceBudget && !this.canRetryAssistantWithDefaultBudget)) return;
+    await this.runAction(async (isCurrent) => {
+      this.assistantBudgetRetryQuery = undefined;
+      try {
+        const result = await this.postJson('/api/v1/assistant/grounded-questions', {
+          query,
+          maxSources: 4,
+          ...(useServiceBudget ? {} : { maxOutputTokens: 256 }),
+        });
+        if (!isCurrent()) return;
+        this.actionMessage = this.isRecord(result) && typeof result['content'] === 'string'
+          ? result['content']
+          : 'The assistant returned a bounded response.';
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (error instanceof ActionRequestError && error.status === 422 && error.code === 'GROUNDED_ANSWER_BUDGET_TOO_SMALL') {
+          this.actionMessage = error.message;
+          if (!useServiceBudget) this.assistantBudgetRetryQuery = query;
+        } else {
+          this.actionMessage = 'The assistant is temporarily unavailable. Try again.';
+        }
+      }
+    });
   }
 
   async confirmSessionAction(): Promise<void> {
     const sessionId = this.sessionId.trim();
     const actionItem = this.actionItem.trim();
     if (!sessionId || !actionItem || !Number.isInteger(this.artifactVersion) || this.artifactVersion < 0) return;
-    this.actionBusy = true;
-    this.actionMessage = undefined;
-    try {
-      await this.postJson(`/api/v1/media/sessions/${encodeURIComponent(sessionId)}/post-session/tasks`, {
-        actionItem,
-        priority: 3,
-        dueAt: null,
-      }, {
-        'Idempotency-Key': crypto.randomUUID(),
-        'If-Match': `"${this.artifactVersion}"`,
-      });
-      this.actionMessage = 'Follow-up task created.';
-      this.actionItem = '';
-      await this.loadWorkspaceData();
-    } catch {
-      this.actionMessage = 'The action item could not be confirmed. Check the session and artifact version, then try again.';
-    } finally {
-      this.actionBusy = false;
-    }
+    await this.runAction(async (isCurrent) => {
+      try {
+        await this.postJson(`/api/v1/media/sessions/${encodeURIComponent(sessionId)}/post-session/tasks`, {
+          actionItem,
+          priority: 3,
+          dueAt: null,
+        }, {
+          'Idempotency-Key': crypto.randomUUID(),
+          'If-Match': `"${this.artifactVersion}"`,
+        });
+        if (!isCurrent()) return;
+        this.actionMessage = 'Follow-up task created.';
+        this.actionItem = '';
+        await this.loadWorkspaceData();
+      } catch {
+        if (isCurrent()) {
+          this.actionMessage = 'The action item could not be confirmed. Check the session and artifact version, then try again.';
+        }
+      }
+    });
   }
 
-  private async performAction(path: string, body: Record<string, unknown>, successMessage: string): Promise<void> {
-    this.actionBusy = true;
+  private async performAction(
+    path: string, body: Record<string, unknown>, successMessage: string, clearForm: () => void,
+  ): Promise<void> {
+    await this.runAction(async (isCurrent) => {
+      try {
+        await this.postJson(path, body, { 'Idempotency-Key': crypto.randomUUID() });
+        if (!isCurrent()) return;
+        this.actionMessage = successMessage;
+        await this.loadWorkspaceData();
+      } catch {
+        if (isCurrent()) this.actionMessage = 'That action could not be completed. No partial private state was shown.';
+      } finally {
+        if (isCurrent()) clearForm();
+      }
+    });
+  }
+
+  private async runAction(perform: (isCurrent: () => boolean) => Promise<void>): Promise<void> {
+    const session = this.session;
+    if (!session || this.pendingAction) return;
+    const action = {};
+    const isCurrent = () => this.session === session && this.pendingAction === action;
+    this.pendingAction = action;
     this.actionMessage = undefined;
     try {
-      await this.postJson(path, body, { 'Idempotency-Key': crypto.randomUUID() });
-      this.actionMessage = successMessage;
-      await this.loadWorkspaceData();
-    } catch {
-      this.actionMessage = 'That action could not be completed. No partial private state was shown.';
+      await perform(isCurrent);
     } finally {
-      this.actionBusy = false;
+      if (isCurrent()) this.pendingAction = undefined;
     }
   }
 
@@ -714,8 +759,14 @@ export class DashboardComponent {
         headers: { ...this.authHeaders(), 'Content-Type': 'application/json', ...extraHeaders },
         body: JSON.stringify(body),
       });
-      if (!response.ok) throw new Error('action unavailable');
-      return await response.json().catch(() => ({}));
+      const result: unknown = await response.json().catch(() => ({}));
+      if (response.ok) return result;
+      const error = this.isRecord(result) ? result : {};
+      throw new ActionRequestError(
+        response.status,
+        typeof error['code'] === 'string' ? error['code'] : undefined,
+        typeof error['message'] === 'string' ? error['message'] : undefined,
+      );
     } finally {
       window.clearTimeout(timeout);
     }
@@ -868,8 +919,8 @@ export class DashboardComponent {
   }
 
   private authHeaders(): Record<string, string> {
-    return this.accessToken
-      ? { Accept: 'application/json', Authorization: `Bearer ${this.accessToken}` }
+    return this.session
+      ? { Accept: 'application/json', Authorization: `Bearer ${this.session.accessToken}` }
       : { Accept: 'application/json' };
   }
 }

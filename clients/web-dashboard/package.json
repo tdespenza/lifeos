@@ -5,7 +5,7 @@
   "scripts": {
     "start": "ng serve",
     "build": "ng build",
-    "test": "ng test --watch=false"
+    "test": "node --test"
   },
   "dependencies": {
     "@angular/common": "^20.2.0",

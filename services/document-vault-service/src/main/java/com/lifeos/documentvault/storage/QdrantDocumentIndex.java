@@ -11,8 +11,9 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -27,44 +28,58 @@ import org.springframework.web.client.RestClientResponseException;
 public class QdrantDocumentIndex {
 
     private final RestClient restClient;
+    private final DocumentChunks chunks;
     private final QdrantDocumentProperties properties;
     private final DocumentVaultMetrics metrics;
     private final AtomicBoolean collectionReady = new AtomicBoolean();
 
     @Autowired
     public QdrantDocumentIndex(
-            RestClient.Builder builder, QdrantDocumentProperties properties, DocumentVaultMetrics metrics) {
+            RestClient.Builder builder, QdrantDocumentProperties properties, DocumentVaultMetrics metrics,
+            DocumentChunks chunks) {
         HttpClient httpClient = HttpClient.newBuilder().connectTimeout(properties.getTimeout()).build();
         JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory(httpClient);
         factory.setReadTimeout(properties.getTimeout());
         restClient = builder.baseUrl(properties.getBaseUrl()).requestFactory(factory).build();
         this.properties = properties;
+        this.chunks = chunks;
         this.metrics = metrics;
     }
 
     QdrantDocumentIndex(RestClient restClient, QdrantDocumentProperties properties, DocumentVaultMetrics metrics) {
         this.restClient = restClient;
         this.properties = properties;
+        this.chunks = new DocumentChunks(properties);
         this.metrics = metrics;
     }
 
-    public void index(VaultDocument document, String searchableText) {
-        if (!properties.isEnabled() || document == null || !StringUtils.hasText(searchableText)) {
+    public boolean isEnabled() {
+        return properties.isEnabled();
+    }
+
+    public void index(VaultDocument document, Supplier<String> sourceText, LongSupplier currentVersion) {
+        if (!isEnabled()) {
             return;
         }
         try {
-            ensureCollection();
-            List<Map<String, Object>> points = points(document, searchableText);
+            List<Map<String, Object>> points = points(document, sourceText.get());
             if (!points.isEmpty()) {
+                ensureCollection();
                 restClient.put()
                         .uri(uriBuilder -> uriBuilder.path("/collections/{collection}/points")
                                 .queryParam("wait", "true")
+                                .queryParam("ordering", "strong")
                                 .build(properties.getCollection()))
                         .contentType(MediaType.APPLICATION_JSON)
                         .headers(this::addApiKey)
                         .body(Map.of("points", points))
                         .retrieve()
                         .toBodilessEntity();
+            }
+            // Read after the upsert so a late writer also removes its own superseded points.
+            long version = currentVersion.getAsLong();
+            if (version > 0) {
+                deleteSupersededPoints(document, version);
             }
             metrics.record("vector_index", "success");
         } catch (RuntimeException exception) {
@@ -73,6 +88,24 @@ public class QdrantDocumentIndex {
             // document unavailable. Retrieval reports dependency degradation separately.
             metrics.record("vector_index", "unavailable");
         }
+    }
+
+    private void deleteSupersededPoints(VaultDocument document, long currentVersion) {
+        ensureCollection();
+        restClient.post()
+                .uri(uriBuilder -> uriBuilder.path("/collections/{collection}/points/delete")
+                        .queryParam("wait", "true")
+                        .queryParam("ordering", "strong")
+                        .build(properties.getCollection()))
+                .contentType(MediaType.APPLICATION_JSON)
+                .headers(this::addApiKey)
+                .body(Map.of("filter", Map.of("must", List.of(
+                        Map.of("key", "document_id", "match", Map.of("value", document.getId())),
+                        Map.of("key", "owner_account_id", "match", Map.of("value", document.getOwnerAccountId())),
+                        Map.of("key", "tenant_id", "match", Map.of("value", document.getTenantId())),
+                        Map.of("key", "document_version", "range", Map.of("lt", currentVersion))))))
+                .retrieve()
+                .toBodilessEntity();
     }
 
     private void ensureCollection() {
@@ -102,29 +135,18 @@ public class QdrantDocumentIndex {
     }
 
     private List<Map<String, Object>> points(VaultDocument document, String searchableText) {
-        int chunkSize = properties.getMaxChunkCharacters();
-        int maxChunks = properties.getMaxChunksPerDocument();
         List<Map<String, Object>> points = new ArrayList<>();
-        for (int offset = 0, chunkNumber = 0;
-                offset < searchableText.length() && chunkNumber < maxChunks;
-                offset += chunkSize, chunkNumber++) {
-            String snippet = searchableText.substring(offset, Math.min(searchableText.length(), offset + chunkSize)).strip();
-            if (snippet.isBlank()) {
-                continue;
-            }
-            UUID chunkId = UUID.nameUUIDFromBytes(
-                    (document.getId() + ":" + document.getVersion() + ":" + chunkNumber)
-                            .getBytes(StandardCharsets.UTF_8));
+        for (var chunk : chunks.partition(document, searchableText)) {
             points.add(Map.of(
-                    "id", chunkId,
-                    "vector", embed(snippet),
+                    "id", chunk.id(),
+                    "vector", embed(chunk.text()),
                     "payload", Map.of(
                             "document_id", document.getId(),
-                            "chunk_id", chunkId,
+                            "chunk_id", chunk.id(),
                             "owner_account_id", document.getOwnerAccountId(),
                             "tenant_id", document.getTenantId(),
                             "document_version", document.getVersion(),
-                            "snippet", snippet)));
+                            "snippet", chunk.text())));
         }
         return List.copyOf(points);
     }

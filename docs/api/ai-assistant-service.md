@@ -116,17 +116,38 @@ unavailable provider returns the existing fail-closed `503` envelope.
 }
 ```
 
-When `QDRANT_ENABLED=true`, retrieval uses the deterministic 32-dimensional embedding projection
-and a Qdrant payload filter for the authenticated `owner_account_id`. The response returns only
-document UUIDs as durable source identifiers; bounded snippets are sent to the explicitly enabled
-provider and never written to the assistant database or logs. An empty index returns `200` with
-`evidenceSufficient=false` and an explicit insufficient-evidence answer. A disabled/unreachable
-Qdrant or provider returns `503 GROUNDED_ANSWER_UNAVAILABLE`; the service never falls back to an
-unbounded PostgreSQL scan or invents an answer. Grounded questions and document summaries require
-active Profile AI personalization consent with the `DOCUMENTS` context category; missing or
-revoked consent returns `403 DOCUMENT_AI_NOT_AUTHORIZED` before vector retrieval.
+The assistant searches Qdrant with mandatory authenticated owner and personal tenant filters.
+Vault revalidates the end user, checks the current document version and read policy, then
+reconstructs each eligible excerpt from private object storage. The assistant returns excerpts
+labeled with the matching `sourceDocumentIds`. The assistant selects passages using normalized
+topic terms, common English wording variants, and explicit date, location, amount, or field values.
+Dates may use month-first or day-first English forms. The Assistant binds a date to the named
+event and any explicit region before comparing sources. A referring sentence can supply the date
+when its preceding statement names the requested event. Vault budgets the two sentences together
+and gives short complete passages room before larger windows. A text extraction cutoff cannot
+serve as a sentence boundary. Quotes preserve the complete supporting assertion, including its
+scope, comparisons, and alternatives. A field that only points elsewhere does not supply a value.
+An explicit correction replaces an earlier assertion for the same event and scope when Vault
+supplies them together. If applicable dates conflict, the response quotes both sides or returns
+the budget error if they cannot fit together.
+Repeated passages from one source count once toward the response budget. An excerpt
+may still be insufficient to answer the full question, so the response sets `evidenceSufficient=false`,
+`providerId=NONE`, `modelName=NONE`, and `confidenceScore=null`. The `maxOutputTokens` field
+bounds the excerpt response at four UTF-16 code units per requested token, including source labels
+and the limitation notice. If no passage supports the requested fact, the service returns `200`
+with an insufficient-evidence message, `degraded=true`, and an empty source list. If evidence supports
+the fact but no complete labeled passage or set of conflicting date passages fits, the service returns
+`422 GROUNDED_ANSWER_BUDGET_TOO_SMALL`. Increase `maxOutputTokens` or omit it for the service
+default. The web dashboard shows this guidance and offers a retry using the service default.
+The dashboard applies action results only to the session and request that started them. A narrower
+question can help when the default budget is also too small.
 
-`POST /api/v1/assistant/documents/{documentId}/summary` uses the same owner-filtered index and
+Unavailable Qdrant, Vault, downstream Identity or source storage produces a content-free,
+retryable `503 GROUNDED_ANSWER_UNAVAILABLE`. Grounded questions and document summaries require
+active Profile AI personalization consent with the `DOCUMENTS` context category. Missing or
+revoked consent returns `403 DOCUMENT_AI_NOT_AUTHORIZED` before retrieval.
+
+`POST /api/v1/assistant/documents/{documentId}/summary` uses the owner-filtered index and
 returns `documentVersion`, bounded `sourceChunkIds`, and a generated summary. The authenticated
 Profile must have active AI personalization consent with the `DOCUMENTS` context category; a
 missing or revoked category returns `403 DOCUMENT_AI_NOT_AUTHORIZED` before retrieval. Older
@@ -139,8 +160,9 @@ bounded development workflow, not a claim of production model quality.
 For the local reference stack, start Qdrant explicitly and opt both services in:
 `docker compose --env-file infrastructure/docker-compose/.env -f infrastructure/docker-compose/docker-compose.yml --profile vector up -d qdrant`,
 then set `QDRANT_ENABLED=true` and `DOCUMENT_VAULT_QDRANT_ENABLED=true` in the untracked service
-environment. The local profile is loopback-only and unauthenticated; it is not a production
-security boundary.
+environment. Grounded questions also require the private Vault evidence RPC and its mTLS
+credentials. The [retrieval runbook](../operations/grounded-document-retrieval.md) lists the
+settings, dependency signals and local benchmark.
 
 ## Request a response
 

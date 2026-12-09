@@ -16,8 +16,7 @@ import org.springframework.stereotype.Component;
 
 /**
  * Runs a deployment-provided Tesseract executable without a shell and with strict process,
- * output, and format bounds. A failure is intentionally treated as an empty search contribution;
- * the verified document object remains available.
+ * output, and format bounds. Upload may ignore OCR failure. Evidence reconstruction must surface it.
  */
 @Component
 final class BoundedTesseractDocumentOcrExtractor implements DocumentOcrExtractor {
@@ -48,7 +47,7 @@ final class BoundedTesseractDocumentOcrExtractor implements DocumentOcrExtractor
                             "--quiet",
                             objectPath.toString(),
                             "stdout")
-                    .redirectErrorStream(true)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
                     .start();
             Process runningProcess = process;
             outputReader = Executors.newSingleThreadExecutor();
@@ -58,21 +57,21 @@ final class BoundedTesseractDocumentOcrExtractor implements DocumentOcrExtractor
             if (!process.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
                 process.destroyForcibly();
                 process.waitFor(250, TimeUnit.MILLISECONDS);
-                return "";
+                throw new DocumentObjectStorageException();
             }
             if (process.exitValue() != 0) {
-                return "";
+                throw new DocumentObjectStorageException();
             }
             try {
                 return sanitize(output.get(250, TimeUnit.MILLISECONDS));
             } catch (ExecutionException | java.util.concurrent.TimeoutException exception) {
-                return "";
+                throw new DocumentObjectStorageException(exception);
             }
         } catch (IOException | InterruptedException exception) {
             if (exception instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            return "";
+            throw new DocumentObjectStorageException(exception);
         } finally {
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();

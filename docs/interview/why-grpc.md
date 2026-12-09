@@ -6,8 +6,9 @@ Calendar, Finance, Task, Document, and Analytics protobuf/gRPC descriptors. Task
 Finance, and Analytics expose opt-in workload-authenticated mTLS metrics/projection hosts, and the
 gateway can use the bounded dashboard hosts for its personal view when deployment certificates and
 workload tokens are configured. Current services still use REST for public traffic and a narrow,
-workload-authenticated REST adapter for Identity validation/authorization; Document retrieval
-transport and production-wide certificate rollout remain pending.
+workload-authenticated REST adapter for Identity validation and authorization. Document Vault's
+opt-in retrieval RPC uses mTLS and a workload token and revalidates the end user through Identity.
+Production-wide certificate rollout remains pending.
 
 The reasoning is about what happens as the service count grows across the twelve current modules and future roadmap additions — things like the AI orchestrator calling the algorithm engine per user action, or the task service asking the calendar service to resolve a scheduling conflict. Those are synchronous, request/response calls where the caller genuinely needs an answer before it can proceed, so it's a different problem from the async eventing Kafka/Pulsar will handle.
 

@@ -1,5 +1,6 @@
 package com.lifeos.documentvault.authorization;
 
+import com.lifeos.grpc.document.v1.DocumentEvidenceContract;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -19,7 +20,7 @@ public record DocumentVaultSubject(UUID accountId, UUID sessionId, String authen
 
     /** The current platform tenancy model gives each account one personal tenant. */
     public String tenantId() {
-        return accountId.toString();
+        return DocumentEvidenceContract.personalTenantId(accountId);
     }
 
     @Override

@@ -18,8 +18,9 @@ Use gRPC (Protocol Buffers + HTTP/2) for all synchronous internal service-to-ser
 
 The repository now contains opt-in mTLS gRPC metrics hosts for Task/Goal, Calendar, and Finance,
 plus a gateway client for their personal dashboard contracts. Those hosts are deployment-owned and
-disabled by default until certificates and workload tokens are provisioned; Document/Analytics
-transport and a complete service-mesh rollout remain future work. Story 1.6 therefore still uses
+disabled by default until certificates and workload tokens are provisioned. Document Vault also
+hosts an opt-in mTLS evidence service for the assistant. A complete service-mesh rollout remains
+future work. Story 1.6 therefore still uses
 one narrow internal REST/JSON bridge between
 `task-goal-service` and `identity-service` for durable JWT validation and authorization
 decisions. It is explicitly a migration seam, not a new default for internal calls: it uses

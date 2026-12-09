@@ -3,7 +3,6 @@ package com.lifeos.assistant.retrieval;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -36,7 +35,7 @@ class GroundedQuestionServiceTest {
 
         assertThatThrownBy(() -> service.summarize(SUBJECT, UUID.randomUUID(), null))
                 .isInstanceOf(GroundedDocumentDeniedException.class);
-        assertThatThrownBy(() -> service.answer(SUBJECT, "private question", null, 8))
+        assertThatThrownBy(() -> service.answer(SUBJECT, "Bearer test", "private question", null, 8))
                 .isInstanceOf(GroundedDocumentDeniedException.class);
         verifyNoInteractions(vectorStore);
     }
@@ -88,6 +87,7 @@ class GroundedQuestionServiceTest {
                 generation,
                 mock(AssistantAuditService.class),
                 properties,
-                profileClient);
+                profileClient,
+                mock(AssistantVaultEvidenceClient.class));
     }
 }

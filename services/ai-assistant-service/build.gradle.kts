@@ -6,6 +6,8 @@ plugins {
 
 dependencies {
     implementation(project(":contracts:event-contracts"))
+    implementation(project(":contracts:grpc-contracts"))
+    implementation("io.grpc:grpc-netty-shaded:1.83.1")
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-actuator")
     implementation("org.springframework.boot:spring-boot-starter-data-jpa")

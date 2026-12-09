@@ -70,9 +70,10 @@ metadata-searchable, so this is not an exhaustive legal-discovery or vector sear
 full-document extractor or vector index must be separately authorized, tenant-filtered,
 retention-aware, and bounded; it must not reuse this metadata endpoint to expose raw content.
 
-No download, AI summary, Trust Ledger call, or RAG query is present. FR42 has a durable request
-and outbox foundation, while external anchoring remains pending rather than being represented by
-a placeholder success state.
+Private RAG evidence now uses the authenticated Vault boundary described in
+[ADR-033](ADR-033-bounded-qdrant-document-grounding.md). The public Vault API exposes metadata
+and proof status. FR42 has a durable request and outbox foundation. External anchoring requires
+a configured deployment.
 
 ## Verification
 

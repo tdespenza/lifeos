@@ -1,8 +1,15 @@
 package com.lifeos.finance.api;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -15,19 +22,35 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lifeos.finance.audit.FinanceSecurityAuditEventRepository;
 import com.lifeos.finance.authorization.FinanceAccessService;
+import com.lifeos.finance.authorization.FinanceAuthorizationActions;
+import com.lifeos.finance.authorization.FinanceAuthorizationDenied;
 import com.lifeos.finance.authorization.FinanceSubject;
+import com.lifeos.finance.domain.FinanceBudget;
 import com.lifeos.finance.domain.FinanceBudgetRepository;
 import com.lifeos.finance.domain.FinancialGoalContributionRepository;
 import com.lifeos.finance.domain.FinancialGoalRepository;
+import com.lifeos.finance.domain.FinancialTransaction;
 import com.lifeos.finance.domain.FinancialTransactionRepository;
 import com.lifeos.finance.domain.TransactionCategoryCorrectionRepository;
+import com.lifeos.finance.domain.TransactionDirection;
+import com.lifeos.finance.grpc.FinanceMetricsGrpcService;
 import com.lifeos.finance.idempotency.FinanceMutationIdempotencyRepository;
+import com.lifeos.grpc.v1.DashboardCaller;
+import com.lifeos.grpc.v1.FinanceMetrics;
+import com.lifeos.grpc.v1.ScopedDashboardRequest;
+import io.grpc.Context;
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
+import java.time.LocalDate;
+import java.util.List;
 import java.util.UUID;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -81,6 +104,9 @@ class FinanceControllerContractTest {
     @Autowired
     private FinanceSecurityAuditEventRepository auditRepository;
 
+    @Autowired
+    private FinanceMetricsGrpcService metricsService;
+
     @MockitoBean
     private FinanceAccessService accessService;
 
@@ -98,6 +124,70 @@ class FinanceControllerContractTest {
         reset(accessService);
         subject = subject();
         when(accessService.authenticate(anyString())).thenReturn(subject);
+    }
+
+    @Test
+    void dashboardCountsTheSameScopedBudgetAndTransactionSamplesOnEitherTransport() throws Exception {
+        var day = LocalDate.of(2026, 8, 1);
+        var otherOwner = UUID.randomUUID();
+        var otherTenant = UUID.randomUUID().toString();
+        budgetRepository.saveAllAndFlush(List.of(
+                budget(subject.accountId(), subject.tenantId(), day),
+                budget(otherOwner, subject.tenantId(), day),
+                budget(subject.accountId(), otherTenant, day)));
+        transactionRepository.saveAllAndFlush(IntStream.range(0, 101)
+                .mapToObj(index -> posting(subject.accountId(), subject.tenantId(), day))
+                .toList());
+        transactionRepository.saveAllAndFlush(List.of(
+                posting(otherOwner, subject.tenantId(), day),
+                posting(subject.accountId(), otherTenant, day)));
+
+        mockMvc.perform(get("/api/v1/finance/budgets/dashboard").header(HttpHeaders.AUTHORIZATION, BEARER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.count").value(1))
+                .andExpect(jsonPath("$.atLimit").value(false));
+        mockMvc.perform(get("/api/v1/finance/transactions/dashboard").header(HttpHeaders.AUTHORIZATION, BEARER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.count").value(100))
+                .andExpect(jsonPath("$.atLimit").value(true));
+        var grpc = ArgumentCaptor.forClass(FinanceMetrics.class);
+        verify(readGrpcMetrics()).onNext(grpc.capture());
+        assertThat(grpc.getValue()).satisfies(metrics -> {
+            assertThat(metrics.getBudgetCount()).isEqualTo(1);
+            assertThat(metrics.getBudgetsAtLimit()).isFalse();
+            assertThat(metrics.getTransactionCount()).isEqualTo(100);
+            assertThat(metrics.getTransactionsAtLimit()).isTrue();
+        });
+    }
+
+    @Test
+    void dashboardRequiresBothFinanceListDecisionsOnEitherTransport() throws Exception {
+        doThrow(new FinanceAuthorizationDenied()).when(accessService)
+                .authorize(eq(subject), eq(FinanceAuthorizationActions.TRANSACTION_LIST), any());
+
+        mockMvc.perform(get("/api/v1/finance/transactions/dashboard").header(HttpHeaders.AUTHORIZATION, BEARER))
+                .andExpect(status().isForbidden());
+        var grpc = ArgumentCaptor.forClass(FinanceMetrics.class);
+        verify(readGrpcMetrics()).onNext(grpc.capture());
+        assertThat(grpc.getValue().getStatus()).isEqualTo("PARTIAL");
+
+        doThrow(new FinanceAuthorizationDenied()).when(accessService)
+                .authorize(eq(subject), eq(FinanceAuthorizationActions.BUDGET_LIST), any());
+
+        mockMvc.perform(get("/api/v1/finance/budgets/dashboard").header(HttpHeaders.AUTHORIZATION, BEARER))
+                .andExpect(status().isForbidden());
+        var response = readGrpcMetrics();
+        verify(response).onError(argThat(error -> Status.fromThrowable(error).getCode() == Status.Code.PERMISSION_DENIED));
+        verify(response, never()).onNext(any());
+    }
+
+    private static FinanceBudget budget(UUID owner, String tenant, LocalDate date) {
+        return new FinanceBudget(UUID.randomUUID(), owner, tenant, "food", "USD", 2000, date, date.plusDays(29));
+    }
+
+    private static FinancialTransaction posting(UUID owner, String tenant, LocalDate date) {
+        return new FinancialTransaction(UUID.randomUUID(), owner, tenant, "USD", 100, TransactionDirection.EXPENSE,
+                date, null, "food");
     }
 
     @Test
@@ -185,6 +275,17 @@ class FinanceControllerContractTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(budgetJson()))
                 .andExpect(status().isBadRequest());
+    }
+
+    @SuppressWarnings("unchecked")
+    private StreamObserver<FinanceMetrics> readGrpcMetrics() {
+        StreamObserver<FinanceMetrics> response = mock(StreamObserver.class);
+        var request = ScopedDashboardRequest.newBuilder().setAccountId(subject.accountId().toString())
+                .setTenantId(subject.tenantId()).setPeriodDays(30).build();
+        var caller = new DashboardCaller(subject.sessionId(), subject.authenticationMethod(), subject.accessTokenProof());
+        Context.current().withValue(DashboardCaller.CONTEXT, caller)
+                .run(() -> metricsService.getMetrics(request, response));
+        return response;
     }
 
     private FinanceSubject subject() {

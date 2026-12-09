@@ -21,7 +21,7 @@ document is not required for reproducing these local fixtures.
 | Platform threads vs. virtual threads | A real concurrent-I/O workload to benchmark against | Bounded lab smoke measured; production load not started |
 | `CompletableFuture` vs. structured concurrency | A production fan-out workload | Bounded lab smoke measured; production load not started |
 | REST vs. gRPC latency | A deployed paired endpoint and representative payload | Contracts and three opt-in gRPC hosts exist; latency run not started |
-| GraphQL aggregation performance | A representative authenticated dashboard workload | Bounded GraphQL exists; run not started |
+| GraphQL aggregation performance | A representative authenticated dashboard workload | [DashboardV1 local smoke measured](2026-12-05-graphql-dashboard-smoke.md); deployment benchmark pending |
 | PostgreSQL query plans | A provisioned identity/task-goal Postgres schema and representative data | Opt-in read-only identity email-plan probe added; production query-plan result not claimed |
 | Redis rate-limit and challenge-state latency and operation outcomes | No benchmark harness or representative load profile exists yet | Not started |
 | Vector search latency | No vector database exists yet | Not started |

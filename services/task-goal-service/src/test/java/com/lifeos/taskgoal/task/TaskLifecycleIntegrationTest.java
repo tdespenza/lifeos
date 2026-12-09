@@ -1,9 +1,13 @@
 package com.lifeos.taskgoal.task;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -17,19 +21,33 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lifeos.grpc.v1.DashboardCaller;
+import com.lifeos.grpc.v1.ScopedDashboardRequest;
+import com.lifeos.grpc.v1.TaskMetrics;
 import com.lifeos.taskgoal.authorization.TaskAccessService;
 import com.lifeos.taskgoal.authorization.TaskAuthorizationActions;
 import com.lifeos.taskgoal.authorization.TaskAuthorizationDenied;
 import com.lifeos.taskgoal.authorization.TaskSubject;
+import com.lifeos.taskgoal.grpc.TaskMetricsGrpcService;
 import com.lifeos.taskgoal.task.idempotency.TaskCommandIdempotencyRepository;
+import io.grpc.Context;
+import io.grpc.Status;
+import io.grpc.stub.StreamObserver;
+import jakarta.persistence.EntityManagerFactory;
+import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
+import java.util.stream.IntStream;
+import org.hibernate.SessionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
@@ -40,6 +58,7 @@ import org.springframework.test.web.servlet.MvcResult;
     "spring.datasource.username=sa",
     "spring.datasource.password=task-goal-test-password",
     "spring.jpa.hibernate.ddl-auto=validate",
+    "spring.jpa.properties.hibernate.generate_statistics=true",
     "spring.flyway.enabled=true",
     "spring.flyway.locations=classpath:db/migration-h2",
     "identity.workload-token=integration-test-workload-token"
@@ -61,7 +80,13 @@ class TaskLifecycleIntegrationTest {
     private TaskRepository taskRepository;
 
     @Autowired
+    private EntityManagerFactory entityManagerFactory;
+
+    @Autowired
     private TaskCommandIdempotencyRepository idempotencyRepository;
+
+    @Autowired
+    private TaskMetricsGrpcService metricsService;
 
     @MockitoBean
     private TaskAccessService accessService;
@@ -116,6 +141,69 @@ class TaskLifecycleIntegrationTest {
                 .authorize(eq(subject), eq(TaskAuthorizationActions.CREATE), org.mockito.ArgumentMatchers.any());
         verify(accessService).authorize(eq(subject), eq(TaskAuthorizationActions.LIST), org.mockito.ArgumentMatchers.any());
         verify(accessService).authorize(eq(subject), eq(TaskAuthorizationActions.READ), org.mockito.ArgumentMatchers.any());
+    }
+
+    @Test
+    void dashboardProjectsOnlyTheScopedFirstPageAndPlanCanReloadNewTasks() throws Exception {
+        var foreignOwner = new Task(UUID.randomUUID(), "Other account", UUID.randomUUID(), subject.tenantId());
+        var foreignTenant = new Task(UUID.randomUUID(), "Other tenant", subject.accountId(), "another-tenant");
+        for (var task : List.of(foreignOwner, foreignTenant)) {
+            ReflectionTestUtils.setField(task, "createdAt", Instant.parse("2099-01-01T00:00:00Z"));
+        }
+        taskRepository.saveAllAndFlush(List.of(foreignOwner, foreignTenant));
+        var history = IntStream.range(0, 102)
+                .mapToObj(index -> {
+                    var task = new Task(UUID.randomUUID(), "Task " + index, subject.accountId(), subject.tenantId());
+                    task.complete();
+                    ReflectionTestUtils.setField(task, "createdAt", Instant.parse("2020-01-01T00:00:00Z"));
+                    return task;
+                })
+                .toList();
+        taskRepository.saveAllAndFlush(history);
+        var newest = create("New Plan task", "plan-create-key");
+
+        var statistics = entityManagerFactory.unwrap(SessionFactory.class).getStatistics();
+        statistics.clear();
+        mockMvc.perform(get("/api/v1/tasks/dashboard").header("Authorization", BEARER))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(100))
+                .andExpect(jsonPath("$.active").value(1))
+                .andExpect(jsonPath("$.completed").value(99))
+                .andExpect(jsonPath("$.atLimit").value(true));
+        assertThat(statistics.getEntityLoadCount()).isZero();
+        assertThat(statistics.getQueries()).singleElement().satisfies(query ->
+                assertThat(statistics.getQueryStatistics(query).getExecutionRowCount()).isEqualTo(100));
+
+        var grpc = ArgumentCaptor.forClass(TaskMetrics.class);
+        verify(readGrpcMetrics()).onNext(grpc.capture());
+        assertThat(grpc.getValue()).satisfies(metrics -> {
+            assertThat(metrics.getTotal()).isEqualTo(100);
+            assertThat(metrics.getActive()).isEqualTo(1);
+            assertThat(metrics.getCompleted()).isEqualTo(99);
+            assertThat(metrics.getAtLimit()).isTrue();
+        });
+
+        for (String limit : List.of("30", "50")) {
+            var plan = mockMvc.perform(get("/api/v1/tasks").param("limit", limit).header("Authorization", BEARER))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.length()").value(103))
+                    .andReturn();
+            var rows = objectMapper.readTree(plan.getResponse().getContentAsByteArray());
+            assertThat(rows).anyMatch(row -> row.path("id").asText().equals(newest.toString()));
+            assertThat(plan.getResponse().getContentAsString()).doesNotContain("Other account", "Other tenant");
+        }
+    }
+
+    @Test
+    void dashboardRequiresTheTaskListDecisionOnEitherTransport() throws Exception {
+        doThrow(new TaskAuthorizationDenied()).when(accessService)
+                .authorize(eq(subject), eq(TaskAuthorizationActions.LIST), any());
+
+        mockMvc.perform(get("/api/v1/tasks/dashboard").header("Authorization", BEARER))
+                .andExpect(status().isForbidden());
+        var response = readGrpcMetrics();
+        verify(response).onError(argThat(error -> Status.fromThrowable(error).getCode() == Status.Code.PERMISSION_DENIED));
+        verify(response, never()).onNext(any());
     }
 
     @Test
@@ -208,6 +296,17 @@ class TaskLifecycleIntegrationTest {
                 .isEqualTo(crossUser.getResponse().getContentAsString())
                 .doesNotContain(foreign.getTitle())
                 .doesNotContain(foreign.getId().toString());
+    }
+
+    @SuppressWarnings("unchecked")
+    private StreamObserver<TaskMetrics> readGrpcMetrics() {
+        StreamObserver<TaskMetrics> response = mock(StreamObserver.class);
+        var request = ScopedDashboardRequest.newBuilder().setAccountId(subject.accountId().toString())
+                .setTenantId(subject.tenantId()).setPeriodDays(30).build();
+        var caller = new DashboardCaller(subject.sessionId(), subject.authenticationMethod(), subject.accessTokenProof());
+        Context.current().withValue(DashboardCaller.CONTEXT, caller)
+                .run(() -> metricsService.getMetrics(request, response));
+        return response;
     }
 
     private UUID create(String title, String key) throws Exception {

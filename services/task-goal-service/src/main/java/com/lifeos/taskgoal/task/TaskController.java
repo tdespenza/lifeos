@@ -2,7 +2,6 @@ package com.lifeos.taskgoal.task;
 
 import com.lifeos.taskgoal.authorization.TaskAccessService;
 import com.lifeos.taskgoal.authorization.TaskSubject;
-import com.lifeos.taskgoal.authorization.TaskSubject;
 import com.lifeos.taskgoal.task.dto.CreateTaskRequest;
 import com.lifeos.taskgoal.task.dto.TaskResponse;
 import com.lifeos.taskgoal.task.dto.UpdateTaskRequest;
@@ -60,6 +59,12 @@ public class TaskController {
     public List<TaskResponse> listAll(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorizationHeader) {
         return service.listAll(authenticate(authorizationHeader)).stream().map(TaskResponse::from).toList();
+    }
+
+    @GetMapping("/api/v1/tasks/dashboard")
+    public TaskService.DashboardMetrics dashboard(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorizationHeader) {
+        return service.dashboard(authenticate(authorizationHeader));
     }
 
     @GetMapping("/api/v1/tasks/{taskId}")

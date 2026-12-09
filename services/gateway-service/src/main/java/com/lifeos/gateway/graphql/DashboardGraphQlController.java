@@ -1,5 +1,6 @@
 package com.lifeos.gateway.graphql;
 
+import com.lifeos.gateway.observability.CorrelationIdSupport;
 import graphql.schema.DataFetchingEnvironment;
 import com.lifeos.gateway.auth.GatewayAuthenticatedSubject;
 import org.springframework.graphql.data.method.annotation.Argument;
@@ -19,10 +20,12 @@ public class DashboardGraphQlController {
     }
 
     @QueryMapping
-    public DashboardSnapshot dashboard(@Argument Integer periodDays, DataFetchingEnvironment environment) {
+    public DashboardSnapshot dashboard(@Argument Integer periodDays, DataFetchingEnvironment environment)
+            throws InterruptedException {
         String authorization = environment.getGraphQlContext().get(AUTHORIZATION_ATTRIBUTE);
         GatewayAuthenticatedSubject subject = environment.getGraphQlContext()
                 .get(DashboardGraphQlSecurityFilter.SUBJECT_ATTRIBUTE);
-        return aggregationService.aggregate(periodDays == null ? 30 : periodDays, authorization, subject);
+        String correlationId = environment.getGraphQlContext().get(CorrelationIdSupport.REQUEST_ATTRIBUTE);
+        return aggregationService.aggregate(periodDays == null ? 30 : periodDays, authorization, subject, correlationId);
     }
 }

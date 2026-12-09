@@ -14,6 +14,12 @@ import org.springframework.web.client.RestClient;
 @Configuration
 public class GatewayClientConfiguration {
 
+    @Bean(destroyMethod = "shutdownNow")
+    public HttpClient dashboardHttpClient() {
+        return HttpClient.newBuilder().connectTimeout(java.time.Duration.ofMillis(500))
+                .followRedirects(HttpClient.Redirect.NEVER).build();
+    }
+
     /**
      * Builds the bounded RestClient used by ordinary buffered proxy routes.
      *

@@ -13,16 +13,19 @@ trace continuity.
 
 Task/Goal, Calendar, and Finance now expose opt-in metrics hosts on their internal gRPC ports. Each
 requires mTLS with client certificates plus the deployment-owned
-`x-lifeos-workload-token` metadata, validates the owner/tenant scope and period bound, and returns
-bounded counts with an observation timestamp. Enable each host only with its service-specific
+`x-lifeos-workload-token` metadata. For dashboard calls, the personal tenant key equals the account
+UUID and the accepted period is 1–90 days. Dashboard caller metadata carries the session ID,
+authentication method, and opaque Identity proof. The producer uses them for the same list policy
+decision and scoped projection as REST, then returns bounded counts, coverage flags, and an
+observation timestamp. Enable each host only with its service-specific
 `*_GRPC_ENABLED=true`, `*_GRPC_TLS_ENABLED=true`, certificate/key/trust paths, and
 `*_GRPC_WORKLOAD_TOKEN` settings; the default is disabled so local REST development is unchanged.
 
 This remains a contract foundation, not a claim that all current REST adapters have already
 migrated. Until each producer and consumer implements a generated server/stub pair with mTLS,
 explicit deadlines, bounded fan-out, and tests, its existing bounded internal REST boundary remains
-authoritative. The next consumers are Calendar optimization, Finance aggregation/forecasting,
-document retrieval for RAG, and the GraphQL dashboard resolver.
+authoritative. The GraphQL dashboard supports the versioned metrics RPCs as an opt-in alongside
+its REST compatibility adapter.
 
 Generated code is deterministic build output. Run:
 

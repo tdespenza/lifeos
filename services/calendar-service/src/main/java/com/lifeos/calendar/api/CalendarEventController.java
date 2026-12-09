@@ -52,6 +52,15 @@ public class CalendarEventController {
         return service.listEvents(authenticate(authorization), limit);
     }
 
+    @GetMapping("/api/v1/calendar/events/dashboard")
+    public DashboardEventCount dashboard(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
+        var sample = service.dashboardEventCount(authenticate(authorization));
+        return new DashboardEventCount(sample.count(), sample.atLimit());
+    }
+
+    public record DashboardEventCount(int eventCount, boolean atLimit) {}
+
     @GetMapping("/api/v1/calendar/events/{eventId}")
     public ResponseEntity<CalendarEventResponse> get(
             @PathVariable UUID eventId,
